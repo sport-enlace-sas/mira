@@ -1,0 +1,9 @@
+# Tests internos de Gannar
+
+En **Revisiones de PR**, pega la URL de GitHub. **Auditar** encola el commit actual de un PR abierto. **Reauditar** solicita una nueva revisión completa para ese mismo commit y conserva el informe de GitHub existente. La cola evita tomar el mismo commit dos veces mientras una revisión está activa.
+
+En **Tests internos de Gannar**, pulsa **Ejecutar tests**. El campo Suite acepta un ID del plan de calidad de Gannar. Si queda vacío, ejecuta todo el plan y su agregador. Un usuario autorizado también puede invocar `@inlaze-advisory-reviewer tests` en un comentario del PR. Los webhooks de apertura o actualización del PR solo disparan la revisión habitual.
+
+El proyecto independiente de AWS CodeBuild recibe un bundle con los commits exactos de base y head, crea el merge de prueba y usa `plan-quality-jobs.mjs`, `run-quality-job.mjs` y `quality-gate.mjs` del repositorio. El panel muestra la base, el head, la revisión probada, la duración y los logs. Los resultados internos son evidencia de validación y no publican checks requeridos ni ejecutan despliegues. GitHub sigue aportando la URL, los metadatos del PR y los objetos Git. El comando por comentario también necesita la entrega del webhook. La interfaz puede operar durante una caída de Actions o webhooks mientras la API y Git de GitHub respondan.
+
+El stack `gannar-pr-tests-stack.yaml` crea el proyecto, un bucket privado con expiración de snapshots, los logs, el rol de ejecución limitado y el usuario de servicio de Railway. Usa `gannar-pr-tests.yml` como parámetro `BuildSpec`. Configura `MIRA_CI_CODEBUILD_PROJECT`, `MIRA_CI_SOURCE_BUCKET` y `MIRA_CI_AWS_REGION` con el proyecto resultante. En Railway, configura las credenciales acotadas del usuario de servicio en `MIRA_CI_AWS_ACCESS_KEY_ID` y `MIRA_CI_AWS_SECRET_ACCESS_KEY`. El proyecto de tests recibe el bundle y metadatos del PR. Su rol solo accede a los snapshots del repositorio y a sus propios logs.

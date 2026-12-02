@@ -198,6 +198,7 @@ class CommandsConfig(BaseModel):
     blocked_users: list[str] = Field(default_factory=list)
     review: CommandOverrideConfig | None = None
     review_rest: CommandOverrideConfig | None = None
+    tests: CommandOverrideConfig | None = None
     help: CommandOverrideConfig | None = None
     pause: CommandOverrideConfig | None = None
     resume: CommandOverrideConfig | None = None

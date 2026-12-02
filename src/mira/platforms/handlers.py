@@ -118,6 +118,7 @@ async def run_pr_review(
     worker: int | None = None,
     trace: ReviewTrace | None = None,
     snapshot_guard: Callable[[], Awaitable[bool]] | None = None,
+    force_full_review: bool = False,
 ) -> bool:
     """Platform-neutral review core: review a PR/MR and post the result.
 
@@ -129,6 +130,8 @@ async def run_pr_review(
 
     review_started_at = time.monotonic()
     config = load_config()
+    if force_full_review:
+        config.review.full_revalidation_on_synchronize = True
     from mira.ai.runtime import FlowProvider
 
     llm = create_llm(llm_config_for("review", config.llm))

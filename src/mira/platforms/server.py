@@ -152,6 +152,7 @@ async def _run_cancellable_review(
             worker=worker,
             trace=trace,
             snapshot_guard=snapshot_guard,
+            force_full_review=getattr(job, "force_full_review", False),
         )
     )
     monitor = asyncio.create_task(watch())

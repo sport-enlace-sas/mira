@@ -104,6 +104,29 @@ class GitHubAppAuth:
         logger.debug("Cached installation token for %d", installation_id)
         return new_token
 
+    async def find_repo_installation(self, owner: str, repo: str) -> int | None:
+        headers = {"Authorization": f"Bearer {self._generate_jwt()}"}
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(
+                f"{_GITHUB_API_URL}/repos/{owner}/{repo}/installation", headers=headers
+            )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return int(response.json()["id"])
+
+    async def get_pull(self, installation: int, owner: str, repo: str, number: int) -> dict | None:
+        token = await self.get_installation_token(installation)
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(
+                f"{_GITHUB_API_URL}/repos/{owner}/{repo}/pulls/{number}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        return response.json()
+
     async def get_app_slug(self) -> str | None:
         """Fetch this GitHub App's own slug — the `@mention` handle users type.
 
