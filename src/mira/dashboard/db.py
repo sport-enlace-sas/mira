@@ -1855,7 +1855,7 @@ class AppDatabase:
 
     def get_review_job(self, job_id: int) -> ReviewJobStatus | None:
         """Return one queue item for an authenticated operational action."""
-        for job in self.list_review_jobs(limit=500):
+        for job in self.list_review_jobs(limit=500, prioritize_active=True):
             if job.id == job_id:
                 return job
         return None
@@ -1959,7 +1959,7 @@ class AppDatabase:
         if prioritize_active:
             order = (
                 "CASE WHEN status IN ('running','cancelling') THEN 0 "
-                "WHEN status='pending' THEN 1 ELSE 2 END, " + order
+                "WHEN status='pending' THEN 1 ELSE 2 END, updated_at DESC, id DESC"
             )
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None

@@ -142,3 +142,41 @@ def test_draft_tests_do_not_prepare_source(monkeypatch):
         )
     assert error.value.status_code == 409
     snapshot.assert_not_called()
+
+
+def test_finished_reaudit_stays_at_top_of_advisory_jobs(tmp_path, monkeypatch):
+    from mira.dashboard import db as dashboard_db
+
+    db = AppDatabase(str(tmp_path / "app.db"), admin_password="test-password")
+    clock = 100.0
+    monkeypatch.setattr(dashboard_db.time, "time", lambda: clock)
+    args = {
+        "owner": TARGET.owner,
+        "repo": TARGET.repo,
+        "pr_number": TARGET.number,
+        "head_sha": TARGET.head,
+        "pr_url": TARGET.url,
+        "pr_title": TARGET.title,
+        "installation_id": TARGET.installation,
+        "is_private": TARGET.private,
+    }
+    assert db.enqueue_review_job(**args)
+    original = db.claim_next_review_job()
+    assert original is not None
+    db.finish_review_job(original.id)
+
+    clock = 200.0
+    assert db.enqueue_review_job(**(args | {"pr_number": TARGET.number + 1}))
+    newer = db.claim_next_review_job()
+    assert newer is not None
+    db.finish_review_job(newer.id)
+
+    clock = 300.0
+    assert db.enqueue_review_job(**args, manual_since=clock, reaudit=True)
+    rerun = db.claim_next_review_job()
+    assert rerun is not None and rerun.id == original.id
+    db.finish_review_job(rerun.id)
+
+    [latest] = db.list_review_jobs(limit=1, prioritize_active=True)
+    assert latest.id == original.id and latest.status == "completed"
+    assert latest.created_at == 100.0
