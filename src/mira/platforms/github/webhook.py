@@ -685,6 +685,11 @@ async def handle_comment(
         provider = create_provider(
             "github", partial(app_auth.get_installation_token, installation_id)
         )
+        if question.strip().lower() == "tests":
+            await _request_internal_tests(
+                payload, app_auth, provider, owner, repo, number, installation_id, comment_user
+            )
+            return
         await run_pr_command(
             provider,
             owner,
@@ -699,6 +704,52 @@ async def handle_comment(
         )
     except Exception:
         logger.exception("Error handling comment event")
+
+
+async def _request_internal_tests(
+    payload: dict[str, Any],
+    app_auth: GitHubAppAuth,
+    provider: Any,
+    owner: str,
+    repo: str,
+    number: int,
+    installation_id: int,
+    actor: str,
+) -> None:
+    from mira.platforms.github.pr_target import resolve_pull
+    from mira.test_runner import REPOSITORY, TestRunner
+
+    if f"{owner}/{repo}".lower() != REPOSITORY or not installation_id:
+        return
+    runner = TestRunner.configured()
+    if runner is None:
+        return
+    comment = payload["comment"]
+    if not comment.get("id") or not await is_command_allowed(
+        load_config(),
+        "tests",
+        actor,
+        provider=provider,
+        owner=owner,
+        repo=repo,
+        user_id=comment.get("user", {}).get("id"),
+    ):
+        return
+    target = await resolve_pull(app_auth, owner, repo, number, installation_id)
+    if target.closed:
+        return
+    token = await app_auth.get_installation_token(installation_id)
+    result = await asyncio.to_thread(
+        runner.start, target, f"github-comment-{comment['id']}", "", f"github:{actor}", token
+    )
+    context = PRInfo(
+        target.title, "", target.base_ref, "", target.url, number, owner, repo, target.head
+    )
+    await provider.post_comment(
+        context,
+        f"Tests internos de MIRA solicitados para `{target.head[:12]}`. "
+        f"Consulta la ejecución `{result['id']}` en **Revisiones de PR → Tests internos de Gannar**.",
+    )
 
 
 async def handle_thread_reject(

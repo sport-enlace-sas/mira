@@ -1,0 +1,56 @@
+version: 0.2
+env:
+  shell: bash
+  exported-variables:
+    - MIRA_TESTED_REVISION
+    - MIRA_TESTED_TREE
+phases:
+  install:
+    runtime-versions:
+      nodejs: 24
+    commands:
+      - set -euo pipefail
+      - corepack enable
+  pre_build:
+    commands:
+      - |
+        [[ "$MIRA_CI_HEAD" =~ ^[0-9a-f]{40}$ && "$MIRA_CI_BASE" =~ ^[0-9a-f]{40}$ ]]
+        [[ "$MIRA_CI_BASE_REF" == dev || "$MIRA_CI_BASE_REF" == main ]]
+        git init .
+        git fetch ./source.bundle refs/heads/mira-head:refs/heads/mira-head refs/heads/mira-base:refs/heads/mira-base
+        rm -- source.bundle
+        test "$(git rev-parse mira-head)" = "$MIRA_CI_HEAD"
+        test "$(git rev-parse mira-base)" = "$MIRA_CI_BASE"
+        git diff --name-status -z --find-renames "$MIRA_CI_BASE...$MIRA_CI_HEAD" > /tmp/mira-changed-files.bin
+        git switch --detach "$MIRA_CI_BASE"
+        git -c user.name="MIRA Internal Tests" -c user.email="mira@localhost" merge --no-ff --no-edit "$MIRA_CI_HEAD"
+        export MIRA_TESTED_REVISION="$(git rev-parse HEAD)"
+        export MIRA_TESTED_TREE="$(git rev-parse HEAD^{tree})"
+        printf 'PR #%s\nBase %s\nHead %s\nTested revision %s\nTested tree %s\n' "$MIRA_CI_PR" "$MIRA_CI_BASE" "$MIRA_CI_HEAD" "$MIRA_TESTED_REVISION" "$MIRA_TESTED_TREE"
+      - pnpm install --frozen-lockfile
+      - |
+        node scripts/ci/plan-quality-jobs.mjs --name-status \
+          --base="$MIRA_CI_BASE_REF" --base-sha="$MIRA_CI_BASE" \
+          --source="$MIRA_CI_HEAD" --revision="$MIRA_TESTED_REVISION" \
+          < /tmp/mira-changed-files.bin > /tmp/mira-quality-plan.json
+  build:
+    commands:
+      - |
+        set -euo pipefail
+        if [[ -n "$MIRA_CI_SUITE" ]]; then
+          node scripts/ci/run-quality-job.mjs /tmp/mira-quality-plan.json "$MIRA_CI_SUITE"
+        else
+          node --input-type=module -e 'import fs from "node:fs"; console.log(JSON.parse(fs.readFileSync("/tmp/mira-quality-plan.json")).jobs.include.map(j=>j.id).join("\n"))' > /tmp/mira-suites
+          test -s /tmp/mira-suites
+          export QUALITY_RESULTS_DIR="$(mktemp -d)"
+          status=0
+          while IFS= read -r suite; do
+            printf '\n=== %s ===\n' "$suite"
+            node scripts/ci/run-quality-job.mjs /tmp/mira-quality-plan.json "$suite" || status=1
+          done < /tmp/mira-suites
+          jobs_result=success
+          (( status == 0 )) || jobs_result=failure
+          POLICY_RESULT=success PLAN_RESULT=success JOBS_RESULT="$jobs_result" \
+            node scripts/ci/quality-gate.mjs /tmp/mira-quality-plan.json "$QUALITY_RESULTS_DIR" || status=1
+          exit "$status"
+        fi

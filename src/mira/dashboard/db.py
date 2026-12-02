@@ -529,6 +529,7 @@ class ReviewJob:
     installation_id: int
     is_private: bool
     attempts: int
+    force_full_review: bool = False
 
 
 @dataclass
@@ -671,6 +672,10 @@ class AppDatabase:
             r[1]
             for r in self._sqlite_conn.execute("PRAGMA table_info(mira_review_jobs)").fetchall()
         }
+        if "force_full_review" not in review_job_cols:
+            self._sqlite_conn.execute(
+                "ALTER TABLE mira_review_jobs ADD COLUMN force_full_review INTEGER NOT NULL DEFAULT 0"
+            )
         if "provider_used" not in review_job_cols:
             self._sqlite_conn.execute(
                 "ALTER TABLE mira_review_jobs ADD COLUMN provider_used TEXT NOT NULL DEFAULT ''"
@@ -782,6 +787,10 @@ class AppDatabase:
                 cur.execute(
                     "ALTER TABLE pr_reviewers ADD COLUMN IF NOT EXISTS "
                     "bare_approval INTEGER NOT NULL DEFAULT 0"
+                )
+                cur.execute(
+                    "ALTER TABLE mira_review_jobs ADD COLUMN IF NOT EXISTS "
+                    "force_full_review BOOLEAN NOT NULL DEFAULT FALSE"
                 )
                 cur.execute(
                     "ALTER TABLE mira_review_jobs ADD COLUMN IF NOT EXISTS "
@@ -1496,6 +1505,8 @@ class AppDatabase:
         defer_seconds: int = 0,
         allow_reopen: bool = False,
         authoritative: bool = False,
+        manual_since: float | None = None,
+        reaudit: bool = False,
     ) -> bool:
         """Queue a SHA once and supersede prior work in the same transaction."""
         now = time.time()
@@ -1506,19 +1517,32 @@ class AppDatabase:
             def execute(sql: str, args: tuple) -> None:
                 cur.execute(sql if sqlite else sql.replace("?", "%s"), args)
 
+            if manual_since is not None:
+                # A webhook may record a new head while the dashboard is fetching metadata.
+                execute(
+                    "SELECT 1 FROM mira_review_jobs WHERE platform=? AND owner=? AND repo=? "
+                    "AND pr_number=? AND head_sha<>? AND created_at>=? LIMIT 1",
+                    (*key, head_sha, manual_since),
+                )
+                if cur.fetchone() is not None:
+                    return False
+
             execute(
                 "INSERT INTO mira_review_jobs (platform, owner, repo, pr_number, head_sha, pr_url, "
-                "pr_title, installation_id, is_private, status, next_attempt_at, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,'pending',?,?,?) "
+                "pr_title, installation_id, is_private, force_full_review, status, "
+                "next_attempt_at, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,'pending',?,?,?) "
                 "ON CONFLICT(platform, owner, repo, pr_number, head_sha) DO UPDATE SET "
                 "status=CASE WHEN mira_review_jobs.status='cancelling' THEN 'cancelling' ELSE 'pending' END, "
                 "attempts=CASE WHEN mira_review_jobs.status='cancelling' THEN mira_review_jobs.attempts ELSE 0 END, "
                 "error=CASE WHEN mira_review_jobs.status='cancelling' THEN 'pr_reopen_requested' ELSE '' END, "
                 "next_attempt_at=excluded.next_attempt_at, "
+                "force_full_review=excluded.force_full_review, "
                 "updated_at=excluded.updated_at WHERE "
                 "(? AND mira_review_jobs.status IN ('cancelled','cancelling') "
                 "AND mira_review_jobs.error IN ('pr_draft','pr_closed')) "
-                "OR (? AND mira_review_jobs.status='superseded')",
+                "OR (? AND mira_review_jobs.status='superseded') "
+                "OR (? AND mira_review_jobs.status IN ('completed','failed','cancelled'))",
                 (
                     *key,
                     head_sha,
@@ -1526,11 +1550,13 @@ class AppDatabase:
                     pr_title,
                     installation_id,
                     int(is_private) if sqlite else is_private,
+                    manual_since is not None,
                     now + defer_seconds,
                     now,
                     now,
                     allow_reopen,
                     authoritative,
+                    reaudit and manual_since is not None,
                 ),
             )
             if not cur.rowcount:
@@ -1588,7 +1614,7 @@ class AppDatabase:
             assert self._sqlite_conn is not None
             row = self._sqlite_conn.execute(
                 "SELECT id, platform, owner, repo, pr_number, head_sha, pr_url, pr_title, installation_id, "
-                "is_private, attempts FROM mira_review_jobs "
+                "is_private, attempts, force_full_review FROM mira_review_jobs "
                 "WHERE status='pending' AND next_attempt_at<=? "
                 "ORDER BY next_attempt_at, created_at LIMIT 1",
                 (now,),
@@ -1604,7 +1630,7 @@ class AppDatabase:
             self._sqlite_conn.commit()
             if cur.rowcount == 0:
                 return None
-            return ReviewJob(*row[:10], attempts=int(row[10]) + 1)
+            return ReviewJob(*row[:10], attempts=int(row[10]) + 1, force_full_review=bool(row[11]))
         with self._pg_cursor() as cur:
             cur.execute(
                 "WITH next_job AS (SELECT id FROM mira_review_jobs "
@@ -1614,7 +1640,7 @@ class AppDatabase:
                 "provider_used='', fallback_used=FALSE, models_attempted='', updated_at=%s "
                 "FROM next_job WHERE j.id=next_job.id "
                 "RETURNING j.id,j.platform,j.owner,j.repo,j.pr_number,j.head_sha,j.pr_url,j.pr_title,"
-                "j.installation_id,j.is_private,j.attempts",
+                "j.installation_id,j.is_private,j.attempts,j.force_full_review",
                 (now, now),
             )
             row = cur.fetchone()
@@ -1816,7 +1842,7 @@ class AppDatabase:
     def get_review_job_request(self, job_id: int) -> ReviewJob | None:
         sql = (
             "SELECT id,platform,owner,repo,pr_number,head_sha,pr_url,pr_title,"
-            "installation_id,is_private,attempts FROM mira_review_jobs WHERE id=?"
+            "installation_id,is_private,attempts,force_full_review FROM mira_review_jobs WHERE id=?"
         )
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None

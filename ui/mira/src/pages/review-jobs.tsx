@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils"
 
 import { formatDateTime, formatDuration, relativeTime, STAGE_NAME, TOKEN_FORMATTER } from "./advisory-format"
 import { AdvisoryJobTrace } from "./advisory-job-trace"
+import { ReviewContingency } from "./review-contingency"
 
 type JobStatus = ReviewJobModel["status"]
 type JobAction = "cancel" | "resume" | "retry"
@@ -500,6 +501,8 @@ export function ReviewJobsPage() {
           <RefreshCw aria-hidden="true" className={loading ? "motion-safe:animate-spin" : undefined} /><span className="hidden @sm:inline">Actualizar</span>
         </Button>
       </header>
+
+      {isAdmin && <ReviewContingency refresh={refresh} onChange={refreshJobs} />}
 
       <section aria-label="Filtros de revisiones" className="space-y-3 rounded-xl border bg-card p-3.5 sm:p-4">
         <div role="group" aria-label="Estado rápido" className="flex flex-wrap gap-2">

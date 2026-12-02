@@ -1,0 +1,129 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Isolated on-demand MIRA test runner for Gannar
+Parameters:
+  ProjectName:
+    Type: String
+    Default: gannar-mira-pr-tests
+    AllowedPattern: '[a-zA-Z0-9_-]{2,100}'
+  BuildSpec:
+    Type: String
+Resources:
+  Snapshots:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireTestSnapshots
+            Prefix: gannar-ci/
+            Status: Enabled
+            ExpirationInDays: 3
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: { "Fn::Sub": "/aws/codebuild/${ProjectName}" }
+      RetentionInDays: 14
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: { Ref: AWS::AccountId }
+              ArnEquals:
+                aws:SourceArn: { "Fn::Sub": "arn:${AWS::Partition}:codebuild:${AWS::Region}:${AWS::AccountId}:project/${ProjectName}" }
+      Policies:
+        - PolicyName: TestSnapshotsAndLogs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                Resource: { "Fn::Sub": "${Snapshots.Arn}/gannar-ci/*" }
+              - Effect: Allow
+                Action: s3:GetBucketLocation
+                Resource: { "Fn::GetAtt": [Snapshots, Arn] }
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: { "Fn::GetAtt": [Logs, Arn] }
+  Runner:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: { Ref: ProjectName }
+      Description: Run Gannar quality suites from exact snapshots on request
+      ServiceRole: { "Fn::GetAtt": [BuildRole, Arn] }
+      Artifacts:
+        Type: NO_ARTIFACTS
+      Source:
+        Type: S3
+        Location: { "Fn::Sub": "${Snapshots}/gannar-ci/required-snapshot.zip" }
+        BuildSpec: { Ref: BuildSpec }
+      Environment:
+        Image: aws/codebuild/standard:8.0
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_LARGE
+        PrivilegedMode: true
+        EnvironmentVariables:
+          - Name: CI
+            Value: 'true'
+          - Name: TURBO_TELEMETRY_DISABLED
+            Value: '1'
+          - Name: NEXT_TELEMETRY_DISABLED
+            Value: '1'
+      ConcurrentBuildLimit: 1
+      TimeoutInMinutes: 135
+      QueuedTimeoutInMinutes: 10
+      LogsConfig:
+        CloudWatchLogs:
+          Status: ENABLED
+          GroupName: { Ref: Logs }
+  MiraPermissions:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Allow MIRA to submit and read runs on the Gannar test project
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action:
+              - codebuild:StartBuild
+              - codebuild:ListBuildsForProject
+              - codebuild:BatchGetBuilds
+            Resource: { "Fn::GetAtt": [Runner, Arn] }
+          - Effect: Allow
+            Action:
+              - s3:PutObject
+              - s3:GetObject
+            Resource: { "Fn::Sub": "${Snapshots.Arn}/gannar-ci/*" }
+  RailwayCaller:
+    Type: AWS::IAM::User
+    Properties:
+      ManagedPolicyArns:
+        - { Ref: MiraPermissions }
+Outputs:
+  RailwayCaller:
+    Value: { Ref: RailwayCaller }
+  SnapshotBucket:
+    Value: { Ref: Snapshots }
+  CodeBuildProject:
+    Value: { Ref: Runner }
+  MiraPolicyArn:
+    Value: { Ref: MiraPermissions }

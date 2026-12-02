@@ -14,7 +14,7 @@ from mira.providers.base import BaseProvider
 
 logger = logging.getLogger(__name__)
 
-COMMANDS = frozenset({"review", "review_rest", "help", "pause", "resume", "reject", "ask"})
+COMMANDS = frozenset({"review", "review_rest", "help", "pause", "resume", "reject", "ask", "tests"})
 
 
 def _normalized(value: str) -> str:
