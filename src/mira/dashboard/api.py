@@ -228,6 +228,7 @@ class ReviewAuditResult(BaseModel):
     findings_count: int | None = None
     report_url: str | None = None
     report_kind: Literal["walkthrough", "check"] | None = None
+    coverage_manifest_id: str | None = None
 
 
 class ReviewAuditActiveStage(BaseModel):
@@ -747,6 +748,8 @@ class LearnedRuleModel(BaseModel):
     status: str = "approved"  # 'pending' | 'approved' | 'rejected'
     created_by: str = ""  # admin username for manual rules; '' for synthesized
     updated_at: float = 0.0
+    evidence: dict = Field(default_factory=dict)
+    decided_by: str = ""
 
 
 class OrgLearnedRuleModel(LearnedRuleModel):

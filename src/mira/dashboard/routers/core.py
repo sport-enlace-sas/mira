@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from datetime import UTC, datetime
 from functools import partial
 
-from fastapi import HTTPException, Request
+from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
 from mira.dashboard import api as _api
@@ -315,6 +315,17 @@ def review_job_trace(job_id: int) -> dict | None:
     from mira.ai.api import get_store
 
     return get_store(_api._app_db).review_trace(job_id)
+
+
+@router.get("/api/review-coverage/{report_id}")
+def review_coverage(report_id: str, response: Response) -> dict:
+    from mira.ai.api import get_store
+
+    report = get_store(_api._app_db).review_coverage(report_id)
+    if report is None:
+        raise HTTPException(status_code=404, detail="Review coverage not found")
+    response.headers["Cache-Control"] = "private, no-store"
+    return report
 
 
 @router.post("/api/review-jobs/{job_id}/retry", response_model=ReviewJobModel)

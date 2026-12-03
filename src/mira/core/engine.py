@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import logging
 import re
+import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, TypeVar
 
 if TYPE_CHECKING:
@@ -20,6 +23,7 @@ from mira.core.context import expand_context
 from mira.core.diff_parser import parse_diff
 from mira.core.ensemble import merge_ensemble_runs
 from mira.core.file_filter import filter_files
+from mira.core.flow_orchestrator import active_review_group, domain_for_path, plan_flow_chunks
 from mira.core.noise_filter import drop_already_posted, filter_noise
 from mira.core.passes import (
     PassResult,
@@ -37,6 +41,7 @@ from mira.core.review_reports import (
     build_compact_audit_report,
     make_report_marker,
 )
+from mira.core.review_snapshot import ReviewSnapshot
 from mira.core.threads import resolve_verified_threads, short_thread_description
 from mira.exceptions import (
     MiraError,
@@ -63,6 +68,7 @@ from mira.models import (
     BotThreadRecord,
     ChunkFailure,
     FileChangeType,
+    FileDiff,
     KeyIssue,
     OverlapFinding,
     PRFingerprint,
@@ -609,6 +615,7 @@ class ReviewEngine:
         can_publish: Callable[[], bool] | None = None,
         trace: ReviewTrace | None = None,
         snapshot_guard: Callable[[], Awaitable[bool]] | None = None,
+        resume_checkpoints: bool = False,
     ) -> None:
         self.config = config
         self.llm = llm
@@ -619,6 +626,7 @@ class ReviewEngine:
         self.dry_run = dry_run
         self.trace = trace
         self._snapshot_guard = snapshot_guard
+        self._resume_checkpoints = resume_checkpoints
         self._progress_comment: tuple[int, str] | None = None
         self._published_walkthrough_id: int | None = None
         self._can_publish = can_publish or (lambda: True)
@@ -629,6 +637,8 @@ class ReviewEngine:
         self._index_was_empty = False
         self._agentic_source_fetcher: object | None = None
         self._agentic_repo_tree: list[str] = []
+        self._review_snapshot: ReviewSnapshot | None = None
+        self._progress_estimate = ""
 
     async def _post_placeholder_comment(
         self,
@@ -753,7 +763,20 @@ class ReviewEngine:
         """
         if result.all_chunks_failed:
             return "review_failed"
-        if result.failed_chunks or result.security_failures:
+        if (
+            result.failed_chunks
+            or result.security_failures
+            or (
+                result.coverage_manifest
+                and (
+                    not result.coverage_manifest.get("inventory_complete", False)
+                    or any(
+                        item["status"] in {"pending", "failed"}
+                        for item in result.coverage_manifest.get("files", [])
+                    )
+                )
+            )
+        ):
             return "incomplete"
         # Neutral only when a walkthrough was enabled AND generation was
         # genuinely attempted but produced nothing (e.g. the LLM call failed).
@@ -810,6 +833,8 @@ class ReviewEngine:
             )
         if result.security_failures:
             parts.append("security pass failed")
+        if result.coverage_manifest and result.coverage_manifest.get("url"):
+            parts.append(f"[Complete file inventory]({result.coverage_manifest['url']})")
         return " · ".join(parts)
 
     async def _finish_check(
@@ -860,6 +885,11 @@ class ReviewEngine:
                 "findings_count": len(result.comments) if result is not None else None,
                 "report_url": report_url,
                 "report_kind": report_kind,
+                **(
+                    {"coverage_manifest_id": result.coverage_manifest.get("id")}
+                    if result is not None and result.coverage_manifest
+                    else {}
+                ),
             }
         )
 
@@ -995,6 +1025,8 @@ class ReviewEngine:
             pr_info = await self.provider.get_pr_info(pr_url)
         self._pr_info = pr_info
         self._published_walkthrough_id = None
+        self._review_snapshot = None
+        self._progress_estimate = ""
 
         import asyncio
 
@@ -1069,7 +1101,9 @@ class ReviewEngine:
                     await self.provider.update_comment(
                         pr_info,
                         placeholder_id,
-                        self._progress_markdown(pr_info, walkthrough_marker, body),
+                        self._progress_markdown(
+                            pr_info, walkthrough_marker, self._progress_estimate + body
+                        ),
                     )
 
             self.trace.bind_progress(publish_progress)
@@ -1095,7 +1129,20 @@ class ReviewEngine:
                 logger.warning("Thread resolution failed, continuing: %s", exc)
                 return 0, 0, [], []
 
-        diff_work = self._track_stage("ingestion", self.provider.get_pr_diff(pr_info))
+        async def _fetch_review_diff() -> str:
+            fetch = getattr(self.provider, "get_review_snapshot", None)
+            if (
+                self.config.review.exact_coverage
+                and pr_info.platform == "github"
+                and callable(fetch)
+            ):
+                repository = f"{pr_info.owner}/{pr_info.repo}".casefold()
+                defaults = self.config.review.coverage_defaults.get(repository)
+                self._review_snapshot = await fetch(pr_info, fallback_exclusions=defaults)
+                return self._review_snapshot.diff
+            return await self.provider.get_pr_diff(pr_info)
+
+        diff_work = self._track_stage("ingestion", _fetch_review_diff())
         if self._snapshot_guard is not None:
             # The GitHub pull diff endpoint follows the live branch. Check the
             # head again after fetching the diff, before any model or thread action.
@@ -1159,6 +1206,7 @@ class ReviewEngine:
             review_round >= 2
             and pr_info.head_sha
             and not self.config.review.full_revalidation_on_synchronize
+            and self._review_snapshot is None
         ):
             try:
                 from mira.dashboard.api import _app_db
@@ -1251,7 +1299,8 @@ class ReviewEngine:
                 )
                 if self._ocr_plan.status == "used":
                     selected_paths = set(self._ocr_plan.reviewed_paths)
-                    diff_text = _restrict_diff_to_paths(diff_text, selected_paths)
+                    if self._review_snapshot is None:
+                        diff_text = _restrict_diff_to_paths(diff_text, selected_paths)
                     if self._ocr_plan.rules_context:
                         team_conventions = "\n\n".join(
                             part
@@ -1352,6 +1401,16 @@ class ReviewEngine:
 
             raise
 
+        if result.coverage_manifest and not self.dry_run:
+            from mira.core.coverage_report import persist_coverage_manifest
+
+            result.coverage_manifest = await persist_coverage_manifest(
+                pr_info,
+                result.coverage_manifest,
+                job_id=self.trace.job_id if self.trace else None,
+                trace=self.trace,
+            )
+
         # The final walkthrough must land after the in-progress one, or it gets
         # overwritten on fast PRs and stays stuck on "in progress".
         notify_task = getattr(self, "_walkthrough_notify_task", None)
@@ -1393,7 +1452,9 @@ class ReviewEngine:
             else ""
         )
         compact_walkthrough = result.walkthrough
-        if compact_walkthrough is None and (result.failed_chunks or result.security_failures):
+        if compact_walkthrough is None and (
+            result.failed_chunks or result.security_failures or result.coverage_manifest
+        ):
             compact_walkthrough = WalkthroughResult(summary="Walkthrough was not generated.")
         if result.walkthrough:
             _clamp_confidence_to_findings(
@@ -1570,6 +1631,7 @@ class ReviewEngine:
                     failure_notice=failure_notice,
                     unverified_findings=unverified,
                     audit_progress=self.trace.markdown(final=True) if self.trace else "",
+                    coverage_manifest=result.coverage_manifest,
                 )
                 comment_id = placeholder_id
                 if comment_id is None:
@@ -1717,6 +1779,36 @@ class ReviewEngine:
         """Review a diff from stdin — no provider needed."""
         return await self._review_diff_internal(diff_text)
 
+    @staticmethod
+    def _estimate_review_plan(chunks: list[ReviewChunk], domains: list[str]) -> dict:
+        from statistics import quantiles
+
+        total = sum(chunk.token_estimate for chunk in chunks)
+        estimate: dict = {
+            "batches": len(chunks),
+            "flows": len(set(domains)),
+            "estimated_input_tokens": total,
+        }
+        message = f"Plan del diff · {len(chunks)} lotes · {len(set(domains))} flujos"
+        try:
+            from mira.dashboard.api import _app_db
+
+            samples = [
+                job.audit_duration_ms / job.input_tokens
+                for job in _app_db.list_review_jobs(limit=50)
+                if job.status == "completed" and job.input_tokens > 0 and job.audit_duration_ms > 0
+            ]
+            if len(samples) >= 8:
+                bands = quantiles(samples, n=4)
+                low = max(1, round(bands[0] * total / 60_000))
+                high = max(low, round(bands[2] * total / 60_000))
+                estimate.update(execution_minutes_low=low, execution_minutes_high=high)
+                message += f" · ejecución estimada {low}–{high} min"
+        except Exception:
+            logger.debug("No historical review timings for estimate")
+        estimate["message"] = message
+        return estimate
+
     async def _review_diff_internal(
         self,
         diff_text: str,
@@ -1739,60 +1831,104 @@ class ReviewEngine:
         """
         import asyncio as _asyncio
 
-        # Parse the full diff (not just the priority-selected subset) so the
-        # walkthrough can surface skipped files to the user.
         patch = parse_diff(diff_text)
-        if not patch.files:
-            return ReviewResult(
-                summary="No files to review.",
-                skipped_reason="No files to review",
-            )
-
-        filtered = filter_files(patch.files, self.config.filter)
-        if not filtered:
-            return ReviewResult(
-                summary="All files were filtered out.",
-                skipped_reason="All files matched exclusion rules",
-            )
-
+        snapshot = self._review_snapshot
+        inventory: dict[str, dict] = {}
+        groups: list[dict] = []
+        estimate: dict = {}
         only_paths = getattr(self, "_review_only_paths", None)
-        selected, skipped = _select_files_by_priority(
-            filtered,
-            max_total_size=self.config.review.max_diff_size,
-            max_per_file_size=self.config.review.max_file_size,
-            only_paths=only_paths,
-        )
+        if snapshot is not None:
+            files_by_path = {file.path: file for file in patch.files}
+            selected = []
+            for changed in snapshot.paths:
+                path = changed.path
+                reason = snapshot.exclusion(changed)
+                file = files_by_path.get(path)
+                if reason or (file is not None and file.is_binary):
+                    status, reason = "ignored", reason or "Archivo binario"
+                elif file is None:
+                    status, reason = "failed", "Parche no disponible"
+                elif only_paths is not None and path not in only_paths:
+                    status, reason = "pending", "Fuera del reintento"
+                else:
+                    status, reason = "pending", "Esperando revisión"
+                    selected.append(file)
+                inventory[path] = {
+                    "path": path,
+                    "status": status,
+                    "reason": reason,
+                    "flow": domain_for_path(path),
+                    **({"previous_path": changed.previous_path} if changed.previous_path else {}),
+                }
+            filtered = selected
+            skipped = []
+            all_paths = list(inventory)
+        else:
+            if not patch.files:
+                return ReviewResult(
+                    summary="No files to review.", skipped_reason="No files to review"
+                )
+            filtered = filter_files(patch.files, self.config.filter)
+            if not filtered:
+                return ReviewResult(
+                    summary="All files were filtered out.",
+                    skipped_reason="All files matched exclusion rules",
+                )
+            selected, skipped = _select_files_by_priority(
+                filtered,
+                max_total_size=self.config.review.max_diff_size,
+                max_per_file_size=self.config.review.max_file_size,
+                only_paths=only_paths,
+            )
+            all_paths = [f.path for f in filtered]
+
         if not selected:
+            manifest = (
+                {
+                    "files": list(inventory.values()),
+                    "groups": [],
+                    "inventory_complete": True,
+                    "merge_base_sha": snapshot.merge_base,
+                    "policy_source": snapshot.policy_source,
+                    "policy_digest": snapshot.policy_digest,
+                }
+                if snapshot is not None
+                else None
+            )
             return ReviewResult(
                 summary="No files were selected for review.",
-                skipped_reason="All files exceeded size limits or were deprioritized.",
+                skipped_reason="No eligible diff in this attempt",
+                total_paths=all_paths,
+                coverage_manifest=manifest,
             )
 
-        all_paths = [f.path for f in filtered]
         selected_paths = [f.path for f in selected]
         skipped_paths_only = [p for p, _reason in skipped]
-
-        if skipped:
-            logger.info(
-                "Reviewing %d of %d files (skipped %d due to size/priority caps)",
-                len(selected),
-                len(filtered),
-                len(skipped),
-            )
-
-        # Dependency-overlap candidates are picked *before* the size/priority
-        # cull below. The pass is cheap and narrowly scoped, so a manifest that
-        # loses the diff-budget race — or a big dependency bump that trips
-        # max_file_size — shouldn't silently disable it. `only_paths` still
-        # applies: review-rest targets a specific subset and shouldn't re-warn
-        # about manifests the first pass already covered.
         manifest_candidates = (
             _manifest_files([f for f in filtered if only_paths is None or f.path in only_paths])
             if self.config.review.dependency_overlap
             else []
         )
-
         filtered = selected
+
+        if snapshot is not None:
+            expanded = expand_context(filtered, self.config.review.context_lines)
+            model_config = getattr(self.llm, "config", self.config.llm)
+            context_window = getattr(
+                model_config, "max_context_tokens", self.config.llm.max_context_tokens
+            )
+            if not isinstance(context_window, int):
+                context_window = self.config.llm.max_context_tokens
+            plan = plan_flow_chunks(expanded, context_window, self.llm.count_tokens)
+            chunks = [chunk for _, chunk in plan]
+            domains = [domain for domain, _ in plan]
+            estimate = self._estimate_review_plan(chunks, domains)
+            self._progress_estimate = estimate["message"] + "\n\n"
+            if self.trace:
+                self.trace.emit()
+        else:
+            chunks = []
+            domains = []
 
         async def _generate_walkthrough() -> WalkthroughResult | None:
             if not self.config.review.walkthrough:
@@ -1846,7 +1982,9 @@ class ReviewEngine:
                 logger.warning("Walkthrough generation failed, skipping: %s", exc)
                 return None
 
-        async def _build_context() -> str:
+        related_contexts = []
+
+        async def _build_context(scope: list[FileDiff], *, setup_agentic: bool = False) -> str:
             if not self.config.review.code_context:
                 return ""
             try:
@@ -1860,7 +1998,7 @@ class ReviewEngine:
                         source_fetcher = ProviderSourceFetcher(
                             self.provider, pr_info, _source_ref(pr_info)
                         )
-                    changed_paths = [f.path for f in filtered]
+                    changed_paths = [f.path for f in scope]
                     ctx = await build_code_context(
                         changed_paths=changed_paths,
                         store=store,
@@ -1880,8 +2018,10 @@ class ReviewEngine:
                     # Hoisted: agentic fetcher/tree setup runs whenever a source fetcher exists
                     # (indexed or not), so the reviewer tools are available on indexed repos too.
                     tree_paths: set[str] | None = None
-                    if source_fetcher is not None and (
-                        self.config.review.agentic_tools or not index_has_data_for_changed
+                    if (
+                        setup_agentic
+                        and source_fetcher is not None
+                        and (self.config.review.agentic_tools or not index_has_data_for_changed)
                     ):
                         self._agentic_source_fetcher = source_fetcher
                         if hasattr(self.provider, "get_repo_tree"):
@@ -1900,7 +2040,7 @@ class ReviewEngine:
                             )
 
                             jit = await build_jit_cross_file_context(
-                                changed_files=filtered,
+                                changed_files=scope,
                                 source_fetcher=source_fetcher,
                                 repo_tree=tree_paths,
                                 char_budget=(self.config.review.context_token_budget * 4),
@@ -1912,6 +2052,9 @@ class ReviewEngine:
                             logger.debug("JIT context build failed: %s", exc)
 
                     try:
+                        if snapshot is not None:
+                            store.close()
+                            return ctx
                         from mira.index.relationships import RelationshipStore
 
                         rs = RelationshipStore()
@@ -1970,24 +2113,92 @@ class ReviewEngine:
                 return {}
             try:
                 paths = [f.path for f in filtered]
+                if snapshot is not None:
+                    paths = paths[:24]
                 history = await self.provider.get_file_history(pr_info, paths, max_per_file=5)
                 return history
             except Exception as exc:
                 logger.debug("File history fetch failed: %s", exc)
                 return {}
 
+        async def _prepare_context() -> str:
+            if snapshot is None:
+                return await _build_context(filtered, setup_agentic=True)
+            pr_info = getattr(self, "_pr_info", None)
+            if pr_info is None or self.provider is None:
+                return ""
+            try:
+                from mira.core.related_review_context import fetch_related_review_context
+                from mira.dashboard.api import _app_db
+                from mira.index.relationships import RelationshipStore
+
+                repo = await _asyncio.to_thread(
+                    _app_db.get_repo, pr_info.owner, pr_info.repo, platform=pr_info.platform
+                )
+                if not repo or repo.private is not True:
+                    return ""
+
+                def load_edges():
+                    rs = RelationshipStore()
+                    try:
+                        return rs.resolve_edges(), rs.list_overrides()
+                    finally:
+                        rs.close()
+
+                async with _asyncio.timeout(25):
+                    edges, overrides = await _asyncio.to_thread(load_edges)
+                    related_contexts.extend(
+                        await fetch_related_review_context(
+                            self.provider,
+                            pr_info,
+                            edges,
+                            contracts=self.config.review.related_contracts,
+                            denied={
+                                (item.source_repo.casefold(), item.target_repo.casefold())
+                                for item in overrides
+                                if item.status == "denied"
+                            },
+                        )
+                    )
+            except Exception as exc:
+                logger.debug("Review relationship context skipped: %s", type(exc).__name__)
+            return ""
+
         code_context_block, file_history = await _asyncio.gather(
-            self._track_stage("indexing", _build_context()),
+            self._track_stage("indexing", _prepare_context()),
             self._track_stage("ingestion", _fetch_file_history()),
         )
+        scoped_context: dict[str, _asyncio.Task[str]] = {}
+        scope_by_domain: dict[str, list[FileDiff]] = {}
+        if snapshot is not None:
+            for file in filtered:
+                scope_by_domain.setdefault(domain_for_path(file.path), []).append(file)
 
-        expanded = expand_context(filtered, self.config.review.context_lines)
+        async def context_for_group(group: str) -> str:
+            task = scoped_context.get(group)
+            if task is None:
+                task = _asyncio.create_task(_build_context(scope_by_domain[group]))
+                self._review_tasks.append(task)
+                scoped_context[group] = task
+            context = await task
+            notes = [
+                f"Verified dependency {related.repository}@{related.sha}: {related.path}\n"
+                f"{related.excerpt}"
+                for related in related_contexts
+                if domain_for_path(related.path) in {"shared", group}
+            ]
+            if notes:
+                context += "\n\nRelated consumer context (private; do not quote externally):\n"
+                context += "\n\n".join(notes)
+            return context
 
-        chunks = chunk_files(
-            expanded,
-            max_tokens=self.config.llm.max_context_tokens,
-            provider=self.llm,
-        )
+        if snapshot is None:
+            expanded = expand_context(filtered, self.config.review.context_lines)
+            chunks = chunk_files(
+                expanded,
+                max_tokens=self.config.llm.max_context_tokens,
+                provider=self.llm,
+            )
 
         learned_rules: list[str] = []
         custom_rules: list[dict[str, str]] = []
@@ -2052,6 +2263,27 @@ class ReviewEngine:
             )
             return failure
 
+        checkpoint_store = None
+        checkpoint_prefix = ""
+        checkpoints = {}
+        if snapshot is not None and not self.dry_run and self.trace:
+            try:
+                from mira.ai.api import get_store
+                from mira.dashboard.api import _app_db
+
+                pr_info = self._pr_info
+                checkpoint_prefix = (
+                    f"v1:{pr_info.owner}/{pr_info.repo}:{pr_info.number}:"
+                    f"{pr_info.base_sha}:{pr_info.head_sha}:"
+                )
+                checkpoint_store = get_store(_app_db)
+                if self._resume_checkpoints or only_paths is not None:
+                    checkpoints = await _asyncio.to_thread(
+                        checkpoint_store.load_review_checkpoints, checkpoint_prefix
+                    )
+            except Exception:
+                logger.debug("Review checkpoints unavailable", exc_info=True)
+
         async def _review_chunk(
             idx: int,
             chunk: ReviewChunk,
@@ -2066,6 +2298,7 @@ class ReviewEngine:
                     len(chunk.files),
                 )
                 try:
+                    chunk_valid_paths = {f.path for f in chunk.files}
                     chunk_history = {
                         f.path: file_history[f.path] for f in chunk.files if f.path in file_history
                     }
@@ -2074,14 +2307,25 @@ class ReviewEngine:
                         config=self.config,
                         pr_title=pr_title,
                         pr_description=pr_description,
-                        existing_comments=base_existing or None,
-                        code_context=code_context_block,
+                        existing_comments=(
+                            [c for c in base_existing if c.path in chunk_valid_paths]
+                            if snapshot is not None
+                            else base_existing
+                        )
+                        or None,
+                        code_context=await context_for_group(domains[idx])
+                        if domains
+                        else code_context_block,
                         learned_rules=learned_rules or None,
                         custom_rules=custom_rules or None,
                         file_history=chunk_history or None,
                         review_round=review_round,
                         resolved_threads=resolved_threads,
-                        team_conventions=team_conventions,
+                        team_conventions=(
+                            team_conventions + f"\nReview only the assigned {domains[idx]} flow."
+                            if domains
+                            else team_conventions
+                        ),
                     )
 
                     def _parse(raw: str) -> tuple[list[ReviewComment], list[KeyIssue], str]:
@@ -2089,15 +2333,48 @@ class ReviewEngine:
                         return (
                             convert_to_review_comments(
                                 parsed,
-                                valid_paths,
+                                chunk_valid_paths if snapshot is not None else valid_paths,
                                 diff_files=chunk.files,
                             ),
                             [
                                 KeyIssue(issue=ki.issue, path=ki.path, line=ki.line)
                                 for ki in parsed.key_issues
+                                if snapshot is None or not ki.path or ki.path in chunk_valid_paths
                             ],
                             parsed.summary or "",
                         )
+
+                    checkpoint_key = ""
+                    if checkpoint_store is not None:
+                        flow = getattr(self.llm, "snapshot", {})
+                        review_version = (
+                            flow.get("review", {}).get("version", 0)
+                            if isinstance(flow, dict)
+                            else 0
+                        )
+                        fingerprint = hashlib.sha256(
+                            json.dumps(
+                                [self.config.llm.model, review_version, messages], ensure_ascii=True
+                            ).encode()
+                        ).hexdigest()
+                        checkpoint_key = checkpoint_prefix + fingerprint
+                        previous = checkpoints.get(checkpoint_key)
+                        if previous:
+                            try:
+                                return _ChunkOutcome(
+                                    comments=[
+                                        ReviewComment(
+                                            **{**comment, "severity": Severity(comment["severity"])}
+                                        )
+                                        for comment in previous["comments"]
+                                    ],
+                                    key_issues=[
+                                        KeyIssue(**issue) for issue in previous["key_issues"]
+                                    ],
+                                    summary=previous["summary"],
+                                )
+                            except (KeyError, TypeError, ValueError):
+                                logger.warning("Invalid cached review chunk; reviewing again")
 
                     use_agentic = (
                         self.config.review.agentic_tools
@@ -2230,10 +2507,21 @@ class ReviewEngine:
                                 len(comments),
                             )
 
+                    if checkpoint_key and checkpoint_store is not None:
+                        try:
+                            await _asyncio.to_thread(
+                                checkpoint_store.save_review_checkpoint,
+                                checkpoint_key,
+                                {
+                                    "comments": [asdict(comment) for comment in comments],
+                                    "key_issues": [asdict(issue) for issue in key_issues],
+                                    "summary": summary_text,
+                                },
+                            )
+                        except Exception:
+                            logger.warning("Could not save a successful review checkpoint")
                     return _ChunkOutcome(
-                        comments=comments,
-                        key_issues=key_issues,
-                        summary=summary_text,
+                        comments=comments, key_issues=key_issues, summary=summary_text
                     )
                 except StructuredOutputError as exc:
                     logger.warning(
@@ -2268,9 +2556,32 @@ class ReviewEngine:
                         )
                     )
 
+        async def review_group(idx: int, chunk: ReviewChunk) -> _ChunkOutcome:
+            if not domains:
+                return await _review_chunk(idx, chunk)
+            context = active_review_group.set((domains[idx], idx))
+            started = time.monotonic()
+            try:
+                outcome = await _review_chunk(idx, chunk)
+                groups.append(
+                    {
+                        "id": idx,
+                        "flow": domains[idx],
+                        "paths": sorted({file.path for file in chunk.files}),
+                        "status": "failed" if outcome.failure else "reviewed",
+                        "reason": outcome.failure.reason if outcome.failure else "",
+                        "duration_ms": round((time.monotonic() - started) * 1000),
+                        "estimated_input_tokens": chunk.token_estimate,
+                        "findings": len(outcome.comments),
+                    }
+                )
+                return outcome
+            finally:
+                active_review_group.reset(context)
+
         async def run_chunks() -> list[_ChunkOutcome]:
             outcomes = await self._track_stage(
-                "review", _asyncio.gather(*(_review_chunk(i, c) for i, c in enumerate(chunks)))
+                "review", _asyncio.gather(*(review_group(i, c) for i, c in enumerate(chunks)))
             )
             if self.trace and any(outcome.failure for outcome in outcomes):
                 self.trace.stage_failed("review")
@@ -2448,6 +2759,12 @@ class ReviewEngine:
         )
         failed_path_set = set(failed_paths)
         reviewed_paths = [p for p in selected_paths if p not in failed_path_set]
+        for path in reviewed_paths:
+            if path in inventory:
+                inventory[path].update(status="reviewed", reason="")
+        for path in failed_paths:
+            if path in inventory:
+                inventory[path].update(status="failed", reason="Falló un lote")
 
         all_comments = [classify_severity(c) for c in all_comments]
 
@@ -2563,6 +2880,20 @@ class ReviewEngine:
             reviewed_paths=reviewed_paths,
             skipped_paths=skipped_paths_only,
             total_paths=all_paths,
+            coverage_manifest=(
+                {
+                    "files": list(inventory.values()),
+                    "groups": sorted(groups, key=lambda group: group["id"]),
+                    "estimate": estimate,
+                    "inventory_complete": True,
+                    "merge_base_sha": snapshot.merge_base,
+                    "policy_source": snapshot.policy_source,
+                    "policy_digest": snapshot.policy_digest,
+                    "related_context": [item.evidence() for item in related_contexts],
+                }
+                if snapshot is not None
+                else None
+            ),
             failed_chunks=chunk_failures,
             failed_paths=failed_paths,
             total_chunks=len(chunks),

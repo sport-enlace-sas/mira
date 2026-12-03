@@ -61,8 +61,17 @@ const SIGNAL_LABEL: Record<string, string> = {
   reject_pattern: "Rejected pattern",
   accept_pattern: "Accepted pattern",
   human_pattern: "Human reviewer style",
+  thread_assessment: "Evaluación de hilo",
+  thread_pattern: "Propuesta desde hilo",
+  thread_conflict: "Contradicción de aprendizaje",
   manual: "Added by admin",
 }
+
+const VERDICT_LABEL = {
+  correct: "Acertado",
+  incorrect: "Incorrecto",
+  inconclusive: "Inconcluso",
+} as const
 
 type SortKey = "repo" | "learning" | "status" | "updated"
 type SortDir = "asc" | "desc"
@@ -124,7 +133,8 @@ export function LearnedRulesPage() {
   const username = user?.username ?? ""
   // Admins can edit any rule; a creator can edit their own while it's pending.
   const canEdit = (r: OrgLearnedRuleModel) =>
-    isAdmin || (!!username && r.created_by === username && r.status === "pending")
+    !r.evidence?.verdict &&
+    (isAdmin || (!!username && r.created_by === username && r.status === "pending"))
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
 
@@ -182,6 +192,21 @@ export function LearnedRulesPage() {
     () => (rules ?? []).filter((r) => r.status === "pending"),
     [rules],
   )
+
+  const assessments = useMemo(() => {
+    const seen = new Map<string, "correct" | "incorrect" | "inconclusive">()
+    for (const rule of approved) {
+      if (repoFilter !== ALL_REPOS && `${rule.owner}/${rule.repo}` !== repoFilter) continue
+      const evidence = rule.evidence
+      if (rule.source_signal !== "thread_assessment" || !evidence?.verdict ||
+          !evidence.finding_comment_id) continue
+      const key = `${rule.owner}/${rule.repo}#${evidence.finding_comment_id}`
+      if (!seen.has(key)) seen.set(key, evidence.verdict)
+    }
+    const counts = { correct: 0, incorrect: 0, inconclusive: 0 }
+    for (const verdict of seen.values()) counts[verdict]++
+    return counts
+  }, [approved, repoFilter])
 
   const repoOptions = useMemo(() => {
     const set = new Set<string>()
@@ -364,6 +389,14 @@ export function LearnedRulesPage() {
           </TabsList>
 
           <div className="mt-4 shrink-0">{filters}</div>
+          {isAdmin && (assessments.correct + assessments.incorrect + assessments.inconclusive > 0) && (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border px-3 py-2.5 text-sm">
+              <span className="font-medium">Muestra de evaluaciones aprobadas</span>
+              <span>{assessments.correct} acertados</span>
+              <span>{assessments.incorrect} incorrectos</span>
+              <span>{assessments.inconclusive} inconclusos</span>
+            </div>
+          )}
 
           <TabsContent
             value="approved"
@@ -439,14 +472,27 @@ export function LearnedRulesPage() {
               <div className="flex flex-wrap gap-2 border-b bg-muted/30 p-4">
                 {isAdmin && selected.status === "pending" ? (
                   <>
-                    <Button onClick={approveSel}>
-                      <Check className="mr-1 h-4 w-4" /> Approve
-                    </Button>
+                    {selected.source_signal === "thread_conflict" ? (
+                      <ConfirmButton
+                        destructive
+                        dialogTitle="¿Aprobar la resolución de la contradicción?"
+                        dialogDescription={`Se desactivará el aprendizaje #${selected.evidence?.target_rule_id}. Su historial se conserva.`}
+                        confirmLabel="Aprobar y desactivar"
+                        onConfirm={approveSel}
+                      >
+                        <Check className="mr-1 h-4 w-4" /> Aprobar resolución
+                      </ConfirmButton>
+                    ) : (
+                      <Button onClick={approveSel}>
+                        <Check className="mr-1 h-4 w-4" /> Approve
+                      </Button>
+                    )}
                     <Button variant="outline" onClick={rejectSel}>
                       <X className="mr-1 h-4 w-4" /> Reject
                     </Button>
                   </>
-                ) : isAdmin && selected.status === "approved" ? (
+                ) : isAdmin && selected.status === "approved" &&
+                      !["thread_assessment", "thread_conflict"].includes(selected.source_signal) ? (
                   selected.active ? (
                     <ConfirmButton
                       variant="destructive"
@@ -480,6 +526,7 @@ export function LearnedRulesPage() {
                 </h3>
                 <p className="whitespace-pre-wrap text-sm">{selected.rule_text}</p>
               </div>
+              {selected.evidence?.verdict && <ThreadEvidence rule={selected} />}
               <dl className="grid grid-cols-2 gap-x-4 gap-y-3">
                 <Meta label="Repo" value={`${selected.owner}/${selected.repo}`} />
                 <Meta label="Category" value={selected.category || "—"} />
@@ -503,6 +550,70 @@ export function LearnedRulesPage() {
         )}
       </div>
     </div>
+  )
+}
+
+function ThreadEvidence({ rule }: { rule: OrgLearnedRuleModel }) {
+  const evidence = rule.evidence
+  if (!evidence?.verdict) return null
+
+  const lines = evidence.lines?.join(", ") || String(evidence.anchor_line || "—")
+  return (
+    <section className="space-y-3 rounded-lg border p-4" aria-label="Evidencia del hilo">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="font-medium">Evidencia del hilo</h3>
+        <Badge variant="outline">{VERDICT_LABEL[evidence.verdict]}</Badge>
+      </div>
+      <p className="text-sm">{evidence.reason}</p>
+      <dl className="grid gap-3 sm:grid-cols-2">
+        <Meta label="SHA del hallazgo" value={evidence.sha || "No disponible"} />
+        {evidence.reply_sha && <Meta label="SHA de la respuesta" value={evidence.reply_sha} />}
+        {evidence.review_id && <Meta label="Registro de revisión" value={`#${evidence.review_id}`} />}
+        {evidence.review_sha && evidence.review_sha !== evidence.sha && (
+          <Meta label="SHA de la revisión" value={evidence.review_sha} />
+        )}
+        {evidence.reviewed_at && (
+          <Meta label="Fecha de revisión" value={new Date(evidence.reviewed_at * 1000).toLocaleString()} />
+        )}
+        <Meta label="Líneas" value={lines} />
+        <Meta label="Archivo" value={evidence.path || "—"} />
+        <Meta label="Autor de la respuesta" value={evidence.actor || "—"} />
+        {evidence.model && (
+          <Meta label="Modelo del evaluador" value={[evidence.model, evidence.provider].filter(Boolean).join(" · ")} />
+        )}
+        {!!evidence.model_attempts?.length && (
+          <Meta label="Intentos de modelo" value={evidence.model_attempts.join(", ")} />
+        )}
+        {evidence.usage?.total_tokens != null && (
+          <Meta label="Tokens del evaluador" value={String(evidence.usage.total_tokens)} />
+        )}
+        {evidence.evaluator_revision && (
+          <Meta label="Versión del evaluador" value={evidence.evaluator_revision} />
+        )}
+        {evidence.duration_ms != null && (
+          <Meta label="Duración del evaluador" value={`${(evidence.duration_ms / 1000).toFixed(1)} s`} />
+        )}
+        {rule.decided_by && <Meta label="Decisión de" value={rule.decided_by} />}
+      </dl>
+      {evidence.target_rule_id && (
+        <div className="rounded-md border bg-muted/30 p-3 text-sm">
+          <strong>Aprendizaje en conflicto #{evidence.target_rule_id}</strong>
+          <p className="mt-1">{evidence.target_rule_text}</p>
+        </div>
+      )}
+      <div className="flex flex-wrap gap-3 text-sm">
+        {evidence.finding_url && (
+          <a href={evidence.finding_url} target="_blank" rel="noreferrer" className="underline">
+            Ver hallazgo en GitHub
+          </a>
+        )}
+        {evidence.reply_url && (
+          <a href={evidence.reply_url} target="_blank" rel="noreferrer" className="underline">
+            Ver respuesta en GitHub
+          </a>
+        )}
+      </div>
+    </section>
   )
 }
 

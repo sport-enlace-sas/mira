@@ -578,6 +578,13 @@ async def dispatch_github_event(
             logger.debug("Ignoring review comment from bot (%s)", rc_user)
             return "ignored"
         names = mention_names(bot_name, await app_auth.get_bot_identity())
+        if payload.get("comment", {}).get("in_reply_to_id"):
+            from mira.analysis.thread_learning import handle_github_thread_learning
+
+            if has_mention(rc_body, names):
+                background_tasks.add_task(handle_thread_reject, payload, app_auth, bot_name)
+            background_tasks.add_task(handle_github_thread_learning, payload, app_auth, bot_name)
+            return "processing"
         if has_mention(rc_body, names):
             background_tasks.add_task(handle_thread_reject, payload, app_auth, bot_name)
             return "processing"

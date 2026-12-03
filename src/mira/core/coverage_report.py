@@ -1,0 +1,162 @@
+"""Immutable inventories accompanying exact-SHA reviews."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+if TYPE_CHECKING:
+    from mira.ai.audit import ReviewTrace
+    from mira.models import PRInfo
+
+
+COVERAGE_STATES = ("reviewed", "ignored", "pending", "failed")
+
+
+def _dashboard_origin() -> str:
+    configured = os.environ.get("MIRA_PUBLIC_ORIGIN", "").strip()
+    railway_domain = os.environ.get("RAILWAY_PUBLIC_DOMAIN", "").strip()
+    origin = configured or (f"https://{railway_domain}" if railway_domain else "")
+    try:
+        url = urlsplit(origin)
+        if (
+            url.scheme in {"http", "https"}
+            and url.hostname
+            and not url.username
+            and not url.password
+            and url.path in {"", "/"}
+            and not url.query
+            and not url.fragment
+        ):
+            return f"{url.scheme}://{url.netloc}"
+    except ValueError:
+        pass
+    return ""
+
+
+def build_coverage_manifest(pr: PRInfo, payload: dict, *, job_id: int | None = None) -> dict:
+    files: list[dict] = []
+    counts = dict.fromkeys(COVERAGE_STATES, 0)
+    paths: set[str] = set()
+    inventory_complete = bool(payload.get("inventory_complete", True))
+    for entry in payload.get("files", []):
+        path = entry["path"]
+        if path in paths:
+            # Duplicates invalidate coverage. Keep a single inventory row for its path.
+            inventory_complete = False
+            continue
+        paths.add(path)
+        status = entry["status"] if entry["status"] in counts else "pending"
+        reason = " ".join(str(entry.get("reason") or "").split()[:5])
+        if status == "ignored" and not reason:
+            status = "pending"
+            reason = "Motivo de exclusión pendiente"
+        files.append(
+            {
+                "path": path,
+                "status": status,
+                "reason": reason,
+                "flow": entry.get("flow"),
+                "previous_path": entry.get("previous_path"),
+            }
+        )
+        counts[status] += 1
+    report_id = uuid4().hex
+    origin = _dashboard_origin()
+    return {
+        "id": report_id,
+        "created_at": time.time(),
+        "platform": pr.platform,
+        "repository": f"{pr.owner}/{pr.repo}",
+        "pr_number": pr.number,
+        "job_id": job_id,
+        "base_sha": pr.base_sha,
+        "head_sha": pr.head_sha,
+        "merge_base_sha": payload.get("merge_base_sha") or payload.get("merge_base"),
+        "policy_digest": payload.get("policy_digest"),
+        "policy_source": payload.get("policy_source"),
+        "inventory_complete": inventory_complete,
+        "complete": inventory_complete and not (counts["pending"] or counts["failed"]),
+        "counts": counts,
+        "files": sorted(files, key=lambda row: row["path"]),
+        "groups": payload.get("groups") or [],
+        "estimate": payload.get("estimate"),
+        "metrics": payload.get("metrics"),
+        "related_context": [
+            {key: item[key] for key in ("repository", "sha", "path")}
+            for item in payload.get("related_context", [])
+            if all(item.get(key) for key in ("repository", "sha", "path"))
+        ],
+        "url": f"{origin}/advisory-jobs/coverage/{report_id}" if origin else "",
+    }
+
+
+def _measurement(steps: list[dict]) -> dict:
+    attempts = [step for step in steps if step.get("result") != "skipped"]
+    usage = [step["usage"] for step in attempts if step.get("usage")]
+    return {
+        "models": sorted(
+            {
+                f"{step['provider']} / {step['model']}"
+                for step in attempts
+                if step.get("provider") and step.get("model")
+            }
+        ),
+        "calls": len(attempts),
+        "calls_with_usage": len(usage),
+        "input_tokens": sum(item.get("prompt_tokens", 0) for item in usage) if usage else None,
+        "output_tokens": sum(item.get("completion_tokens", 0) for item in usage) if usage else None,
+        **{
+            key: sum(step[key] for step in attempts if step.get(key) is not None)
+            if any(step.get(key) is not None for step in attempts)
+            else None
+            for key in ("session_wait_ms", "inference_ms")
+        },
+    }
+
+
+def _attach_trace(report: dict, trace: ReviewTrace) -> None:
+    steps_by_batch: dict[int, list[dict]] = {}
+    steps = []
+    for run in trace.runs.values():
+        run_steps = run["steps"]
+        steps.extend(run_steps)
+        if "review_batch" in run:
+            steps_by_batch.setdefault(run["review_batch"], []).extend(run_steps)
+    report["groups"] = [
+        {**group, **_measurement(steps_by_batch.get(group.get("id"), []))}
+        for group in report["groups"]
+    ]
+    report["metrics"] = {
+        **(report["metrics"] or {}),
+        **_measurement(steps),
+        "attempt_id": trace.id,
+        "attempt": trace.attempt,
+        "worker": trace.worker,
+        "analysis_duration_ms": max(0, round((time.monotonic() - trace.started_monotonic) * 1000)),
+    }
+
+
+async def persist_coverage_manifest(
+    pr: PRInfo, payload: dict, *, job_id: int | None = None, trace: ReviewTrace | None = None
+) -> dict:
+    from mira.ai.api import get_store
+    from mira.dashboard.api import _app_db
+
+    report = build_coverage_manifest(pr, payload, job_id=job_id)
+    store = get_store(_app_db)
+    if trace is not None:
+        _attach_trace(report, trace)
+        queue = await asyncio.to_thread(
+            store.rows, "SELECT next_attempt_at FROM mira_review_jobs WHERE id=?", (trace.job_id,)
+        )
+        if queue and 0 < float(queue[0][0]) <= trace.started_at:
+            report["metrics"]["observed_queue_ms"] = round(
+                (trace.started_at - float(queue[0][0])) * 1000
+            )
+    await asyncio.to_thread(store.save_review_coverage, report)
+    return report

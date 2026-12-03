@@ -119,6 +119,7 @@ async def run_pr_review(
     trace: ReviewTrace | None = None,
     snapshot_guard: Callable[[], Awaitable[bool]] | None = None,
     force_full_review: bool = False,
+    resume_checkpoints: bool = False,
 ) -> bool:
     """Platform-neutral review core: review a PR/MR and post the result.
 
@@ -154,6 +155,7 @@ async def run_pr_review(
         can_publish=publish_guard,
         trace=trace,
         snapshot_guard=snapshot_guard,
+        resume_checkpoints=resume_checkpoints,
     )
 
     from mira.dashboard.api import _app_db

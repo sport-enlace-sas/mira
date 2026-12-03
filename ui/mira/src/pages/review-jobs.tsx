@@ -293,6 +293,13 @@ function JobCard({
             <div className="flex flex-wrap items-center justify-between gap-2">
               <JobActions job={job} acting={acting} isAdmin={isAdmin} canDiagnose={canDiagnose} hasNewer={hasNewer} onAction={onAction} />
               <div className="flex flex-wrap gap-2">
+                {result?.coverage_manifest_id && (
+                  <Button asChild variant="outline" className="h-9 px-3">
+                    <Link to={"/advisory-jobs/coverage/" + result.coverage_manifest_id}>
+                      <ListChecks aria-hidden="true" />Ver cobertura
+                    </Link>
+                  </Button>
+                )}
                 {result?.report_url && (
                   <Button asChild variant="outline" className="h-9 px-3">
                     <a href={result.report_url} target="_blank" rel="noreferrer">

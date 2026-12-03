@@ -226,6 +226,12 @@ class OverlapConfig(BaseModel):
     title_similarity_threshold: float = Field(default=0.4, ge=0.0, le=1.0)
 
 
+class RelatedReviewContract(BaseModel):
+    package: str
+    path: str = "package.json"
+    consumers: dict[str, list[str]] = Field(default_factory=dict)
+
+
 class ReviewConfig(BaseModel):
     context_lines: int = Field(default=3, ge=0)
     # Total diff size cap. Above this, the diff is *not* truncated arbitrarily —
@@ -233,6 +239,9 @@ class ReviewConfig(BaseModel):
     # until the diff fits. Skipped files are listed in the walkthrough so the
     # user can invoke `@miracodeai review-rest` to review them.
     max_diff_size: int = 250_000
+    exact_coverage: bool = False
+    coverage_defaults: dict[str, list[dict[str, str]]] = Field(default_factory=dict)
+    related_contracts: dict[str, RelatedReviewContract] = Field(default_factory=dict)
     # Per-file size cap. A single huge file (lockfile, generated SDK, etc.)
     # gets skipped before chunking even starts.
     max_file_size: int = 50_000
@@ -479,6 +488,9 @@ _DEPLOYMENT_ONLY_REVIEW_KEYS = frozenset(
         "ocr_timeout_seconds",
         "ocr_max_rule_groups",
         "queue_workers",
+        "exact_coverage",
+        "coverage_defaults",
+        "related_contracts",
     }
 )
 

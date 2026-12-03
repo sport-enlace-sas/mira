@@ -1,5 +1,5 @@
 import { useState } from "react"
-import { Navigate } from "react-router"
+import { Navigate, useLocation } from "react-router"
 
 import { Button } from "@/components/ui/button"
 import {
@@ -16,6 +16,7 @@ import { useDocumentTitle } from "@/lib/hooks"
 export function LoginPage() {
   useDocumentTitle("Sign in")
   const { user, loading, login } = useAuth()
+  const { state } = useLocation()
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
   const [error, setError] = useState<string | null>(null)
@@ -30,7 +31,9 @@ export function LoginPage() {
   }
 
   if (user) {
-    return <Navigate to="/" replace />
+    const path = state?.pathname
+    const coverage = typeof path === "string" && /^\/advisory-jobs\/coverage\/[a-f0-9]{32}$/.test(path)
+    return <Navigate to={coverage ? path : "/"} replace />
   }
 
   const handleSubmit = async (e: React.FormEvent) => {
