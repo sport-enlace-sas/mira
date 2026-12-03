@@ -8,7 +8,7 @@ import subprocess
 import pytest
 
 from mira.core.diff_parser import parse_diff
-from mira.core.flow_orchestrator import plan_flow_chunks
+from mira.core.flow_orchestrator import domain_for_path, plan_flow_chunks
 from mira.core.review_snapshot import fetch_review_snapshot, parse_exclusions
 from mira.models import FileChangeType, FileDiff, HunkInfo, PRInfo
 
@@ -125,3 +125,16 @@ def test_exclusion_policy_rejects_blanket_pattern_and_long_reason():
         parse_exclusions(
             b"coverage: {exclude: [{pattern: generated.json, reason: 'only five words at a time'}]}"
         )
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "apps/backends/gannar-api/src/shared/services/email/email-template.service.ts",
+        "apps/frontends/gannar-bo/src/app/settings/emails/email-editor.tsx",
+        "packages/database/migrations/0175_transactional_email_templates.sql",
+        "packages/trpc/src/schemas/email-monitor.schemas.ts",
+    ],
+)
+def test_transactional_email_flow_groups_layers_together(path):
+    assert domain_for_path(path) == "transactional-email"

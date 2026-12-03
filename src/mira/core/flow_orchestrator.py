@@ -36,6 +36,8 @@ _DOMAINS = (
     ("identity", {"auth", "identity", "login", "oauth", "session", "sessions", "mfa", "kyc"}),
     ("sportsbook", {"sportsbook", "sports", "bets", "betting", "first-v1"}),
     ("casino", {"casino", "gameplay", "games", "games-v2", "aleaplay"}),
+    ("transactional-email", {"email", "emails", "mailer", "correo"}),
+    ("authorization", {"permission", "permissions", "authorization", "rbac"}),
     ("affiliates", {"affiliate", "affiliates", "afiliados", "commissions", "affiliate-network"}),
     ("reporting", {"report", "reports", "reporting", "reconciliation", "finance", "analytics"}),
     ("infrastructure", {"pulumi", "terraform", "infrastructure", ".github", "deploy", "docker"}),

@@ -1655,9 +1655,6 @@ class ReviewEngine:
                         "Any findings are posted as review comments.",
                     )
 
-        if self.dry_run:
-            return result
-
         try:
             import json as _json
 
