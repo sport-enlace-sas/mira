@@ -1,0 +1,233 @@
+"""GitHub PR inventory and patch fixed to Git objects before review."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import fnmatch
+import hashlib
+import json
+import os
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
+
+import yaml
+
+from mira.models import PRInfo
+
+_FULL_SHA = re.compile(r"[0-9a-f]{40}")
+_REPO_PART = re.compile(r"[A-Za-z0-9_.-]{1,100}")
+
+
+@dataclass(frozen=True)
+class ChangedPath:
+    path: str
+    previous_path: str | None = None
+
+
+@dataclass(frozen=True)
+class ReviewSnapshot:
+    diff: str
+    paths: tuple[ChangedPath, ...]
+    exclusions: tuple[tuple[str, str], ...]
+    merge_base: str
+    policy_source: str = "repository"
+
+    @property
+    def policy_digest(self) -> str:
+        return hashlib.sha256(json.dumps(self.exclusions, ensure_ascii=False).encode()).hexdigest()
+
+    def exclusion(self, file: ChangedPath) -> str:
+        if file.previous_path and not self.ignored_reason(file.previous_path):
+            return ""
+        return self.ignored_reason(file.path)
+
+    def ignored_reason(self, path: str) -> str:
+        # Keep the policy itself in review scope, even when a rule matches it.
+        if path == ".mira.yaml" or path == ".mira.yml":
+            return ""
+        for pattern, reason in self.exclusions:
+            # fnmatch alone matches literal '/' through '*'. Match each path
+            # segment separately so package snapshots cannot escape their directory.
+            path_segments, glob_segments = path.split("/"), pattern.split("/")
+            if len(path_segments) == len(glob_segments) and all(
+                fnmatch.fnmatchcase(segment, glob)
+                for segment, glob in zip(path_segments, glob_segments, strict=True)
+            ):
+                return reason
+        return ""
+
+
+def parse_exclusions(config: bytes) -> tuple[tuple[str, str], ...]:
+    if len(config) > 64_000:
+        raise ValueError("Repository review configuration exceeds size limit")
+    data = yaml.safe_load(config) or {}
+    if not isinstance(data, dict) or "coverage" not in data:
+        return ()
+    coverage = data["coverage"]
+    if not isinstance(coverage, dict) or set(coverage) - {"exclude"}:
+        raise ValueError("Invalid coverage configuration")
+    rules = coverage.get("exclude", [])
+    if not isinstance(rules, list) or len(rules) > 100:
+        raise ValueError("Invalid coverage exclusions")
+    parsed = []
+    for rule in rules:
+        if not isinstance(rule, dict) or set(rule) != {"pattern", "reason"}:
+            raise ValueError("Invalid review exclusion")
+        pattern, reason = rule["pattern"], rule["reason"]
+        if (
+            not isinstance(pattern, str)
+            or not pattern
+            or pattern == "*"
+            or "**" in pattern
+            or any(part in {"", ".", ".."} for part in pattern.split("/"))
+            or not isinstance(reason, str)
+            or not 1 <= len(reason.split()) <= 5
+            or len(reason) > 75
+            or any(not char.isprintable() for char in reason)
+        ):
+            raise ValueError("Invalid review exclusion pattern or reason")
+        parsed.append((pattern, reason))
+    return tuple(parsed)
+
+
+def parse_name_status(data: bytes) -> tuple[ChangedPath, ...]:
+    fields = iter(data.decode("utf-8", errors="backslashreplace").split("\0")[:-1])
+    paths = []
+    for status in fields:
+        first = next(fields)
+        if status.startswith(("R", "C")):
+            paths.append(ChangedPath(next(fields), first))
+        else:
+            paths.append(ChangedPath(first))
+    return tuple(paths)
+
+
+async def fetch_review_snapshot(
+    pr: PRInfo, token: str, *, fallback_exclusions: list[dict[str, str]] | None = None
+) -> ReviewSnapshot:
+    if (
+        not _FULL_SHA.fullmatch(pr.base_sha)
+        or not _FULL_SHA.fullmatch(pr.head_sha)
+        or urlsplit(pr.url).hostname != "github.com"
+        or any(
+            not _REPO_PART.fullmatch(part) or part in {".", ".."} for part in (pr.owner, pr.repo)
+        )
+    ):
+        raise ValueError("GitHub review requires valid base and head commits")
+
+    with TemporaryDirectory(prefix="mira-review-objects-") as directory:
+        root = Path(directory)
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_TERMINAL_PROMPT": "0",
+        }
+        credential = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+        auth = {
+            **env,
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraHeader",
+            "GIT_CONFIG_VALUE_0": f"Authorization: Basic {credential}",
+        }
+
+        async def git(*args: str, authenticated: bool = False, missing_ok: bool = False) -> bytes:
+            proc = await asyncio.create_subprocess_exec(
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "http.followRedirects=false",
+                "-c",
+                "core.quotePath=false",
+                *args,
+                cwd=root,
+                env=auth if authenticated else env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                async with asyncio.timeout(180):
+                    assert proc.stdout is not None
+                    buffer = bytearray()
+                    while block := await proc.stdout.read(64 * 1024):
+                        buffer.extend(block)
+                        if len(buffer) > 160 * 1024 * 1024:
+                            raise ValueError("Git review output exceeds processing budget")
+                    status = await proc.wait()
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+            if status:
+                if missing_ok:
+                    return b""
+                raise ValueError(f"Git {args[0]} failed while preparing review")
+            return bytes(buffer)
+
+        await git("init", "--bare", "--quiet")
+        remote = f"https://github.com/{pr.owner}/{pr.repo}.git"
+        refs = (pr.base_sha, pr.head_sha)
+        await git(
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--depth=256",
+            remote,
+            *refs,
+            authenticated=True,
+        )
+        merge_base = await git("merge-base", *refs, missing_ok=True)
+        if not merge_base:
+            await git(
+                "fetch",
+                "--unshallow",
+                "--no-tags",
+                "--no-recurse-submodules",
+                remote,
+                *refs,
+                authenticated=True,
+            )
+            merge_base = await git("merge-base", *refs)
+
+        config = b""
+        policy_source = "none"
+        for name in (".mira.yaml", ".mira.yml"):
+            # Read only blobs explicitly present at the base (not the proposed policy).
+            entry = await git("ls-tree", pr.base_sha, "--", name)
+            if entry.startswith(b"100644 blob ") or entry.startswith(b"100755 blob "):
+                config = await git("show", f"{pr.base_sha}:{name}")
+                policy_data = yaml.safe_load(config) if len(config) <= 64_000 else {}
+                if isinstance(policy_data, dict) and "coverage" in policy_data:
+                    policy_source = "repository"
+                break
+        exclusions = parse_exclusions(config)
+        if policy_source == "none" and fallback_exclusions:
+            exclusions = parse_exclusions(
+                yaml.safe_dump({"coverage": {"exclude": fallback_exclusions}}).encode()
+            )
+            policy_source = "deployment"
+        base = merge_base.decode("ascii").strip()
+        diff_args = ("diff", "--no-ext-diff", "--no-textconv", "--find-renames", base, pr.head_sha)
+        inventory = parse_name_status(await git(*diff_args, "--name-status", "-z"))
+        classification = ReviewSnapshot("", inventory, exclusions, base)
+        ignored = [
+            path
+            for file in inventory
+            if classification.exclusion(file)
+            for path in [file.path, file.previous_path]
+            if path is not None
+        ]
+        # Removing both sides of renames could hide a meaningful change if the old
+        # path was reused by another file. Keep dual-sided paths in the patch.
+        referenced = {file.path for file in inventory if not classification.exclusion(file)}
+        exclude_paths = [f":(exclude,literal){path}" for path in ignored if path not in referenced]
+        args = (*diff_args, "--", *exclude_paths) if exclude_paths else diff_args
+        patch = await git(*args)
+        return ReviewSnapshot(
+            patch.decode("utf-8", errors="replace"), inventory, exclusions, base, policy_source
+        )

@@ -496,6 +496,11 @@ class FlowProvider:
             "status": "running",
             "steps": [],
         }
+        from mira.core.flow_orchestrator import active_review_group
+
+        review_group = active_review_group.get()
+        if review_group is not None:
+            run["review_group"], run["review_batch"] = review_group
         if self.shared.get("worker") is not None:
             run["worker"] = self.shared["worker"]
         self.last_run_id = run["id"]
@@ -664,6 +669,7 @@ class FlowProvider:
                             duration_ms=int((time.monotonic() - started) * 1000),
                         )
                         self.shared["last_success_provider"] = connection["provider"]
+                        self.shared["last_success_model"] = node.model
                         run["status"] = "success"
                         return result
                     except asyncio.CancelledError:

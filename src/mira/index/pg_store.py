@@ -206,7 +206,10 @@ CREATE TABLE IF NOT EXISTS learned_rules (
     status TEXT NOT NULL DEFAULT 'approved',
     created_by TEXT NOT NULL DEFAULT '',
     created_at DOUBLE PRECISION NOT NULL DEFAULT 0,
-    updated_at DOUBLE PRECISION NOT NULL DEFAULT 0
+    updated_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+    evidence TEXT NOT NULL DEFAULT '{}',
+    audit_key TEXT NOT NULL DEFAULT '',
+    decided_by TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS package_manifests (
@@ -303,6 +306,22 @@ def _get_conn(url: str) -> Any:
                     "ALTER TABLE learned_rules ADD COLUMN IF NOT EXISTS created_by "
                     "TEXT NOT NULL DEFAULT ''"
                 )
+                cur.execute(
+                    "ALTER TABLE learned_rules ADD COLUMN IF NOT EXISTS evidence "
+                    "TEXT NOT NULL DEFAULT '{}'"
+                )
+                cur.execute(
+                    "ALTER TABLE learned_rules ADD COLUMN IF NOT EXISTS audit_key "
+                    "TEXT NOT NULL DEFAULT ''"
+                )
+                cur.execute(
+                    "ALTER TABLE learned_rules ADD COLUMN IF NOT EXISTS decided_by "
+                    "TEXT NOT NULL DEFAULT ''"
+                )
+                cur.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS learned_rules_audit_key "
+                    "ON learned_rules(owner, repo, audit_key) WHERE audit_key <> ''"
+                )
             _schema_initialized = True
         return _pg_conn
 
@@ -349,7 +368,7 @@ def list_learned_rules_org_wide(
         cur.execute(
             "SELECT id, owner, repo, rule_text, source_signal, category, "
             "path_pattern, sample_count, active, status, created_by, "
-            "created_at, updated_at "
+            "created_at, updated_at, evidence, decided_by "
             f"FROM learned_rules {where} "
             "ORDER BY updated_at DESC LIMIT %s",
             params,
@@ -370,6 +389,8 @@ def list_learned_rules_org_wide(
             "created_by": r[10],
             "created_at": r[11],
             "updated_at": r[12],
+            "evidence": json.loads(r[13]),
+            "decided_by": r[14],
         }
         for r in rows
     ]
@@ -1554,8 +1575,8 @@ class PgIndexStore(_StoreSharedMixin):
     ) -> LearnedRuleRow:
         now = time.time()
         existing = self._fetchone(
-            "SELECT id, status FROM learned_rules WHERE owner=%s AND repo=%s "
-            "AND category=%s AND path_pattern=%s",
+            "SELECT id FROM learned_rules WHERE owner=%s AND repo=%s "
+            "AND category=%s AND path_pattern=%s AND audit_key=''",
             (self._owner, self._repo, category, path_pattern),
         )
         if existing:
@@ -1563,21 +1584,13 @@ class PgIndexStore(_StoreSharedMixin):
             with self._cursor() as cur:
                 cur.execute(
                     "UPDATE learned_rules SET rule_text=%s, source_signal=%s, "
-                    "sample_count=%s, updated_at=%s WHERE id=%s",
+                    "sample_count=%s, updated_at=%s WHERE id=%s AND status='pending'",
                     (rule_text, source_signal, sample_count, now, existing[0]),
                 )
             self._commit()
-            return LearnedRuleRow(
-                id=existing[0],
-                rule_text=rule_text,
-                source_signal=source_signal,
-                category=category,
-                path_pattern=path_pattern,
-                sample_count=sample_count,
-                status=existing[1],
-                created_at=now,
-                updated_at=now,
-            )
+            current = self.get_learned_rule(existing[0])
+            if current is not None:
+                return current
         with self._cursor() as cur:
             cur.execute(
                 "INSERT INTO learned_rules "
@@ -1613,8 +1626,94 @@ class PgIndexStore(_StoreSharedMixin):
 
     _LR_COLS = (
         "id, rule_text, source_signal, category, path_pattern, "
-        "sample_count, active, status, created_by, created_at, updated_at"
+        "sample_count, active, status, created_by, created_at, updated_at, evidence, decided_by"
     )
+
+    def has_thread_learning(self, audit_key: str) -> bool:
+        return (
+            self._fetchone(
+                "SELECT id FROM learned_rules WHERE owner=%s AND repo=%s AND audit_key=%s",
+                (self._owner, self._repo, audit_key),
+            )
+            is not None
+        )
+
+    def find_thread_review(self, pr_number: int, comment_id: int) -> tuple | None:
+        return self._fetchone(
+            "SELECT r.id, r.head_sha, r.created_at FROM review_comments c "
+            "JOIN review_events r ON r.id=c.review_id AND r.pr_number=c.pr_number "
+            "AND r.owner=c.owner AND r.repo=c.repo "
+            "WHERE c.owner=%s AND c.repo=%s AND c.pr_number=%s AND c.github_comment_id=%s "
+            "ORDER BY c.id DESC LIMIT 1",
+            (self._owner, self._repo, pr_number, comment_id),
+        )
+
+    def record_thread_learnings(
+        self, proposals: list[tuple[str, str, str, str, str, dict]]
+    ) -> None:
+        """Persist append-only assessment facts and pending changes for this repo."""
+        if not proposals:
+            return
+        now = time.time()
+        placeholders = ",".join(["(%s,%s,%s,%s,%s,%s,%s,%s,1,1,'pending',%s,%s)"] * len(proposals))
+        params = tuple(
+            value
+            for key, source, category, path, text, evidence in proposals
+            for value in (
+                self._owner,
+                self._repo,
+                key,
+                source,
+                category,
+                path,
+                text,
+                json.dumps(evidence),
+                now,
+                now,
+            )
+        )
+        with self._cursor() as cur:
+            cur.execute(
+                "INSERT INTO learned_rules "
+                "(owner,repo,audit_key,source_signal,category,path_pattern,rule_text,evidence,"
+                "sample_count,active,status,created_at,updated_at) "
+                f"VALUES {placeholders} "
+                "ON CONFLICT (owner,repo,audit_key) WHERE audit_key <> '' DO NOTHING",
+                params,
+            )
+        self._commit()
+
+    def approve_thread_conflict(
+        self, rule_id: int, target_id: int, target_revision: float, decided_by: str
+    ) -> bool:
+        """Retire only the unchanged scoped rule recorded in the pending proposal."""
+        now = time.time()
+        with self._cursor() as cur:
+            cur.execute(
+                "WITH proposal AS (SELECT id FROM learned_rules "
+                "WHERE id=%s AND owner=%s AND repo=%s AND status='pending' "
+                "AND source_signal='thread_conflict' FOR UPDATE), "
+                "target AS (UPDATE learned_rules SET active=0, updated_at=%s "
+                "WHERE id=%s AND owner=%s AND repo=%s AND status='approved' AND active=1 "
+                "AND updated_at=%s AND EXISTS(SELECT 1 FROM proposal) RETURNING id) "
+                "UPDATE learned_rules SET status='approved', updated_at=%s, decided_by=%s "
+                "WHERE id IN (SELECT id FROM proposal) AND EXISTS(SELECT 1 FROM target)",
+                (
+                    rule_id,
+                    self._owner,
+                    self._repo,
+                    now,
+                    target_id,
+                    self._owner,
+                    self._repo,
+                    target_revision,
+                    now,
+                    decided_by,
+                ),
+            )
+            applied = cur.rowcount == 1
+        self._commit()
+        return applied
 
     def _row_to_learned_rule(self, r: tuple) -> LearnedRuleRow:
         return LearnedRuleRow(
@@ -1629,12 +1728,15 @@ class PgIndexStore(_StoreSharedMixin):
             created_by=r[8],
             created_at=r[9],
             updated_at=r[10],
+            evidence=json.loads(r[11]),
+            decided_by=r[12],
         )
 
     def list_active_learned_rules(self) -> list[LearnedRuleRow]:
         rows = self._fetchall(
             f"SELECT {self._LR_COLS} FROM learned_rules "
             "WHERE owner=%s AND repo=%s AND active=1 AND status='approved' "
+            "AND source_signal NOT IN ('thread_assessment', 'thread_conflict') "
             "ORDER BY sample_count DESC",
             (self._owner, self._repo),
         )
@@ -1708,12 +1810,13 @@ class PgIndexStore(_StoreSharedMixin):
             )
         self._commit()
 
-    def set_learned_rule_status(self, rule_id: int, status: str) -> None:
+    def set_learned_rule_status(self, rule_id: int, status: str, decided_by: str = "") -> None:
         with self._cursor() as cur:
             cur.execute(
-                "UPDATE learned_rules SET status=%s, updated_at=%s "
-                "WHERE id=%s AND owner=%s AND repo=%s",
-                (status, time.time(), rule_id, self._owner, self._repo),
+                "UPDATE learned_rules SET status=%s, updated_at=%s, decided_by=%s "
+                "WHERE id=%s AND owner=%s AND repo=%s "
+                "AND (source_signal <> 'thread_conflict' OR status <> 'approved')",
+                (status, time.time(), decided_by, rule_id, self._owner, self._repo),
             )
         self._commit()
 

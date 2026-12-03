@@ -148,6 +148,32 @@ export interface VulnerabilitySummary {
   unknown: number
 }
 
+export interface ThreadLearningEvidence {
+  verdict?: "correct" | "incorrect" | "inconclusive"
+  reason?: string
+  sha?: string
+  reply_sha?: string
+  review_id?: number
+  review_sha?: string
+  reviewed_at?: number
+  path?: string
+  anchor_line?: number
+  lines?: number[]
+  actor?: string
+  pr?: number
+  finding_comment_id?: number
+  finding_url?: string
+  reply_url?: string
+  model_attempts?: string[]
+  model?: string
+  provider?: string
+  usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number }
+  duration_ms?: number
+  evaluator_revision?: string
+  target_rule_id?: number
+  target_rule_text?: string
+}
+
 export interface LearnedRuleModel {
   id: number
   rule_text: string
@@ -159,6 +185,8 @@ export interface LearnedRuleModel {
   status: "pending" | "approved" | "rejected"
   created_by: string
   updated_at: number
+  evidence?: ThreadLearningEvidence
+  decided_by?: string
 }
 
 export interface OrgLearnedRuleModel extends LearnedRuleModel {
@@ -466,6 +494,7 @@ export interface ReviewAuditResult {
   findings_count: number | null
   report_url: string | null
   report_kind: "walkthrough" | "check" | null
+  coverage_manifest_id?: string | null
 }
 
 export interface ReviewAuditSummary {

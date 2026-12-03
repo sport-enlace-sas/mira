@@ -290,6 +290,45 @@ def _link_text(value: str) -> str:
     return _single_line(value).replace("[", "\\[").replace("]", "\\]")
 
 
+def _coverage_path(path: str) -> str:
+    # Git allows backticks and line breaks in filenames. A code span with a
+    # dynamic fence keeps the displayed path complete and inert in Markdown.
+    path = path.replace("\r", "\\r").replace("\n", "\\n")
+    fence = "`" * (max(map(len, re.findall(r"`+", path)), default=0) + 1)
+    return f"{fence} {path} {fence}"
+
+
+def _coverage_manifest_lines(manifest: dict, *, byte_budget: int) -> list[str]:
+    sections: list[str] = []
+    groups: dict[str, list[dict]] = {"reviewed": [], "ignored": [], "pending": [], "failed": []}
+    for entry in manifest["files"]:
+        groups[entry["status"]].append(entry)
+    for label, entries in (
+        ("Files reviewed", groups["reviewed"]),
+        ("Files ignored", groups["ignored"]),
+        ("Files pending or failed", [*groups["pending"], *groups["failed"]]),
+    ):
+        if not entries and label == "Files pending or failed":
+            continue
+        sections.extend(["", "<details>", f"<summary>{label} ({len(entries)})</summary>", ""])
+        for entry in entries:
+            reason = _link_text(entry["reason"]) if entry["reason"] else ""
+            suffix = f" — {reason}" if reason else ""
+            sections.append(f"- {_coverage_path(entry['path'])}{suffix}")
+        if not entries:
+            sections.append("No files in this category.")
+        sections.extend(["", "</details>"])
+
+    link = (
+        f"[Open complete coverage manifest]({manifest['url']})"
+        if manifest["url"]
+        else f"Complete coverage manifest: `{manifest['id']}` (Mira dashboard)"
+    )
+    if len("\n".join(sections).encode("utf-8")) > byte_budget:
+        return ["", "The complete file lists are available in the coverage manifest.", "", link]
+    return [*sections, "", link]
+
+
 def _route_from_path(path: str) -> str | None:
     normalized = path.replace("\\", "/")
     if _NEXT_ROOT_PAGE_RE.search(normalized):
@@ -623,6 +662,7 @@ def build_compact_audit_report(
     failure_notice: str = "",
     unverified_findings: list[ReviewComment] | None = None,
     audit_progress: str = "",
+    coverage_manifest: dict | None = None,
 ) -> str:
     """Render one high-signal, immutable audit comment for a reviewed SHA."""
     parts = [
@@ -640,6 +680,10 @@ def build_compact_audit_report(
             parts.append(_single_line(confidence.reason, 450))
     if failure_notice:
         parts.extend(["", "**Review failed**", "", failure_notice])
+    elif failed_chunks and coverage_manifest is not None:
+        parts.extend(
+            ["", f"> **Review incomplete:** {failed_chunks} of {total_chunks} chunks failed."]
+        )
     elif failed_chunks:
         paths = failed_paths or []
         shown_paths = ", ".join(f"`{_code_span(path)}`" for path in paths[:8])
@@ -717,12 +761,28 @@ def build_compact_audit_report(
         ]
     )
 
-    coverage = [f"{reviewed_files} file{'s' if reviewed_files != 1 else ''} reviewed"]
+    if coverage_manifest is None:
+        coverage = [f"{reviewed_files} file{'s' if reviewed_files != 1 else ''} reviewed"]
+    else:
+        counts = coverage_manifest["counts"]
+        coverage = [
+            f"{counts['reviewed']} reviewed",
+            f"{counts['ignored']} ignored by policy",
+            f"{counts['pending']} pending",
+            f"{counts['failed']} failed",
+            f"{sum(counts.values())} inventoried",
+        ]
     coverage.append(f"{total_comments} new finding{'s' if total_comments != 1 else ''}")
     if existing_issues:
         coverage.append(f"{existing_issues} prior unresolved")
     parts.extend(["", "### Coverage", "", " · ".join(coverage)])
-    if skipped_paths:
+    if coverage_manifest is not None:
+        base = coverage_manifest["base_sha"]
+        head = coverage_manifest["head_sha"]
+        parts.extend(["", f"Base `{base}` · Head `{head}`"])
+        if not coverage_manifest["complete"]:
+            parts.append("> **Coverage incomplete.** See the manifest for unresolved files.")
+    elif skipped_paths:
         total = len(total_paths) if total_paths else reviewed_files + len(skipped_paths)
         parts.append(
             f"> {len(skipped_paths)} of {total} files were skipped. "
@@ -757,8 +817,14 @@ def build_compact_audit_report(
             ]
         )
 
-    technical_evidence = impact.technical_evidence_lines()
-    if technical_evidence:
-        parts.extend(["", *technical_evidence])
+    if coverage_manifest is not None:
+        # Stay comfortably below GitHub's comment size limit. The immutable
+        # manifest contains the complete lists even when an inline copy won't fit.
+        byte_budget = 58_000 - len("\n".join(parts).encode("utf-8"))
+        parts.extend(_coverage_manifest_lines(coverage_manifest, byte_budget=byte_budget))
+    else:
+        technical_evidence = impact.technical_evidence_lines()
+        if technical_evidence:
+            parts.extend(["", *technical_evidence])
     parts.extend(["", f"> Comment `@{bot_name} help` for available commands."])
     return "\n".join(parts)

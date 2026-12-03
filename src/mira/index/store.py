@@ -177,7 +177,10 @@ CREATE TABLE IF NOT EXISTS learned_rules (
     -- Username of the admin who authored a manual rule; '' for synthesized.
     created_by TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL DEFAULT 0,
-    updated_at REAL NOT NULL DEFAULT 0
+    updated_at REAL NOT NULL DEFAULT 0,
+    evidence TEXT NOT NULL DEFAULT '{}',
+    audit_key TEXT NOT NULL DEFAULT '',
+    decided_by TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS package_manifests (
@@ -346,6 +349,8 @@ class LearnedRuleRow:
     created_by: str = ""
     created_at: float = 0.0
     updated_at: float = 0.0
+    evidence: dict = field(default_factory=dict)
+    decided_by: str = ""
 
 
 @dataclass
@@ -427,6 +432,22 @@ class IndexStore(_StoreSharedMixin):
             self._conn.execute(
                 "ALTER TABLE learned_rules ADD COLUMN created_by TEXT NOT NULL DEFAULT ''"
             )
+        if "evidence" not in lr_cols:
+            self._conn.execute(
+                "ALTER TABLE learned_rules ADD COLUMN evidence TEXT NOT NULL DEFAULT '{}'"
+            )
+        if "audit_key" not in lr_cols:
+            self._conn.execute(
+                "ALTER TABLE learned_rules ADD COLUMN audit_key TEXT NOT NULL DEFAULT ''"
+            )
+        if "decided_by" not in lr_cols:
+            self._conn.execute(
+                "ALTER TABLE learned_rules ADD COLUMN decided_by TEXT NOT NULL DEFAULT ''"
+            )
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS learned_rules_audit_key "
+            "ON learned_rules(audit_key) WHERE audit_key <> ''"
+        )
         self._conn.commit()
 
     @classmethod
@@ -1343,7 +1364,8 @@ class IndexStore(_StoreSharedMixin):
     ) -> LearnedRuleRow:
         now = time.time()
         existing = self._conn.execute(
-            "SELECT id, status FROM learned_rules WHERE category = ? AND path_pattern = ?",
+            "SELECT id FROM learned_rules WHERE category = ? AND path_pattern = ? "
+            "AND audit_key = ''",
             (category, path_pattern),
         ).fetchone()
         if existing:
@@ -1351,21 +1373,13 @@ class IndexStore(_StoreSharedMixin):
             # must never silently re-activate a rejected rule or auto-approve.
             self._conn.execute(
                 "UPDATE learned_rules SET rule_text = ?, source_signal = ?, "
-                "sample_count = ?, updated_at = ? WHERE id = ?",
+                "sample_count = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
                 (rule_text, source_signal, sample_count, now, existing[0]),
             )
             self._conn.commit()
-            return LearnedRuleRow(
-                id=existing[0],
-                rule_text=rule_text,
-                source_signal=source_signal,
-                category=category,
-                path_pattern=path_pattern,
-                sample_count=sample_count,
-                status=existing[1],
-                created_at=now,
-                updated_at=now,
-            )
+            current = self.get_learned_rule(existing[0])
+            if current is not None:
+                return current
         cur = self._conn.execute(
             "INSERT INTO learned_rules "
             "(rule_text, source_signal, category, path_pattern, sample_count, "
@@ -1388,6 +1402,62 @@ class IndexStore(_StoreSharedMixin):
             updated_at=now,
         )
 
+    def has_thread_learning(self, audit_key: str) -> bool:
+        return (
+            self._conn.execute(
+                "SELECT id FROM learned_rules WHERE audit_key = ?",
+                (audit_key,),
+            ).fetchone()
+            is not None
+        )
+
+    def find_thread_review(self, pr_number: int, comment_id: int) -> tuple | None:
+        return self._conn.execute(
+            "SELECT r.id, r.head_sha, r.created_at FROM review_comments c "
+            "JOIN review_events r ON r.id=c.review_id AND r.pr_number=c.pr_number "
+            "WHERE c.pr_number=? AND c.github_comment_id=? ORDER BY c.id DESC LIMIT 1",
+            (pr_number, comment_id),
+        ).fetchone()
+
+    def record_thread_learnings(
+        self, proposals: list[tuple[str, str, str, str, str, dict]]
+    ) -> None:
+        """Persist append-only assessment facts and pending changes for this repo."""
+        now = time.time()
+        with self._conn:
+            self._conn.executemany(
+                "INSERT INTO learned_rules "
+                "(audit_key,source_signal,category,path_pattern,rule_text,evidence,"
+                "sample_count,active,status,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,1,1,'pending',?,?) "
+                "ON CONFLICT (audit_key) WHERE audit_key <> '' DO NOTHING",
+                [
+                    (key, source, category, path, text, json.dumps(evidence), now, now)
+                    for key, source, category, path, text, evidence in proposals
+                ],
+            )
+
+    def approve_thread_conflict(
+        self, rule_id: int, target_id: int, target_revision: float, decided_by: str
+    ) -> bool:
+        """Retire only the unchanged scoped rule recorded in the pending proposal."""
+        now = time.time()
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE learned_rules SET active=0, updated_at=? "
+                "WHERE id=? AND status='approved' AND active=1 AND updated_at=? "
+                "AND EXISTS(SELECT 1 FROM learned_rules WHERE id=? AND status='pending' "
+                "AND source_signal='thread_conflict')",
+                (now, target_id, target_revision, rule_id),
+            )
+            if cur.rowcount != 1:
+                return False
+            self._conn.execute(
+                "UPDATE learned_rules SET status='approved', updated_at=?, decided_by=? WHERE id=?",
+                (now, decided_by, rule_id),
+            )
+        return True
+
     def _row_to_learned_rule(self, r: tuple) -> LearnedRuleRow:
         return LearnedRuleRow(
             id=r[0],
@@ -1401,18 +1471,22 @@ class IndexStore(_StoreSharedMixin):
             created_by=r[8],
             created_at=r[9],
             updated_at=r[10],
+            evidence=json.loads(r[11]),
+            decided_by=r[12],
         )
 
     _LR_COLS = (
         "id, rule_text, source_signal, category, path_pattern, "
-        "sample_count, active, status, created_by, created_at, updated_at"
+        "sample_count, active, status, created_by, created_at, updated_at, evidence, decided_by"
     )
 
     def list_active_learned_rules(self) -> list[LearnedRuleRow]:
         # Only approved + enabled rules feed reviews.
         rows = self._conn.execute(
             f"SELECT {self._LR_COLS} FROM learned_rules "
-            "WHERE active = 1 AND status = 'approved' ORDER BY sample_count DESC"
+            "WHERE active = 1 AND status = 'approved' "
+            "AND source_signal NOT IN ('thread_assessment', 'thread_conflict') "
+            "ORDER BY sample_count DESC"
         ).fetchall()
         return [self._row_to_learned_rule(r) for r in rows]
 
@@ -1481,10 +1555,11 @@ class IndexStore(_StoreSharedMixin):
         )
         self._conn.commit()
 
-    def set_learned_rule_status(self, rule_id: int, status: str) -> None:
+    def set_learned_rule_status(self, rule_id: int, status: str, decided_by: str = "") -> None:
         self._conn.execute(
-            "UPDATE learned_rules SET status = ?, updated_at = ? WHERE id = ?",
-            (status, time.time(), rule_id),
+            "UPDATE learned_rules SET status = ?, updated_at = ?, decided_by = ? WHERE id = ? "
+            "AND (source_signal <> 'thread_conflict' OR status <> 'approved')",
+            (status, time.time(), decided_by, rule_id),
         )
         self._conn.commit()
 
@@ -1918,13 +1993,15 @@ def list_learned_rules_org_wide_sqlite(limit: int = 500, status: str | None = No
                     continue
                 status_sel = "status" if has_status else "'approved'"
                 created_by_sel = "created_by" if "created_by" in cols else "''"
+                evidence_sel = "evidence" if "evidence" in cols else "'{}'"
+                decided_by_sel = "decided_by" if "decided_by" in cols else "''"
                 where, params = "", ()
                 if status and has_status:
                     where, params = " WHERE status = ?", (status,)
                 cur = conn.execute(
                     "SELECT id, rule_text, source_signal, category, path_pattern, "
                     f"sample_count, active, {status_sel}, {created_by_sel}, "
-                    "created_at, updated_at "
+                    f"created_at, updated_at, {evidence_sel}, {decided_by_sel} "
                     f"FROM learned_rules{where} ORDER BY updated_at DESC",
                     params,
                 )
@@ -1945,6 +2022,8 @@ def list_learned_rules_org_wide_sqlite(limit: int = 500, status: str | None = No
                             "created_by": r[8],
                             "created_at": r[9],
                             "updated_at": r[10],
+                            "evidence": json.loads(r[11]),
+                            "decided_by": r[12],
                         }
                     )
             finally:

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { BrowserRouter, Navigate, Route, Routes } from "react-router"
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from "react-router"
 
 import { DashboardLayout } from "@/components/dashboard/layout"
 import { SetupModal } from "@/components/dashboard/setup-modal"
@@ -18,6 +18,7 @@ import { PackagesPage } from "@/pages/packages"
 import { RepoDetailPage } from "@/pages/repo-detail"
 import { RelationshipsPage } from "@/pages/relationships"
 import { ReposPage } from "@/pages/repos"
+import { ReviewCoveragePage } from "@/pages/review-coverage"
 import { ReviewJobsPage } from "@/pages/review-jobs"
 import { SettingsPage } from "@/pages/settings"
 import { AIPage } from "@/pages/ai"
@@ -35,6 +36,7 @@ const API_BASE = import.meta.env.VITE_API_URL || ""
 
 function ProtectedRoute({ children }: { children: React.ReactNode }) {
   const { user, loading } = useAuth()
+  const { pathname } = useLocation()
 
   if (loading) {
     return (
@@ -45,7 +47,7 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
   }
 
   if (!user) {
-    return <Navigate to="/login" replace />
+    return <Navigate to="/login" replace state={{ pathname }} />
   }
 
   return <>{children}</>
@@ -205,6 +207,7 @@ export function App() {
           <Route index element={<DashboardPage />} />
           <Route path="activity" element={<ActivityPage />} />
           <Route path="advisory-jobs" element={<ReviewJobsPage />} />
+          <Route path="advisory-jobs/coverage/:reportId" element={<ReviewCoveragePage />} />
           <Route path="repos" element={<ReposPage />} />
           <Route path="repos/*" element={<RepoDetailPage />} />
           <Route path="contributors" element={<ContributorsPage />} />

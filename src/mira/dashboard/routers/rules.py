@@ -106,7 +106,9 @@ def list_repo_learned_rules(owner: str, repo: str) -> list[LearnedRuleModel]:
 
 
 @router.get("/api/learned-rules", response_model=list[OrgLearnedRuleModel])
-def list_org_learned_rules(limit: int = 500, status: str = "") -> list[OrgLearnedRuleModel]:
+def list_org_learned_rules(
+    limit: int = 500, status: str = "", request: Request = None
+) -> list[OrgLearnedRuleModel]:
     """Learned rules across every repo in the org.
 
     `status` filters by approval state ('pending'|'approved'|'rejected');
@@ -123,6 +125,9 @@ def list_org_learned_rules(limit: int = 500, status: str = "") -> list[OrgLearne
         from mira.index.store import list_learned_rules_org_wide_sqlite
 
         rows = list_learned_rules_org_wide_sqlite(limit=capped, status=status_filter)
+    is_admin = (
+        bool(getattr(getattr(request.state, "user", None), "is_admin", False)) if request else False
+    )
     return [
         OrgLearnedRuleModel(
             id=r.get("id", 0),
@@ -137,8 +142,15 @@ def list_org_learned_rules(limit: int = 500, status: str = "") -> list[OrgLearne
             status=r.get("status", "approved"),
             created_by=r.get("created_by", ""),
             updated_at=r["updated_at"] or 0.0,
+            evidence=r.get("evidence", {}) if is_admin else {},
+            decided_by=r.get("decided_by", "") if is_admin else "",
         )
         for r in rows
+        if is_admin
+        or (
+            r["source_signal"] not in {"thread_assessment", "thread_conflict"}
+            and (r["source_signal"] != "thread_pattern" or r["status"] == "approved")
+        )
     ]
 
 
@@ -165,6 +177,8 @@ def get_learned_rule_detail(
         r = store.get_learned_rule(rule_id)
     if not r:
         raise HTTPException(status_code=404, detail="Learning not found")
+    if r.source_signal in {"thread_assessment", "thread_conflict"} and not is_admin:
+        raise HTTPException(status_code=403, detail="Not allowed to view this assessment")
     if r.status != "approved" and not is_admin and r.created_by != username:
         raise HTTPException(status_code=403, detail="Not allowed to view this learning")
     return OrgLearnedRuleModel(
@@ -180,14 +194,47 @@ def get_learned_rule_detail(
         status=r.status,
         created_by=r.created_by,
         updated_at=r.updated_at,
+        evidence=r.evidence if is_admin else {},
+        decided_by=r.decided_by if is_admin else "",
     )
 
 
 @router.post("/api/learned-rules/{owner:path}/{repo}/{rule_id}/approve")
 def approve_learned_rule(owner: str, repo: str, rule_id: int, request: Request) -> dict:
     _require_admin(request)
+    decided_by = request.state.user.username
     with _open_store(owner, repo) as store:
-        store.set_learned_rule_status(rule_id, "approved")
+        proposal = store.get_learned_rule(rule_id)
+        if proposal is None:
+            raise HTTPException(status_code=404, detail="Learning not found")
+        if proposal.status == "approved":
+            return {"ok": True}
+        if proposal.source_signal == "thread_conflict":
+            approved = store.approve_thread_conflict(
+                rule_id,
+                proposal.evidence["target_rule_id"],
+                proposal.evidence["target_rule_revision"],
+                decided_by,
+            )
+            if not approved:
+                raise HTTPException(
+                    status_code=409,
+                    detail="The proposed retirement is stale. Review the current learning.",
+                )
+        else:
+            if proposal.source_signal == "thread_pattern":
+                evidence = proposal.evidence
+                pending = store.list_learned_rules(status="pending")
+                if any(
+                    rule.source_signal == "thread_conflict"
+                    and rule.evidence.get("finding_comment_id") == evidence["finding_comment_id"]
+                    and rule.evidence.get("reply_comment_id") == evidence["reply_comment_id"]
+                    for rule in pending
+                ):
+                    raise HTTPException(
+                        status_code=409, detail="Resolve the pending contradictions first."
+                    )
+            store.set_learned_rule_status(rule_id, "approved", decided_by)
     return {"ok": True}
 
 
@@ -195,7 +242,15 @@ def approve_learned_rule(owner: str, repo: str, rule_id: int, request: Request) 
 def reject_learned_rule(owner: str, repo: str, rule_id: int, request: Request) -> dict:
     _require_admin(request)
     with _open_store(owner, repo) as store:
-        store.set_learned_rule_status(rule_id, "rejected")
+        proposal = store.get_learned_rule(rule_id)
+        if proposal is None:
+            raise HTTPException(status_code=404, detail="Learning not found")
+        if proposal.source_signal == "thread_conflict" and proposal.status == "approved":
+            raise HTTPException(
+                status_code=409, detail="The confirmed retirement is retained for audit"
+            )
+        if proposal.status != "rejected":
+            store.set_learned_rule_status(rule_id, "rejected", request.state.user.username)
     return {"ok": True}
 
 
@@ -256,6 +311,8 @@ def update_learned_rule(
         existing = store.get_learned_rule(rule_id)
         if not existing:
             raise HTTPException(status_code=404, detail="Learning not found")
+        if existing.evidence:
+            raise HTTPException(status_code=409, detail="A recorded learning proposal is immutable")
         if not (is_admin or (existing.created_by == username and existing.status == "pending")):
             raise HTTPException(status_code=403, detail="Not allowed to edit this learning")
         store.update_learned_rule(rule_id, body.rule_text, body.category, body.path_pattern)
@@ -266,6 +323,9 @@ def update_learned_rule(
 def delete_learned_rule(owner: str, repo: str, rule_id: int, request: Request) -> dict:
     _require_admin(request)
     with _open_store(owner, repo) as store:
+        record = store.get_learned_rule(rule_id)
+        if record is not None and record.evidence:
+            raise HTTPException(status_code=409, detail="The evaluation is retained for audit")
         store.delete_learned_rule(rule_id)
     return {"ok": True}
 

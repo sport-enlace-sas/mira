@@ -53,6 +53,13 @@ CREATE TABLE IF NOT EXISTS ai_runs (
  data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ai_runs_job ON ai_runs(job_id, created_at);
+CREATE TABLE IF NOT EXISTS ai_review_coverage (
+ id TEXT PRIMARY KEY, created_at DOUBLE PRECISION NOT NULL, data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ai_review_checkpoints (
+ checkpoint_key TEXT PRIMARY KEY, created_at DOUBLE PRECISION NOT NULL, data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ai_review_checkpoints_age ON ai_review_checkpoints(created_at);
 CREATE TABLE IF NOT EXISTS ai_audit (
  id TEXT PRIMARY KEY, created_at DOUBLE PRECISION NOT NULL, actor INTEGER NOT NULL,
  action TEXT NOT NULL, resource TEXT NOT NULL
@@ -64,6 +71,9 @@ CREATE TABLE IF NOT EXISTS ai_state (id TEXT PRIMARY KEY, data TEXT NOT NULL);
 
 class ConflictError(ValueError):
     """A concurrent update superseded the version supplied by the caller."""
+
+
+_CHECKPOINT_TTL_SECONDS = 7 * 24 * 60 * 60
 
 
 def new_id() -> str:
@@ -459,6 +469,42 @@ class AIStore:
             (str(job_id), "audit:%"),
         )
         return json.loads(rows[0][0]) if rows else None
+
+    def save_review_coverage(self, report: dict) -> None:
+        self.execute(
+            "INSERT INTO ai_review_coverage(id,created_at,data) VALUES(?,?,?)",
+            (report["id"], report["created_at"], json.dumps(report)),
+        )
+
+    def review_coverage(self, report_id: str) -> dict | None:
+        rows = self.rows("SELECT data FROM ai_review_coverage WHERE id=?", (report_id,))
+        return json.loads(rows[0][0]) if rows else None
+
+    def save_review_checkpoint(self, key: str, outcome: dict) -> None:
+        now = time.time()
+        with self.transaction() as cur:
+            cur.execute(
+                self.sql("DELETE FROM ai_review_checkpoints WHERE created_at<?"),
+                (now - _CHECKPOINT_TTL_SECONDS,),
+            )
+            cur.execute(
+                self.sql(
+                    "INSERT INTO ai_review_checkpoints(checkpoint_key,created_at,data) VALUES(?,?,?) "
+                    "ON CONFLICT(checkpoint_key) DO NOTHING"
+                ),
+                (key, now, json.dumps(outcome)),
+            )
+
+    def load_review_checkpoints(self, prefix: str) -> dict[str, dict]:
+        if not prefix:
+            return {}
+        escaped = prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        rows = self.rows(
+            "SELECT checkpoint_key,data FROM ai_review_checkpoints "
+            "WHERE checkpoint_key LIKE ? ESCAPE '!' AND created_at>=?",
+            (escaped + "%", time.time() - _CHECKPOINT_TTL_SECONDS),
+        )
+        return {key: json.loads(data) for key, data in rows if key.startswith(prefix)}
 
     def review_traces(self, job_ids: list[int]) -> dict[int, list[tuple[dict, bool]]]:
         """Read audit attempts newest first, with their metric delivery state."""

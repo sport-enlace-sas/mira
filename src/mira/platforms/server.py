@@ -111,10 +111,20 @@ async def _run_cancellable_review(
 
     snapshot_reconciled = False
 
+    def matches_snapshot(current: Any) -> bool:
+        if not _review_job_can_continue(db, job, current, policy):
+            return False
+        if policy.exact_coverage and info.base_sha != current.base_sha:
+            db.finish_review_job(
+                job.id, error="PR base changed during review", retry=job.attempts < 3
+            )
+            return False
+        return True
+
     async def snapshot_guard() -> bool:
         nonlocal snapshot_reconciled
         current = await asyncio.wait_for(provider.get_pr_info(job.pr_url), timeout=10)
-        snapshot_reconciled = not _review_job_can_continue(db, job, current, policy)
+        snapshot_reconciled = not matches_snapshot(current)
         return not snapshot_reconciled
 
     async def watch() -> None:
@@ -131,7 +141,7 @@ async def _run_cancellable_review(
                         "Unable to check PR lifecycle for job %s: %s", job.id, type(exc).__name__
                     )
                 else:
-                    if not _review_job_can_continue(db, job, current, policy):
+                    if not matches_snapshot(current):
                         return
                 next_pr_check = asyncio.get_running_loop().time() + _REVIEW_PR_POLL_SECONDS
 
@@ -153,6 +163,7 @@ async def _run_cancellable_review(
             trace=trace,
             snapshot_guard=snapshot_guard,
             force_full_review=getattr(job, "force_full_review", False),
+            resume_checkpoints=getattr(job, "attempts", 1) > 1,
         )
     )
     monitor = asyncio.create_task(watch())

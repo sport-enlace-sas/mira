@@ -11,6 +11,7 @@ import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from github import Github, GithubException
@@ -283,6 +284,24 @@ class GitHubProvider(BaseProvider):
         except Exception as exc:
             raise ProviderError(f"Failed to fetch repo permission for {username}: {exc}") from exc
         return _normalize_permission(permission)
+
+    async def get_default_head(self, owner: str, repo: str) -> str:
+        token = await self._resolve_token()
+
+        def fetch() -> str:
+            repository = self._make_client(token).get_repo(f"{owner}/{repo}")
+            return repository.get_branch(repository.default_branch).commit.sha
+
+        return await asyncio.to_thread(fetch)
+
+    async def get_review_snapshot(
+        self, pr_info: PRInfo, *, fallback_exclusions: list[dict[str, str]] | None = None
+    ):
+        from mira.core.review_snapshot import fetch_review_snapshot
+
+        return await fetch_review_snapshot(
+            pr_info, await self._resolve_token(), fallback_exclusions=fallback_exclusions
+        )
 
     async def get_pr_diff(self, pr_info: PRInfo) -> str:
         diff_url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}/pulls/{pr_info.number}"
@@ -816,6 +835,18 @@ class GitHubProvider(BaseProvider):
         except Exception:
             return ""
 
+    async def get_review_comment_data(self, pr_info: PRInfo, comment_id: int) -> dict:
+        """Get the original comment and its immutable source anchor."""
+        token = await self._resolve_token()
+        gh = self._make_client(token)
+
+        def fetch() -> dict:
+            repo = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}")
+            pr = repo.get_pull(pr_info.number)
+            return pr.get_review_comment(comment_id).raw_data
+
+        return await asyncio.to_thread(fetch)
+
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=1, min=2, max=30),
@@ -1093,7 +1124,8 @@ class GitHubProvider(BaseProvider):
 
     async def get_file_content(self, pr_info: PRInfo, path: str, ref: str) -> str:
         """Fetch file content at a specific ref via the REST API."""
-        url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}/contents/{path}"
+        encoded_path = quote(path, safe="/")
+        url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}/contents/{encoded_path}"
         token = await self._resolve_token()
         headers = {
             "Authorization": f"token {token}",

@@ -1,0 +1,181 @@
+import { ArrowLeft } from "lucide-react"
+import { Link, useParams } from "react-router"
+
+import { fetchJson } from "@/lib/api/http"
+import { useAsync, useDocumentTitle } from "@/lib/hooks"
+
+import { formatDateTime, formatDuration, TOKEN_FORMATTER } from "./advisory-format"
+
+type CoverageStatus = "reviewed" | "ignored" | "pending" | "failed"
+
+interface CoverageEntry {
+  path: string
+  status: CoverageStatus
+  reason: string
+  flow: string | null
+  previous_path: string | null
+}
+
+interface ReviewMeasurement {
+  models?: string[]
+  calls?: number
+  calls_with_usage?: number
+  input_tokens?: number | null
+  output_tokens?: number | null
+  observed_queue_ms?: number
+  analysis_duration_ms?: number
+  worker?: number | null
+}
+
+interface CoverageGroup extends ReviewMeasurement {
+  id?: string | number
+  flow?: string
+  label?: string
+  name?: string
+  status?: string
+  duration_ms?: number
+  estimated_input_tokens?: number
+  findings?: number
+  reason?: string
+}
+
+interface CoverageManifest {
+  id: string
+  repository: string
+  pr_number: number
+  created_at: number
+  base_sha: string
+  head_sha: string
+  merge_base_sha: string | null
+  policy_digest: string | null
+  complete: boolean
+  inventory_complete: boolean
+  files: CoverageEntry[]
+  groups: CoverageGroup[]
+  related_context: { repository: string; sha: string; path: string }[]
+  metrics: ReviewMeasurement | null
+  estimate: { message?: string } | null
+}
+
+const LABELS: Record<CoverageStatus, string> = {
+  reviewed: "Archivos analizados",
+  ignored: "Archivos ignorados",
+  pending: "Archivos pendientes",
+  failed: "Archivos con fallos",
+}
+
+function Usage({ measurement }: { measurement: ReviewMeasurement }) {
+  if (measurement.input_tokens == null && measurement.output_tokens == null) return null
+  const tokens = (measurement.input_tokens ?? 0) + (measurement.output_tokens ?? 0)
+  const partial = (measurement.calls_with_usage ?? 0) < (measurement.calls ?? 0)
+  return (
+    <span>
+      {TOKEN_FORMATTER.format(tokens)} tokens
+      {partial && ` · Uso de ${measurement.calls_with_usage} de ${measurement.calls} llamadas`}
+    </span>
+  )
+}
+
+function CoveragePaths({ rows, status }: { rows: CoverageEntry[]; status: CoverageStatus }) {
+  if (!rows.length && (status === "pending" || status === "failed")) return null
+  return (
+    <details className="rounded-lg border bg-card p-3" open={status === "pending" || status === "failed"}>
+      <summary className="cursor-pointer font-medium">{LABELS[status]} ({rows.length})</summary>
+      {rows.length ? (
+        <ul className="mt-2 divide-y text-sm">
+          {rows.map((row) => (
+            <li key={row.path} className="flex flex-wrap gap-x-3 gap-y-1 py-1.5">
+              <code className="break-all">{row.path}</code>
+              {row.reason && <span className="text-muted-foreground">{row.reason}</span>}
+              {row.flow && <span className="text-muted-foreground">Flujo {row.flow}</span>}
+              {row.previous_path && <span className="break-all text-muted-foreground">Anteriormente {row.previous_path}</span>}
+            </li>
+          ))}
+        </ul>
+      ) : <p className="mt-2 text-sm text-muted-foreground">Sin archivos en esta categoría.</p>}
+    </details>
+  )
+}
+
+export function ReviewCoveragePage() {
+  const { reportId = "" } = useParams<{ reportId: string }>()
+  const endpoint = "/api/review-coverage/" + encodeURIComponent(reportId)
+  const { data, loading, error } = useAsync(() => fetchJson<CoverageManifest>(endpoint), [endpoint])
+  const manifest = data?.id === reportId ? data : null
+  useDocumentTitle("Cobertura de revisión")
+
+  return (
+    <section className="mx-auto max-w-5xl space-y-4 p-3 sm:p-6">
+      <Link to="/advisory-jobs" className="inline-flex items-center gap-2 text-sm font-medium hover:underline">
+        <ArrowLeft className="size-4" aria-hidden="true" /> Revisiones de PR
+      </Link>
+      <h1 className="text-xl font-semibold">Cobertura de revisión</h1>
+      {loading && !manifest && <p role="status">Cargando cobertura…</p>}
+      {error && <p role="alert" className="text-destructive">No se pudo cargar el manifiesto.</p>}
+      {manifest && (
+        <>
+          <div className="space-y-2 rounded-lg border bg-card p-3">
+            <p className="font-medium">{manifest.repository} #{manifest.pr_number}</p>
+            <p className="text-sm">{manifest.complete ? "Cobertura completa" : "Cobertura incompleta"} · {formatDateTime(manifest.created_at)}</p>
+            {!manifest.inventory_complete && <p className="text-sm">El inventario de cambios quedó incompleto.</p>}
+            <dl className="grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
+              <dt>SHA auditado</dt><dd className="break-all font-mono">{manifest.head_sha}</dd>
+              <dt>SHA de base</dt><dd className="break-all font-mono">{manifest.base_sha}</dd>
+              {manifest.merge_base_sha && <><dt>Ancestro común</dt><dd className="break-all font-mono">{manifest.merge_base_sha}</dd></>}
+              {manifest.policy_digest && <><dt>Huella de la política</dt><dd className="break-all font-mono">{manifest.policy_digest}</dd></>}
+            </dl>
+            {manifest.estimate?.message && <p className="text-sm">{manifest.estimate.message}</p>}
+            {manifest.metrics && (
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-muted-foreground">
+                {manifest.metrics.worker != null && <span>Worker {manifest.metrics.worker}</span>}
+                {manifest.metrics.observed_queue_ms != null && <span>Espera observada {formatDuration(manifest.metrics.observed_queue_ms)}</span>}
+                {manifest.metrics.analysis_duration_ms != null && <span>Duración del análisis {formatDuration(manifest.metrics.analysis_duration_ms)}</span>}
+                <Usage measurement={manifest.metrics} />
+              </div>
+            )}
+            <a href={endpoint} className="text-sm underline">Ver manifiesto JSON</a>
+          </div>
+          {manifest.groups.length > 0 && (
+            <details className="rounded-lg border bg-card p-3">
+              <summary className="cursor-pointer font-medium">Lotes por flujo ({manifest.groups.length})</summary>
+              <ul className="mt-2 divide-y text-sm">
+                {manifest.groups.map((group, index) => (
+                  <li key={group.id ?? index} className="flex flex-wrap gap-x-3 gap-y-1 py-1.5">
+                    <span className="font-medium">{group.label || group.name || group.flow || group.id}</span>
+                    <span className="text-muted-foreground">Lote {index + 1}</span>
+                    {group.status === "reviewed" && <span>Revisado</span>}
+                    {group.status === "failed" && <span>Fallido</span>}
+                    {group.models?.length ? <span>{group.models.join(", ")}</span> : null}
+                    {group.duration_ms != null && <span>{formatDuration(group.duration_ms)}</span>}
+                    <Usage measurement={group} />
+                    {group.input_tokens == null && group.output_tokens == null && group.estimated_input_tokens != null && (
+                      <span>{TOKEN_FORMATTER.format(group.estimated_input_tokens)} tokens de entrada estimados</span>
+                    )}
+                    {group.findings != null && <span>{group.findings} hallazgos</span>}
+                    {group.reason && <span className="text-muted-foreground">{group.reason}</span>}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+          {manifest.related_context?.length > 0 && (
+            <details className="rounded-lg border bg-card p-3">
+              <summary className="cursor-pointer font-medium">Contexto de otros repositorios ({manifest.related_context.length})</summary>
+              <ul className="mt-2 divide-y text-sm">
+                {manifest.related_context.map((reference) => (
+                  <li key={`${reference.repository}/${reference.sha}/${reference.path}`} className="space-y-1 py-1.5">
+                    <p className="break-all font-medium">{reference.repository}</p>
+                    <code className="block break-all">{reference.path} · {reference.sha}</code>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+          {(Object.keys(LABELS) as CoverageStatus[]).map((status) => (
+            <CoveragePaths key={status} status={status} rows={manifest.files.filter((row) => row.status === status)} />
+          ))}
+        </>
+      )}
+    </section>
+  )
+}

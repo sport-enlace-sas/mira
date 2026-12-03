@@ -32,6 +32,22 @@ review:
   # more thorough than upstream incremental review so corrective commits are
   # checked for regressions outside their newest hunk.
   full_revalidation_on_synchronize: true
+  exact_coverage: true
+  # Apply only when the base branch has not yet adopted a coverage policy.
+  coverage_defaults:
+    sport-enlace-sas/gannar-monorepo:
+      - pattern: packages/database/migrations/meta/*_snapshot.json
+        reason: Snapshot generado por script
+      - pattern: infrastructure/pulumi/components/waf-managed-rules.snapshot.json
+        reason: Snapshot WAF generado
+  related_contracts:
+    sport-enlace-sas/libs-backend-commizzion:
+      package: '@inlaze_techlead/inlaze-common'
+      path: libs/common/package.json
+      consumers:
+        sport-enlace-sas/api-commizzion: [package.json, src/main.ts]
+        sport-enlace-sas/api-postback-commizzion: [package.json, src/main.ts]
+        sport-enlace-sas/worker-task-commizzion: [package.json, src/main.ts]
   # Earlier native GitHub review comments remain visible as historical
   # evidence. Mira does not automatically close them; a human remains in
   # control of thread resolution during the pilot.

@@ -3519,3 +3519,46 @@ class TestAgenticSecurityPass(TestAgenticToolsOnIndexedRepos):
         main_llm.complete_with_tools.assert_called_once()
         assert len(out) == 1
         assert out[0].source_pass == "security"
+
+
+@pytest.mark.asyncio
+async def test_exact_coverage_reviews_separate_flows_and_accounts_for_generated_paths(
+    mock_provider, mock_llm
+):
+    from mira.core.review_snapshot import ChangedPath, ReviewSnapshot
+
+    payments = "src/modules/payments/payment.ts"
+    signup = "src/modules/registration/signup.ts"
+    generated = "migrations/0001_snapshot.json"
+    snapshot = ReviewSnapshot(
+        "\n".join(
+            f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+            f"@@ -1 +1 @@\n-old {name}\n+new {name}"
+            for path, name in ((payments, "card"), (signup, "email"))
+        )
+        + "\n",
+        (ChangedPath(payments), ChangedPath(signup), ChangedPath(generated)),
+        (("migrations/*_snapshot.json", "Snapshot generado por script"),),
+        "c" * 40,
+    )
+    mock_provider.get_review_snapshot.return_value = snapshot
+    config = MiraConfig()
+    config.review.exact_coverage = True
+    config.review.walkthrough = False
+    config.review.self_critique = False
+    engine = ReviewEngine(config, mock_llm, provider=mock_provider, dry_run=True)
+
+    result = await engine.review_pr("https://github.com/test/repo/pull/1")
+
+    assert result.coverage_manifest is not None
+    assert {(entry["path"], entry["status"]) for entry in result.coverage_manifest["files"]} == {
+        (payments, "reviewed"),
+        (signup, "reviewed"),
+        (generated, "ignored"),
+    }
+    assert {
+        (group["flow"], tuple(group["paths"])) for group in result.coverage_manifest["groups"]
+    } == {("payments", (payments,)), ("registration", (signup,))}
+    assert result.coverage_manifest["merge_base_sha"] == "c" * 40
+    mock_provider.get_pr_diff.assert_not_awaited()
+    mock_provider.post_review.assert_not_awaited()

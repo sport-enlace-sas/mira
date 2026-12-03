@@ -84,6 +84,7 @@ EXPECTED_ROUTES = {
     ("/api/review-jobs/{job_id}/retry", "POST"),
     ("/api/review-jobs/{job_id}/cancel", "POST"),
     ("/api/review-jobs/{job_id}/resume", "POST"),
+    ("/api/review-coverage/{report_id}", "GET"),
     ("/api/rules/global", "GET"),
     ("/api/rules/global", "POST"),
     ("/api/rules/global/{rule_id}", "DELETE"),
