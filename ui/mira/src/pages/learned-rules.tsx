@@ -72,6 +72,18 @@ const VERDICT_LABEL = {
   incorrect: "Incorrecto",
   inconclusive: "Inconcluso",
 } as const
+const FIX_LABEL = {
+  fixed: "Corregido en el código",
+  still_present: "Sigue presente",
+  inconclusive: "Corrección sin verificar",
+  not_applicable: "Corrección no aplicable",
+} as const
+const FEEDBACK_JOB_LABEL = {
+  pending: "En cola",
+  running: "Evaluando",
+  failed: "Falla técnica",
+  completed: "Evaluado",
+} as const
 
 type SortKey = "repo" | "learning" | "status" | "updated"
 type SortDir = "asc" | "desc"
@@ -182,6 +194,10 @@ export function LearnedRulesPage() {
   const { data: rules, loading, error } = useAsync(
     () => api.listLearnedRules(""),
     [refreshKey],
+  )
+  const { data: feedbackJobs } = useAsync(
+    () => isAdmin ? api.listThreadFeedbackJobs() : Promise.resolve([]),
+    [isAdmin, refreshKey],
   )
 
   const approved = useMemo(
@@ -397,6 +413,27 @@ export function LearnedRulesPage() {
               <span>{assessments.inconclusive} inconclusos</span>
             </div>
           )}
+          {isAdmin && !!feedbackJobs?.length && (
+            <details className="shrink-0 rounded-lg border px-3 py-2 text-sm">
+              <summary className="cursor-pointer font-medium">Evaluaciones recientes de hilos</summary>
+              <ul className="mt-3 max-h-64 space-y-2 overflow-y-auto">
+                {feedbackJobs.map((job) => (
+                  <li key={`${job.owner}/${job.repo}/${job.reply_comment_id}`} className="flex flex-wrap items-center gap-2">
+                    <a className="underline" target="_blank" rel="noreferrer"
+                      href={`https://github.com/${job.owner}/${job.repo}/pull/${job.pr_number}#discussion_r${job.reply_comment_id}`}>
+                      {job.owner}/{job.repo} #{job.pr_number}
+                    </a>
+                    <Badge variant={job.status === "failed" ? "destructive" : "outline"}>{FEEDBACK_JOB_LABEL[job.status]}</Badge>
+                    <span className="text-muted-foreground">Intentos {job.attempts}</span>
+                    {job.last_error && <code className="text-xs text-muted-foreground">{job.last_error}</code>}
+                    {job.status === "pending" && job.last_error && (
+                      <span className="text-muted-foreground">Reintento {formatDate(job.next_attempt_at)}</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
 
           <TabsContent
             value="approved"
@@ -563,8 +600,10 @@ function ThreadEvidence({ rule }: { rule: OrgLearnedRuleModel }) {
       <div className="flex flex-wrap items-center gap-2">
         <h3 className="font-medium">Evidencia del hilo</h3>
         <Badge variant="outline">{VERDICT_LABEL[evidence.verdict]}</Badge>
+        {evidence.fix_status && <Badge variant="outline">{FIX_LABEL[evidence.fix_status]}</Badge>}
       </div>
       <p className="text-sm">{evidence.reason}</p>
+      {evidence.fix_reason && <p className="text-sm text-muted-foreground">{evidence.fix_reason}</p>}
       <dl className="grid gap-3 sm:grid-cols-2">
         <Meta label="SHA del hallazgo" value={evidence.sha || "No disponible"} />
         {evidence.reply_sha && <Meta label="SHA de la respuesta" value={evidence.reply_sha} />}
@@ -576,6 +615,9 @@ function ThreadEvidence({ rule }: { rule: OrgLearnedRuleModel }) {
           <Meta label="Fecha de revisión" value={new Date(evidence.reviewed_at * 1000).toLocaleString()} />
         )}
         <Meta label="Líneas" value={lines} />
+        {!!evidence.fix_lines?.length && (
+          <Meta label="Líneas en el SHA de respuesta" value={evidence.fix_lines.join(", ")} />
+        )}
         <Meta label="Archivo" value={evidence.path || "—"} />
         <Meta label="Autor de la respuesta" value={evidence.actor || "—"} />
         {evidence.model && (
@@ -594,6 +636,9 @@ function ThreadEvidence({ rule }: { rule: OrgLearnedRuleModel }) {
           <Meta label="Duración del evaluador" value={`${(evidence.duration_ms / 1000).toFixed(1)} s`} />
         )}
         {rule.decided_by && <Meta label="Decisión de" value={rule.decided_by} />}
+        {evidence.recovered_assessment_id && (
+          <Meta label="Evaluación técnica anterior" value={`#${evidence.recovered_assessment_id}`} />
+        )}
       </dl>
       {evidence.target_rule_id && (
         <div className="rounded-md border bg-muted/30 p-3 text-sm">

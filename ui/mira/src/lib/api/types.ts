@@ -21,6 +21,8 @@ export interface ReviewJobModel {
   repo: string
   pr_number: number
   head_sha: string
+  base_sha?: string
+  historical?: boolean
   pr_url: string
   pr_title: string
   status:
@@ -47,6 +49,27 @@ export interface ReviewJobModel {
   created_at: number
   updated_at: number
   audit_summary?: ReviewAuditSummary | null
+  report_delivery?: {
+    status: "pending" | "running" | "retrying" | "completed" | "partial" | "failed"
+    attempts: number
+    technical_duration_ms: number | null
+    duration_ms: number | null
+    summary_status: string | null
+    diagram_status: string | null
+    flows: { id: string; status: string }[]
+    history: {
+      attempt: number
+      duration_ms: number
+      outcome: string | null
+      models: string[]
+      input_tokens: number | null
+      output_tokens: number | null
+      tokens_partial: boolean
+      flows_requested?: string[]
+      flows_missing?: string[]
+    }[]
+    next_attempt_at: number | null
+  } | null
   audit_totals?: {
     duration_ms: number | null
     input_tokens: number | null
@@ -172,6 +195,24 @@ export interface ThreadLearningEvidence {
   evaluator_revision?: string
   target_rule_id?: number
   target_rule_text?: string
+  fix_status?: "fixed" | "still_present" | "not_applicable" | "inconclusive"
+  fix_reason?: string
+  fix_sha?: string
+  fix_lines?: number[]
+  recovered_assessment_id?: number
+}
+
+export interface ThreadFeedbackJob {
+  owner: string
+  repo: string
+  pr_number: number
+  finding_comment_id: number
+  reply_comment_id: number
+  status: "pending" | "running" | "failed" | "completed"
+  attempts: number
+  last_error: string
+  next_attempt_at: number
+  updated_at: number
 }
 
 export interface LearnedRuleModel {
@@ -495,6 +536,8 @@ export interface ReviewAuditResult {
   report_url: string | null
   report_kind: "walkthrough" | "check" | null
   coverage_manifest_id?: string | null
+  technical_duration_ms?: number | null
+  related_pending?: number
 }
 
 export interface ReviewAuditSummary {

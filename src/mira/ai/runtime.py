@@ -17,6 +17,7 @@ from jsonschema.exceptions import ValidationError as SchemaValidationError
 from mira.ai.audit import AuditWriter
 from mira.ai.credentials import CredentialBroker
 from mira.ai.models import SCENARIOS, FlowInput, FlowNode
+from mira.ai.review_turns import ReviewTurns
 from mira.ai.store import AIStore, new_id
 from mira.config import LLMConfig
 from mira.exceptions import LLMError
@@ -139,6 +140,7 @@ class AIRuntime:
         self.broker = CredentialBroker(store)
         self.audit_writer = AuditWriter(store)
         self._worker_sessions: dict[str, _WorkerSession] = {}
+        self._review_turns: dict[str, ReviewTurns] = {}
 
     def managed(self) -> bool:
         latched = (self.store.root / "managed").exists()
@@ -429,6 +431,25 @@ class FlowProvider:
                                 raise TimeoutError()
                             async with asyncio.timeout(session_remaining):
                                 if renewal == 0:
+                                    if self.shared.get("adaptive_audit"):
+                                        session_turns = self.runtime._review_turns.setdefault(
+                                            active_id, ReviewTurns()
+                                        )
+                                        historical = self.shared.get("is_historical")
+                                        background = bool(
+                                            self.shared.get("background")
+                                            or (historical and historical())
+                                            or self.scenario
+                                            in {"learning", "walkthrough", "summary", "overlap"}
+                                        )
+                                        pr = (
+                                            self.shared.get("pr_key")
+                                            or self.shared.get("job_id")
+                                            or run["id"]
+                                        )
+                                        await reservation.enter_async_context(
+                                            session_turns.acquire(str(pr), background=background)
+                                        )
                                     await reservation.enter_async_context(
                                         self.runtime.worker_connection(node.connection_id, worker)
                                     )

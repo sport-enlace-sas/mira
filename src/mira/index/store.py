@@ -1974,7 +1974,12 @@ def list_vulnerabilities_org_wide_sqlite(limit: int = 1000) -> list[dict]:
     return rows[:limit]
 
 
-def list_learned_rules_org_wide_sqlite(limit: int = 500, status: str | None = None) -> list[dict]:
+def list_learned_rules_org_wide_sqlite(
+    limit: int | None = 500,
+    status: str | None = None,
+    *,
+    thread_technical_reason: str | None = None,
+) -> list[dict]:
     """SQLite equivalent of pg_store.list_learned_rules_org_wide.
 
     Returns every rule with its id/active/status (optionally filtered by
@@ -1995,9 +2000,17 @@ def list_learned_rules_org_wide_sqlite(limit: int = 500, status: str | None = No
                 created_by_sel = "created_by" if "created_by" in cols else "''"
                 evidence_sel = "evidence" if "evidence" in cols else "'{}'"
                 decided_by_sel = "decided_by" if "decided_by" in cols else "''"
-                where, params = "", ()
+                filters: list[str] = []
+                params: list = []
                 if status and has_status:
-                    where, params = " WHERE status = ?", (status,)
+                    filters.append("status = ?")
+                    params.append(status)
+                if thread_technical_reason:
+                    filters.append(
+                        f"source_signal = 'thread_assessment' AND json_extract({evidence_sel}, '$.reason') = ?"
+                    )
+                    params.append(thread_technical_reason)
+                where = f" WHERE {' AND '.join(filters)}" if filters else ""
                 cur = conn.execute(
                     "SELECT id, rule_text, source_signal, category, path_pattern, "
                     f"sample_count, active, {status_sel}, {created_by_sel}, "

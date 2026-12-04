@@ -18,9 +18,15 @@ class RelatedContext:
     sha: str
     path: str
     excerpt: str
+    kind: str = "contract"
+    symbol: str = ""
+    line: int = 0
 
-    def evidence(self) -> dict[str, str]:
-        return {"repository": self.repository, "sha": self.sha, "path": self.path}
+    def evidence(self) -> dict:
+        result = {"repository": self.repository, "sha": self.sha, "path": self.path}
+        if self.kind != "contract":
+            result.update(kind=self.kind, symbol=self.symbol, line=self.line)
+        return result
 
 
 def _contract_excerpt(text: str, package: str) -> str:
@@ -43,6 +49,7 @@ async def fetch_related_review_context(
     *,
     contracts: dict[str, RelatedReviewContract],
     denied: set[tuple[str, str]],
+    symbols: list[str] | None = None,
 ) -> list[RelatedContext]:
     from mira.dashboard.api import _app_db
 
@@ -62,7 +69,12 @@ async def fetch_related_review_context(
                     candidates[library] = ([contract.path], contract.package)
     for edge in edges:
         source = edge.source_repo
-        if edge.target_repo.casefold() == target and edge.refs and source not in candidates:
+        if (
+            edge.target_repo.casefold() == target
+            and edge.refs
+            and source not in candidates
+            and (source.casefold(), target) not in denied
+        ):
             paths = sorted({ref.file_path for ref in edge.refs if ref.file_path})
             candidates[source] = (paths, "")
 
@@ -70,15 +82,27 @@ async def fetch_related_review_context(
         owner, separator, repo = source.partition("/")
         if not separator or owner.casefold() != pr.owner.casefold():
             return []
+        required = bool(
+            symbols and package and target in {library.casefold() for library in contracts}
+        )
+
+        def pending(sha=""):
+            return [RelatedContext(source, sha, "", "", kind="pending")] if required else []
+
         record = await asyncio.to_thread(_app_db.get_repo, owner, repo, platform="github")
         if record is None or record.status != "ready":
-            return []
+            return pending()
         other_pr = replace(pr, owner=owner, repo=repo)
         try:
-            sha = await get_head(owner, repo)
+            pin = getattr(provider, "get_pinned_consumer_head", None)
+            sha = (
+                await pin(pr, owner, repo)
+                if symbols and callable(pin)
+                else await get_head(owner, repo)
+            )
         except Exception as exc:
             logger.debug("Related repository head unavailable: %s", type(exc).__name__)
-            return []
+            return pending()
 
         async def read_path(path: str) -> RelatedContext | None:
             try:
@@ -89,12 +113,37 @@ async def fetch_related_review_context(
             return RelatedContext(source, sha, path, excerpt) if excerpt else None
 
         results = await asyncio.gather(*(read_path(path) for path in paths[:2]))
-        return [context for context in results if context is not None]
+        contexts = [context for context in results if context is not None]
+        if required:
+            try:
+                uses = await provider.find_consumer_uses(owner, repo, sha, package, symbols)
+            except Exception as exc:
+                logger.warning(
+                    "Consumer evidence unavailable for %s (%s)", source, type(exc).__name__
+                )
+                return contexts + pending(sha)
+            if not any(use["kind"] == "consumer" for use in uses):
+                contexts += pending(sha)
+            for use in uses:
+                contexts.append(
+                    RelatedContext(
+                        source,
+                        sha,
+                        use["path"],
+                        use["excerpt"],
+                        use["kind"],
+                        use["symbol"],
+                        use["line"],
+                    )
+                )
+        return contexts
 
     pairs = await asyncio.gather(
         *(
             read_source(source, paths, package)
-            for source, (paths, package) in list(candidates.items())[:3]
+            for source, (paths, package) in (
+                candidates.items() if symbols else list(candidates.items())[:3]
+            )
         )
     )
     return [context for contexts in pairs for context in contexts]

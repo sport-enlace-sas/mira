@@ -32,8 +32,9 @@ export function LoginPage() {
 
   if (user) {
     const path = state?.pathname
-    const coverage = typeof path === "string" && /^\/advisory-jobs\/coverage\/[a-f0-9]{32}$/.test(path)
-    return <Navigate to={coverage ? path : "/"} replace />
+    const auditReport = typeof path === "string" &&
+      /^\/advisory-jobs\/(coverage\/[a-f0-9]{32}|[1-9][0-9]*\/report)$/.test(path)
+    return <Navigate to={auditReport ? path : "/"} replace />
   }
 
   const handleSubmit = async (e: React.FormEvent) => {

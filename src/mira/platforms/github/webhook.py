@@ -6,10 +6,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
 import time
+from dataclasses import asdict
 from datetime import datetime
 from functools import partial
 from typing import Any
@@ -452,6 +454,8 @@ async def dispatch_github_event(
     """
     action = payload.get("action", "")
     cfg = load_config()
+    freeze = cfg.review.adaptive_audit and cfg.review.exact_coverage
+    retargeted = freeze and action == "edited" and bool((payload.get("changes") or {}).get("base"))
 
     # Track PR review lifecycle for every pull_request event (open/close/
     # ready/review_requested/...), independent of the review-trigger logic
@@ -473,15 +477,20 @@ async def dispatch_github_event(
         repo = repository.get("name", "")
         number = pr.get("number")
         if owner and repo and number:
-            _get_app_db().cancel_pr_review_jobs(
-                owner, repo, number, reason="pr_merged" if pr.get("merged") else "pr_closed"
-            )
+            if freeze:
+                background_tasks.add_task(
+                    _observe_review_version, app_auth, payload, owner, repo, number
+                )
+            else:
+                _get_app_db().cancel_pr_review_jobs(
+                    owner, repo, number, reason="pr_merged" if pr.get("merged") else "pr_closed"
+                )
         if pr.get("merged") and payload.get("sender", {}).get("login", "") != f"{bot_name}[bot]":
             background_tasks.add_task(handle_pr_merged, payload, app_auth, bot_name)
             return "processing"
         return "cancelled" if owner and repo and number else "ignored"
 
-    if event == "pull_request" and cfg.review.skip_draft_prs:
+    if event == "pull_request" and (cfg.review.skip_draft_prs or freeze):
         pr = payload.get("pull_request", {})
         if action == "converted_to_draft":
             repository = payload.get("repository", {})
@@ -489,12 +498,17 @@ async def dispatch_github_event(
             repo = repository.get("name", "")
             number = pr.get("number")
             if owner and repo and number:
-                _get_app_db().cancel_pr_review_jobs(owner, repo, number, reason="pr_draft")
+                if freeze:
+                    background_tasks.add_task(
+                        _observe_review_version, app_auth, payload, owner, repo, number
+                    )
+                else:
+                    _get_app_db().cancel_pr_review_jobs(owner, repo, number, reason="pr_draft")
             return "ignored"
-        if action in _PR_ACTIONS and pr.get("draft"):
+        if (action in _PR_ACTIONS or retargeted) and pr.get("draft"):
             return "ignored"
 
-    if event == "pull_request" and action in _PR_ACTIONS:
+    if event == "pull_request" and (action in _PR_ACTIONS or retargeted):
         sender = payload.get("sender", {}).get("login", "")
         if sender == f"{bot_name}[bot]":
             logger.debug("Ignoring pull_request event from self (%s)", sender)
@@ -543,13 +557,20 @@ async def dispatch_github_event(
         if any(lbl.get("name") == PAUSE_LABEL for lbl in pr_labels):
             logger.info("PR paused via %s label", PAUSE_LABEL)
             return "paused"
-        background_tasks.add_task(
-            handle_pull_request,
-            payload,
-            app_auth,
-            bot_name,
-            defer_seconds=cfg.review.synchronize_debounce_seconds if action == "synchronize" else 0,
-        )
+        delay = cfg.review.synchronize_debounce_seconds if action == "synchronize" else 0
+        if freeze:
+            # Admission must survive a crash immediately after GitHub receives its ACK.
+            snapshot = await handle_pull_request(
+                payload, app_auth, bot_name, defer_seconds=delay, freeze=True
+            )
+            if snapshot:
+                background_tasks.add_task(
+                    _capture_admitted_snapshot, snapshot, app_auth, payload, cfg.review
+                )
+        else:
+            background_tasks.add_task(
+                handle_pull_request, payload, app_auth, bot_name, defer_seconds=delay
+            )
         return "processing"
 
     if event == "issue_comment" and action == "created":
@@ -579,11 +600,19 @@ async def dispatch_github_event(
             return "ignored"
         names = mention_names(bot_name, await app_auth.get_bot_identity())
         if payload.get("comment", {}).get("in_reply_to_id"):
-            from mira.analysis.thread_learning import handle_github_thread_learning
+            from mira.analysis.thread_learning import (
+                enqueue_github_thread_feedback,
+                handle_github_thread_learning,
+            )
 
             if has_mention(rc_body, names):
                 background_tasks.add_task(handle_thread_reject, payload, app_auth, bot_name)
-            background_tasks.add_task(handle_github_thread_learning, payload, app_auth, bot_name)
+            if cfg.review.adaptive_audit:
+                enqueue_github_thread_feedback(payload, _get_app_db())
+            else:
+                background_tasks.add_task(
+                    handle_github_thread_learning, payload, app_auth, bot_name
+                )
             return "processing"
         if has_mention(rc_body, names):
             background_tasks.add_task(handle_thread_reject, payload, app_auth, bot_name)
@@ -616,13 +645,83 @@ async def dispatch_github_event(
     return "ignored"
 
 
+async def _observe_review_version(app_auth, payload, owner: str, repo: str, number: int) -> None:
+    """Fence delayed lifecycle deliveries against the live GitHub snapshot."""
+    installation = (payload.get("installation") or {}).get("id")
+    if not installation:
+        return
+    checked_at = time.time()
+    try:
+        current = await asyncio.wait_for(
+            app_auth.get_pull(installation, owner, repo, number), timeout=10
+        )
+        if not current:
+            return
+        head = (current.get("head") or {}).get("sha", "")
+        base = (current.get("base") or {}).get("sha", "")
+        closed = current.get("state") != "open" or current.get("merged")
+        draft = bool(current.get("draft"))
+        reason = (
+            "pr_merged"
+            if current.get("merged")
+            else "pr_closed"
+            if closed
+            else "pr_draft"
+            if draft
+            else ""
+        )
+        eligible = (
+            not closed
+            and not draft
+            and all(re.fullmatch(r"[a-f0-9]{40}", value) for value in (head, base))
+        )
+        _get_app_db().observe_review_version(
+            owner,
+            repo,
+            number,
+            head=head,
+            base=base,
+            eligible=eligible,
+            checked_at=checked_at,
+            legacy_cancel_reason=reason,
+        )
+    except Exception as exc:
+        logger.warning(
+            "PR state confirmation deferred for %s/%s#%s (%s)",
+            owner,
+            repo,
+            number,
+            type(exc).__name__,
+        )
+
+
+async def _capture_admitted_snapshot(info, app_auth, payload, policy) -> None:
+    installation = payload["installation"]["id"]
+    provider = create_provider("github", partial(app_auth.get_installation_token, installation))
+    defaults = policy.coverage_defaults.get(f"{info.owner}/{info.repo}".casefold())
+    patch_result, _ = await asyncio.gather(
+        provider.get_review_snapshot(info, fallback_exclusions=defaults, archive=True),
+        _observe_review_version(app_auth, payload, info.owner, info.repo, info.number),
+        return_exceptions=True,
+    )
+    if isinstance(patch_result, Exception):
+        # The queue contains the immutable refs and the review worker will retry.
+        logger.warning(
+            "Snapshot capture deferred for %s@%s (%s)",
+            info.repo,
+            info.head_sha,
+            type(patch_result).__name__,
+        )
+
+
 async def handle_pull_request(
     payload: dict[str, Any],
     app_auth: GitHubAppAuth,
     bot_name: str,
     *,
     defer_seconds: int = 0,
-) -> None:
+    freeze: bool = False,
+) -> PRInfo | None:
     """Persist a PR review request for the native in-process worker."""
     try:
         pr = payload["pull_request"]
@@ -632,7 +731,7 @@ async def handle_pull_request(
         head_sha = (pr.get("head") or {}).get("sha") or ""
         if not head_sha:
             logger.warning("PR %s/%s#%s has no head SHA; not queued", owner, repo, number)
-            return
+            return None
         # Record contribution before review so it lands even if the worker
         # later retries; this path is separately idempotent.
         _record_pr_contribution(payload, "pr_opened")
@@ -650,9 +749,41 @@ async def handle_pull_request(
             "defer_seconds": defer_seconds,
             "allow_reopen": payload.get("action") in {"ready_for_review", "reopened"},
         }
+        info = None
+        if freeze:
+            if pr.get("draft") or not installation_id:
+                return None
+            head, base = pr.get("head") or {}, pr.get("base") or {}
+            if not all(
+                re.fullmatch(r"[a-f0-9]{40}", value) for value in (head_sha, base.get("sha", ""))
+            ):
+                raise ValueError("Missing immutable GitHub review revision")
+            info = PRInfo(
+                title=pr.get("title") or "",
+                description=pr.get("body") or "",
+                base_branch=base.get("ref") or "",
+                head_branch=head.get("ref") or "",
+                url=pr_url,
+                number=number,
+                owner=owner,
+                repo=repo,
+                head_sha=head_sha,
+                base_sha=base["sha"],
+                author=(pr.get("user") or {}).get("login") or "",
+            )
+            request.update(
+                snapshot_data=json.dumps(asdict(info)),
+                base_sha=info.base_sha,
+                version_time=_parse_iso(pr.get("updated_at") or ""),
+                previous_sha=payload.get("before") or "",
+            )
         db = _get_app_db()
         queued = db.enqueue_review_job(**request)
-        if not queued and db.is_review_head_superseded(owner, repo, number, head_sha):
+        if (
+            not freeze
+            and not queued
+            and db.is_review_head_superseded(owner, repo, number, head_sha)
+        ):
             # Only GitHub's current head can revive a previously superseded SHA.
             # A force-push back to it and an old redelivery look identical in the queue.
             provider = create_provider(
@@ -667,8 +798,14 @@ async def handle_pull_request(
             ):
                 queued = db.enqueue_review_job(**request, authoritative=True)
         logger.info("PR %s/%s#%s %s", owner, repo, number, "queued" if queued else "already queued")
+        # A duplicate can be a force push or reopen back to this exact pair.
+        # Live confirmation restores its priority without replacing captured data.
+        return info
     except Exception as exc:
-        logger.exception("Error queueing pull_request event: %s", exc)
+        logger.exception("Error queueing pull_request event: %s", type(exc).__name__)
+        if freeze:
+            raise
+        return None
 
 
 async def handle_comment(

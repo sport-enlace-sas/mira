@@ -208,7 +208,10 @@ def list_review_jobs(limit: int = 200, prioritize_active: bool = False) -> list[
     from mira.ai.api import get_store
 
     jobs = _api._app_db.list_review_jobs(limit, prioritize_active=prioritize_active)
-    traces = get_store(_api._app_db).review_traces([job.id for job in jobs])
+    store = get_store(_api._app_db)
+    job_ids = [job.id for job in jobs]
+    traces = store.review_traces(job_ids)
+    deliveries = store.review_report_summaries(job_ids)
     result = []
     for job in jobs:
         attempts = traces.get(job.id, [])
@@ -217,14 +220,18 @@ def list_review_jobs(limit: int = 200, prioritize_active: bool = False) -> list[
             ReviewJobModel(
                 **job.__dict__,
                 audit_summary=summary,
-                audit_totals=_audit_totals(job, attempts, summary),
+                audit_totals=_audit_totals(job, attempts, summary, deliveries.get(job.id)),
+                report_delivery=deliveries.get(job.id),
             )
         )
     return result
 
 
 def _audit_totals(
-    job: ReviewJobStatus, traces: list[tuple[dict, bool]], summary: ReviewAuditSummary | None
+    job: ReviewJobStatus,
+    traces: list[tuple[dict, bool]],
+    summary: ReviewAuditSummary | None,
+    report_delivery: dict | None = None,
 ) -> ReviewAuditTotals:
     duration_ms = job.audit_duration_ms or None
     input_tokens, output_tokens = job.input_tokens, job.output_tokens
@@ -268,6 +275,15 @@ def _audit_totals(
         )
     )
     has_usage |= duplicate_before_review
+    if report_delivery is not None:
+        report_duration = report_delivery["duration_ms"]
+        if report_duration is not None:
+            duration_ms = (duration_ms or 0) + report_duration
+        for attempt in report_delivery["history"]:
+            has_usage |= attempt.get("input_tokens") is not None
+            tokens_partial |= attempt.get("tokens_partial", False)
+            input_tokens += attempt.get("input_tokens") or 0
+            output_tokens += attempt.get("output_tokens") or 0
     return ReviewAuditTotals(
         duration_ms=duration_ms,
         input_tokens=input_tokens if has_usage else None,
@@ -315,6 +331,17 @@ def review_job_trace(job_id: int) -> dict | None:
     from mira.ai.api import get_store
 
     return get_store(_api._app_db).review_trace(job_id)
+
+
+@router.get("/api/review-jobs/{job_id}/report")
+def review_job_report(job_id: int, response: Response) -> dict:
+    from mira.ai.api import get_store
+
+    report = get_store(_api._app_db).review_report_detail(job_id)
+    if report is None:
+        raise HTTPException(status_code=404, detail="Narrative report not found")
+    response.headers["Cache-Control"] = "private, no-store"
+    return report
 
 
 @router.get("/api/review-coverage/{report_id}")

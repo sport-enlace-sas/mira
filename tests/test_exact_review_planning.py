@@ -76,7 +76,18 @@ async def test_snapshot_pins_pr_merge_base_and_excludes_only_trusted_generated_p
         head,
         base,
     )
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path / "cache"))
     snapshot = await fetch_review_snapshot(pr, "test-token")
+    stored = await fetch_review_snapshot(pr, "test-token", archive=True)
+    assert parse_diff(stored.diff) == parse_diff(snapshot.diff)
+
+    async def offline(*args, **kwargs):
+        raise AssertionError("Replay must use immutable local data")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", offline)
+    replay = await fetch_review_snapshot(pr, "test-token", archive=True)
+    assert parse_diff(replay.diff) == parse_diff(snapshot.diff)
+    assert replay.paths == snapshot.paths and replay.merge_base == snapshot.merge_base
     assert snapshot.merge_base == merge_base
     assert {item.path for item in snapshot.paths} == {
         ".mira.yaml",

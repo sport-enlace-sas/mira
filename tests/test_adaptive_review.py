@@ -1,0 +1,274 @@
+"""Targeted regressions for immutable admission, fair scheduling and contextual routing."""
+
+from __future__ import annotations
+
+import asyncio
+import gzip
+import hashlib
+import json
+import subprocess
+
+import pytest
+
+from mira.ai.review_turns import ReviewTurns
+from mira.core.diff_parser import parse_diff
+from mira.core.flow_orchestrator import assign_flow_domains, plan_flow_chunks
+from mira.core.patch_archive import ArchivedPatch
+from mira.core.symbol_consumers import consumer_uses, exported_symbols
+from mira.dashboard.db import AppDatabase
+from mira.models import FileChangeType, FileDiff, HunkInfo
+
+
+def test_ready_versions_survive_later_pushes_drafts_and_restart(tmp_path):
+    db = AppDatabase(str(tmp_path / "app.db"))
+    args = {
+        "owner": "acme",
+        "repo": "lib",
+        "pr_number": 2,
+        "pr_url": "https://github.com/acme/lib/pull/2",
+        "pr_title": "PR",
+        "installation_id": 33,
+        "is_private": True,
+    }
+
+    def enqueue(head, when, previous=""):
+        return db.enqueue_review_job(
+            **args,
+            head_sha=head,
+            snapshot_data=json.dumps({"base_sha": "0" * 40, "head_sha": head}),
+            version_time=when,
+            previous_sha=previous,
+        )
+
+    assert enqueue("a" * 40, 12)
+    assert enqueue("c" * 40, 15, "b" * 40)
+    assert enqueue("b" * 40, 14, "a" * 40)  # Received out of order.
+    assert not enqueue("a" * 40, 12)
+    active = db.claim_next_review_job()
+    assert active.head_sha == "c" * 40 and db.review_publication_allowed(active.id)
+    assert db.claim_next_review_job(prefer_history=True).head_sha == "a" * 40
+    db.archive_review_versions("acme", "lib", 2)
+    db.cancel_pr_review_jobs("acme", "lib", 2, reason="pr_draft")
+    assert not db.review_publication_allowed(active.id)
+    db.recover_interrupted_review_jobs()
+    seen = []
+    while job := db.claim_next_review_job():
+        assert job.historical and json.loads(job.snapshot_data)["head_sha"] == job.head_sha
+        seen.append(job.head_sha)
+        db.finish_review_job(job.id)
+    assert set(seen) == {k * 40 for k in "abc"}
+
+
+@pytest.mark.asyncio
+async def test_session_rotates_prs_reserves_fifth_turn_and_recovers_cancelled_waiter():
+    turns = ReviewTurns()
+    order = []
+
+    async def request(pr, background=False):
+        async with turns.acquire(pr, background=background):
+            order.append(pr)
+            await asyncio.sleep(0)
+
+    async with turns.acquire("A", background=False):
+        tasks = [
+            asyncio.create_task(request(p, p == "H"))
+            for p in ("A", "A", "A", "A", "B", "B", "H", "X")
+        ]
+        await asyncio.sleep(0)
+        tasks[-1].cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert order[:4] == ["B", "A", "B", "H"]
+    assert order.count("A") == 4 and "X" not in order and turns.owner is None
+
+
+def test_adaptive_batches_join_contract_tests_and_keep_independent_payments_and_signup():
+    def file(path, text):
+        return FileDiff(
+            path,
+            FileChangeType.MODIFIED,
+            [HunkInfo(1, 1, 1, 1, "@@ -1 +1 @@\n-old\n+" + text + "\n")],
+        )
+
+    files = [
+        file("apps/payments/settlement.ts", "export class PaidEvent {}"),
+        file("packages/contracts/events.ts", "export interface PaidEvent {}"),
+        file("tests/settlement.spec.ts", "expect(PaidEvent)"),
+        file("apps/registration/form.ts", "export class NewAccount {}"),
+    ]
+    assignments = assign_flow_domains(files)
+    planned = plan_flow_chunks(files, 3000, len, assignments=assignments)
+    assert {key: [f.path for f in batch.files] for key, batch in planned} == {
+        "payments": [f.path for f in files[:3]],
+        "registration": [files[3].path],
+    }
+    assert "PaidEvent" in exported_symbols(files)
+
+
+def test_private_archive_can_replay_each_git_section_without_joining_raw_diff(tmp_path):
+    raw = "".join(
+        f"diff --git a/{c} b/{c}\n--- a/{c}\n+++ b/{c}\n@@ -1 +1 @@\n-old\n+new\n" for c in "ab"
+    )
+    path = tmp_path / "patch.gz"
+    with gzip.open(path, "wt") as stream:
+        stream.write(raw)
+    cached = ArchivedPatch(path, len(raw))
+    assert list(cached.lines()) == raw.splitlines(keepends=True)
+    assert parse_diff(cached) == parse_diff(raw)
+
+
+def test_symbol_probe_reads_real_use_and_test_at_pinned_consumer(tmp_path, monkeypatch):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    repo = tmp_path / "source"
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.email=mira@example.invalid", "-c", "user.name=Mira", *args],
+            cwd=repo,
+            text=True,
+        ).strip()
+
+    git("init", "-q")
+    for path, body in (
+        ("logger.ts", "function configure() { return new LoggerService(); }"),
+        ("logger.spec.ts", "expect(LoggerService).toBeDefined();"),
+        ("import-only.ts", ""),
+    ):
+        (repo / path).write_text("import { LoggerService } from '@acme/common';\n" + body + "\n")
+    git("add", ".")
+    git("commit", "-qm", "Consumer")
+    head = git("rev-parse", "HEAD")
+    # The cache mirrors a fetched immutable repository. No network or credentials are used.
+    key = hashlib.sha256(f"acme/consumer@{head}".encode()).hexdigest()
+    cache = tmp_path / "_consumer_objects" / key
+    cache.parent.mkdir()
+    subprocess.run(["git", "clone", "--bare", "--quiet", str(repo), str(cache)], check=True)
+    result = consumer_uses("acme", "consumer", head, "", "@acme/common", ["LoggerService"])
+    assert {(r["kind"], r["path"], r["line"]) for r in result} == {
+        ("consumer", "logger.ts", 2),
+        ("test", "logger.spec.ts", 2),
+    }
+
+
+async def test_each_review_pins_consumer_sha_through_retries(tmp_path, monkeypatch):
+    from mira.core.patch_archive import pin_consumer_head
+    from mira.models import PRInfo
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    pr = PRInfo("", "", "dev", "change", "", 1, "acme", "lib", "a" * 40, "b" * 40)
+    calls = []
+
+    async def resolve(*args):
+        calls.append(args)
+        return str(len(calls)) * 40
+
+    assert await pin_consumer_head(pr, "acme", "api", resolve) == "1" * 40
+    assert await pin_consumer_head(pr, "acme", "api", resolve) == "1" * 40
+    pr.head_sha = "c" * 40
+    assert await pin_consumer_head(pr, "acme", "api", resolve) == "2" * 40
+
+
+async def test_adaptive_critic_keeps_infrastructure_failure_separate_from_disagreement():
+    from unittest.mock import AsyncMock
+
+    from mira.core.passes import self_critique
+    from mira.models import ReviewComment, Severity
+
+    model = AsyncMock()
+    model.complete_with_tools.return_value = '{"verdicts":[]}'
+    c = ReviewComment(
+        path="src/a.ts",
+        line=2,
+        end_line=2,
+        severity=Severity.WARNING,
+        category="logic",
+        title="x",
+        body="y",
+        confidence=0.9,
+    )
+    with pytest.raises(ValueError, match="Missing finding verdicts"):
+        await self_critique(model, [c], indexing_llm=model, strict=True)
+    model.complete_with_tools.return_value = '{"verdicts":[{"index":0,"evidence":"unsupported","reason":"Original code handles this case"}]}'
+    assert await self_critique(model, [c], indexing_llm=model, strict=True) == []
+
+
+async def test_cancelling_next_waiter_immediately_before_release_grants_the_next_live_request():
+    turns = ReviewTurns()
+    visits = []
+
+    async def enter(pr):
+        async with turns.acquire(pr, background=False):
+            visits.append(pr)
+
+    async with turns.acquire("active", background=False):
+        first = asyncio.create_task(enter("cancelled"))
+        second = asyncio.create_task(enter("live"))
+        await asyncio.sleep(0)
+        first.cancel()
+    await asyncio.gather(first, second, return_exceptions=True)
+    assert visits == ["live"]
+    assert turns.turn == 2
+
+
+def test_long_human_authored_line_is_covered_without_changing_its_line_number():
+    content = "安cdef" * 4096
+    file = FileDiff(
+        "apps/payments/source.ts",
+        FileChangeType.MODIFIED,
+        [HunkInfo(10, 1, 10, 1, "@@ -10 +10 @@\n-old\n+" + content + "\n")],
+    )
+    groups = plan_flow_chunks([file], 3000, len, assignments=assign_flow_domains([file]))
+    assert len(groups) > 2
+    fragments = [h for _, chunk in groups for f in chunk.files for h in f.hunks if h.target_length]
+    assert all(h.target_start == 10 and h.target_length == 1 for h in fragments)
+    assert "".join(h.content.splitlines()[1][1:] for h in fragments) == content
+    assert all(chunk.token_estimate <= 1500 for _, chunk in groups)
+
+
+def test_low_risk_inline_must_quote_the_exact_new_lines():
+    from mira.core.engine import _anchored_source_matches
+    from mira.models import ReviewComment, Severity
+
+    file = FileDiff(
+        "a.ts",
+        FileChangeType.MODIFIED,
+        [HunkInfo(4, 2, 4, 2, "@@ -4,2 +4,2 @@\n-stale();\n+actual();\n adjacent();\n")],
+    )
+    c = ReviewComment(
+        "a.ts",
+        4,
+        4,
+        Severity.SUGGESTION,
+        "logic",
+        "Issue",
+        "Details",
+        0.9,
+        existing_code="stale();",
+    )
+    assert not _anchored_source_matches(c, [file])
+    c.existing_code = "adjacent();"
+    assert not _anchored_source_matches(c, [file])
+    c.existing_code = "actual();"
+    assert _anchored_source_matches(c, [file])
+
+
+def test_consumer_evidence_links_injected_alias_to_its_business_call():
+    import re
+
+    from mira.core.symbol_consumers import _calls_in_file
+
+    source = """import { LoggerService as SharedLogger } from '@acme/common';
+class Payout {
+  constructor(private log: SharedLogger) {}
+  run() {
+    this.log.info({ amount: 1 });
+  }
+}"""
+    result = list(
+        _calls_in_file(source, "src/jobs/payout.ts", re.compile(r"(LoggerService)"), "@acme/common")
+    )
+    assert len(result) == 1
+    symbol, rank, line, excerpt = result[0]
+    assert (symbol, line) == ("LoggerService", 5)
+    assert "3: " in excerpt and "this.log.info" in excerpt
+    assert rank[0] > 2

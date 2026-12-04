@@ -154,6 +154,12 @@ def list_org_learned_rules(
     ]
 
 
+@router.get("/api/learned-rules/thread-feedback-jobs")
+def list_thread_feedback_jobs(request: Request) -> list[dict]:
+    _require_admin(request)
+    return _api._app_db.list_thread_feedback()
+
+
 # ── Learnings approval queue + CRUD (admin only) ───────────────────────────
 # Auto-synthesized learnings land 'pending' and must be approved by an admin
 # before they influence reviews. Admins can also author/edit/delete rules.

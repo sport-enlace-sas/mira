@@ -56,6 +56,11 @@ CREATE INDEX IF NOT EXISTS ai_runs_job ON ai_runs(job_id, created_at);
 CREATE TABLE IF NOT EXISTS ai_review_coverage (
  id TEXT PRIMARY KEY, created_at DOUBLE PRECISION NOT NULL, data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ai_review_reports (
+ job_id BIGINT PRIMARY KEY, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+ next_attempt_at DOUBLE PRECISION NOT NULL, data TEXT NOT NULL, summary_data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ai_review_reports_schedule ON ai_review_reports(status,next_attempt_at);
 CREATE TABLE IF NOT EXISTS ai_review_checkpoints (
  checkpoint_key TEXT PRIMARY KEY, created_at DOUBLE PRECISION NOT NULL, data TEXT NOT NULL
 );
@@ -479,6 +484,127 @@ class AIStore:
     def review_coverage(self, report_id: str) -> dict | None:
         rows = self.rows("SELECT data FROM ai_review_coverage WHERE id=?", (report_id,))
         return json.loads(rows[0][0]) if rows else None
+
+    def enqueue_review_report(self, job_id: int, report: dict) -> None:
+        self.execute(
+            "INSERT INTO ai_review_reports(job_id,status,next_attempt_at,data,summary_data) "
+            "VALUES(?,'pending',?,?,?) ON CONFLICT(job_id) DO NOTHING",
+            (
+                job_id,
+                time.time(),
+                json.dumps(report),
+                json.dumps(self._review_report_projection(report)),
+            ),
+        )
+
+    def recover_review_reports(self) -> None:
+        self.execute(
+            "UPDATE ai_review_reports SET status='pending' WHERE status='running'",
+        )
+
+    def claim_review_report(self) -> tuple[int, int, dict] | None:
+        # The supervisor lease makes claim and interruption recovery exclusive
+        # across replicas. Row status prevents a duplicate claim as well.
+        with self.transaction() as cur:
+            cur.execute(
+                self.sql(
+                    "SELECT job_id,attempts,data FROM ai_review_reports WHERE status='pending' "
+                    "AND next_attempt_at<=? ORDER BY next_attempt_at,job_id LIMIT 1"
+                ),
+                (time.time(),),
+            )
+            row = cur.fetchone()
+            if row is None:
+                return None
+            job_id, attempts, data = row
+            cur.execute(
+                self.sql(
+                    "UPDATE ai_review_reports SET status='running', attempts=attempts+1 "
+                    "WHERE job_id=? AND status='pending' AND attempts=?"
+                ),
+                (job_id, attempts),
+            )
+            return (job_id, attempts + 1, json.loads(data)) if cur.rowcount else None
+
+    def update_review_report(
+        self, job_id: int, attempt: int, report: dict, *, status: str, delay: int = 0
+    ) -> bool:
+        return bool(
+            self.execute(
+                "UPDATE ai_review_reports SET status=?,next_attempt_at=?,data=?,summary_data=? "
+                "WHERE job_id=? AND status='running' AND attempts=?",
+                (
+                    status,
+                    time.time() + delay,
+                    json.dumps(report),
+                    json.dumps(self._review_report_projection(report)),
+                    job_id,
+                    attempt,
+                ),
+            )
+        )
+
+    @staticmethod
+    def _review_report_projection(info: dict) -> dict:
+        pr = info["pr"]
+        return {
+            "head_sha": pr["head_sha"],
+            "base_sha": pr["base_sha"],
+            "technical_duration_ms": info["technical_duration_ms"],
+            "duration_ms": info.get("duration_ms"),
+            "summary_status": info.get("summary_status"),
+            "diagram_status": info.get("diagram_status"),
+            "history": info.get("history", []),
+            "flows": [
+                {"id": flow["id"], "status": flow.get("status", "pending")}
+                for flow in info.get("flows", [])
+            ],
+        }
+
+    def review_report_detail(self, job_id: int) -> dict | None:
+        rows = self.rows(
+            "SELECT status,attempts,data FROM ai_review_reports WHERE job_id=?", (job_id,)
+        )
+        if not rows:
+            return None
+        status, attempts, data = rows[0]
+        info = json.loads(data)
+        return {
+            **self._review_report_projection(info),
+            "status": "retrying" if status == "pending" and attempts else status,
+            "repository": f"{info['pr']['owner']}/{info['pr']['repo']}",
+            "pr_number": info["pr"]["number"],
+            "summary": info.get("summary"),
+            "technical_diagram": info.get("diagram"),
+            "flows": [
+                {
+                    "id": flow["id"],
+                    "status": flow.get("status", "pending"),
+                    "reason": flow.get("reason"),
+                    "cases": flow.get("cases") or [],
+                }
+                for flow in info.get("flows", [])
+            ],
+        }
+
+    def review_report_summaries(self, job_ids: list[int]) -> dict[int, dict]:
+        if not job_ids:
+            return {}
+        placeholders = ",".join("?" for _ in job_ids)
+        rows = self.rows(
+            "SELECT job_id,status,attempts,next_attempt_at,summary_data FROM ai_review_reports "
+            f"WHERE job_id IN ({placeholders})",
+            tuple(job_ids),
+        )
+        result = {}
+        for job_id, status, attempts, available, data in rows:
+            result[job_id] = {
+                **json.loads(data),
+                "status": "retrying" if status == "pending" and attempts else status,
+                "attempts": attempts,
+                "next_attempt_at": available if status == "pending" else None,
+            }
+        return result
 
     def save_review_checkpoint(self, key: str, outcome: dict) -> None:
         now = time.time()

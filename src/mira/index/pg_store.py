@@ -357,13 +357,25 @@ def _registry_owner(storage_owner: str) -> str:
 
 
 def list_learned_rules_org_wide(
-    url: str, limit: int = 1000, status: str | None = None
+    url: str,
+    limit: int | None = 1000,
+    status: str | None = None,
+    *,
+    thread_technical_reason: str | None = None,
 ) -> list[dict]:
     """List learned rules across every repo, optionally filtered by status.
     Used by the org-wide learnings dashboard so admins can review, approve, and
     manage what Mira has synthesized across the org."""
-    where = "WHERE status = %s" if status else ""
-    params: tuple = (status, limit) if status else (limit,)
+    filters: list[str] = []
+    params: list = []
+    if status:
+        filters.append("status = %s")
+        params.append(status)
+    if thread_technical_reason:
+        filters.append("source_signal = 'thread_assessment' AND evidence::jsonb->>'reason' = %s")
+        params.append(thread_technical_reason)
+    where = f"WHERE {' AND '.join(filters)}" if filters else ""
+    params.append(limit)
     with _pg_cursor(url) as cur:
         cur.execute(
             "SELECT id, owner, repo, rule_text, source_signal, category, "

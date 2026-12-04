@@ -19,6 +19,7 @@ import { cn } from "@/lib/utils"
 import { formatDateTime, formatDuration, relativeTime, STAGE_NAME, TOKEN_FORMATTER } from "./advisory-format"
 import { AdvisoryJobTrace } from "./advisory-job-trace"
 import { ReviewContingency } from "./review-contingency"
+import { reportFlowLabel, reportFlowStatus } from "./review-report"
 
 type JobStatus = ReviewJobModel["status"]
 type JobAction = "cancel" | "resume" | "retry"
@@ -46,6 +47,26 @@ const CONCLUSION: Record<string, string> = {
   failure: "Revisión fallida",
   cancelled: "Revisión cancelada",
   skipped: "Revisión omitida",
+}
+
+const REPORT_STATUS: Record<string, string> = {
+  pending: "En cola",
+  running: "Generando",
+  retrying: "Reintento programado",
+  completed: "Publicado",
+  partial: "Publicación parcial",
+  failed: "Falló",
+  disabled: "Desactivado",
+}
+
+const REPORT_OUTCOME: Record<string, string> = {
+  delivered: "Publicado",
+  missing_summary: "Respuesta sin resumen",
+  missing_or_invalid_diagram: "Diagrama ausente o inválido",
+  missing_flow_diagrams: "Faltan diagramas por flujo",
+  audit_comment_mismatch: "El comentario ya no coincide con el SHA",
+  TimeoutError: "Tiempo de espera agotado",
+  ProviderError: "GitHub no aceptó la actualización",
 }
 
 const CANCELLATION_REASON: Record<string, string> = {
@@ -77,6 +98,7 @@ function matchesStatus(job: ReviewJobModel, status: Filter) {
   if (status === "issues") {
     const summary = currentSummary(job)
     return job.status === "failed" || !!summary?.has_stage_failures
+      || ["partial", "failed"].includes(job.report_delivery?.status ?? "")
       || ["findings", "incomplete", "failure", "review_failed"].includes(summary?.result?.conclusion ?? "")
   }
   return job.status === status
@@ -201,6 +223,8 @@ function JobCard({
 }) {
   const summary = currentSummary(job)
   const result = summary?.result
+  const report = job.report_delivery
+  const technicalDuration = report?.technical_duration_ms ?? result?.technical_duration_ms
   const status = STATUS[job.status]
   const models = [...new Set(summary?.models.map((model) => model.model) ?? [])]
   const previousModels = job.models_attempted.split(" -> ").filter(Boolean)
@@ -284,6 +308,9 @@ function JobCard({
                     <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />{status.label}
                   </span>
                   {conclusion && <span className="hidden text-xs text-muted-foreground @lg:inline">{conclusion}</span>}
+                  {report && report.status !== "completed" && (
+                    <span className="text-xs text-muted-foreground">Informe · {REPORT_STATUS[report.status]}</span>
+                  )}
                 </span>
               </button>
             </CollapsibleTrigger>
@@ -297,6 +324,13 @@ function JobCard({
                   <Button asChild variant="outline" className="h-9 px-3">
                     <Link to={"/advisory-jobs/coverage/" + result.coverage_manifest_id}>
                       <ListChecks aria-hidden="true" />Ver cobertura
+                    </Link>
+                  </Button>
+                )}
+                {report && (
+                  <Button asChild variant="outline" className="h-9 px-3">
+                    <Link to={`/advisory-jobs/${job.id}/report`}>
+                      <FileCheck2 aria-hidden="true" />Informe por flujo
                     </Link>
                   </Button>
                 )}
@@ -314,7 +348,14 @@ function JobCard({
             </div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
               <span className="wrap-anywhere">{job.owner}/{job.repo} #{job.pr_number}</span>
-              <code title={job.head_sha} className="font-mono">{job.head_sha.slice(0, 12)}</code>
+              <code title={job.head_sha} className="font-mono">Head {job.head_sha.slice(0, 12)}</code>
+              {job.base_sha && <code title={job.base_sha} className="font-mono">Base {job.base_sha.slice(0, 12)}</code>}
+              {job.historical && (
+                <span>
+                  Versión histórica
+                  {job.status === "pending" && ` · en cola desde hace ${formatDuration(Math.max(0, now - job.created_at * 1000))}`}
+                </span>
+              )}
               <time dateTime={new Date(job.created_at * 1000).toISOString()} title={formatDateTime(job.created_at)}>
                 {relativeTime(job.created_at, now)}
               </time>
@@ -368,10 +409,67 @@ function JobCard({
                   {result.files_reviewed != null && result.files_total != null && (
                     <span>{result.files_reviewed} de {result.files_total} archivos revisados en este alcance</span>
                   )}
+                  {!!result.related_pending && (
+                    <span>{result.related_pending} {result.related_pending === 1 ? "repositorio consumidor pendiente" : "repositorios consumidores pendientes"}</span>
+                  )}
                   {result.findings_count != null && (
                     <span>{result.findings_count} {result.findings_count === 1 ? "hallazgo" : "hallazgos"}</span>
                   )}
                 </div>
+              </section>
+            )}
+            {(technicalDuration != null || report) && (
+              <section aria-label="Entrega de la auditoría" className="rounded-lg border px-3.5 py-3">
+                <dl className="grid grid-cols-1 gap-x-4 gap-y-2 text-sm @sm:grid-cols-2">
+                  <div>
+                    <dt className="text-xs text-muted-foreground">Revisión técnica</dt>
+                    <dd className="mt-0.5 font-medium tabular-nums">{technicalDuration == null ? "Sin registro" : formatDuration(technicalDuration)}</dd>
+                  </div>
+                  {report && (
+                    <div>
+                      <dt className="text-xs text-muted-foreground">Informe y diagrama</dt>
+                      <dd className="mt-0.5 font-medium tabular-nums">
+                        {REPORT_STATUS[report.status]}{report.duration_ms != null && " · " + formatDuration(report.duration_ms)}
+                      </dd>
+                      {report.next_attempt_at != null && report.status === "retrying" && report.next_attempt_at * 1000 > now && (
+                        <p className="text-xs text-muted-foreground">
+                          Disponible en {formatDuration(report.next_attempt_at * 1000 - now)}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </dl>
+                {report && (
+                  <details className="mt-3 border-t pt-2 text-xs">
+                    <summary className="cursor-pointer font-medium">Ver entregables e intentos ({report.attempts})</summary>
+                    <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground">
+                      <span>Resumen · {REPORT_STATUS[report.summary_status ?? "pending"]}</span>
+                      <span>Diagrama técnico · {REPORT_STATUS[report.diagram_status ?? "pending"]}</span>
+                    </div>
+                    {report.flows.length > 0 && (
+                      <ul className="mt-2 flex flex-wrap gap-2 text-muted-foreground">
+                        {report.flows.map((flow) => (
+                          <li key={flow.id} className="rounded-md border px-2 py-1">
+                            {reportFlowLabel(flow.id)} · {reportFlowStatus(flow.status)}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {report.history.length > 0 && (
+                      <ul className="mt-2 space-y-1 text-muted-foreground">
+                        {report.history.map((attempt) => (
+                          <li key={attempt.attempt} className="wrap-anywhere tabular-nums">
+                            Intento {attempt.attempt} · {formatDuration(attempt.duration_ms)}
+                            {attempt.outcome && " · " + (REPORT_OUTCOME[attempt.outcome] ?? attempt.outcome)}
+                            {!!attempt.flows_missing?.length && " · Pendientes " + attempt.flows_missing.map(reportFlowLabel).join(", ")}
+                            {attempt.models.length > 0 && " · " + attempt.models.join(", ")}
+                            {attempt.input_tokens != null && " · " + (attempt.tokens_partial ? "≥ " : "") + TOKEN_FORMATTER.format(attempt.input_tokens + (attempt.output_tokens ?? 0)) + " tokens"}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </details>
+                )}
               </section>
             )}
             <AdvisoryJobTrace job={job} refresh={refresh} now={now} />

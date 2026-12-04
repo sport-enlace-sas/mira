@@ -23,6 +23,161 @@ def make_report_marker(kind: str, scope: str) -> str:
     return f"<!-- mira-report:{safe_kind}:{safe_scope} -->"
 
 
+_NARRATIVE_START = "<!-- mira-narrative:start -->"
+_NARRATIVE_END = "<!-- mira-narrative:end -->"
+_NARRATIVE_BYTES = 5_500
+_FLOW_LABELS = {
+    "payments": "Payments",
+    "registration": "Registration",
+    "identity": "Identity",
+    "authorization": "Authorization",
+    "affiliates": "Affiliates",
+    "reporting": "Reporting",
+    "infrastructure": "Infrastructure",
+    "transactional-email": "Transactional email",
+    "shared": "Shared changes",
+}
+
+
+def audit_comment_marker(head_sha: str, base_sha: str = "") -> str:
+    return make_report_marker("walkthrough", f"{head_sha}.{base_sha}" if base_sha else head_sha)
+
+
+def narrative_flow_label(flow_id: str) -> str:
+    return _FLOW_LABELS.get(flow_id, flow_id.replace("-", " ").replace("_", " ").capitalize())
+
+
+def _flow_diagrams_lines(flows: list[dict], *, retrying: bool, failed: bool, url: str) -> list[str]:
+    lines = ["", "### Behavior diagrams by flow"]
+    for flow in flows:
+        name = _single_line(narrative_flow_label(flow["id"]), 75)
+        cases = flow.get("cases") or []
+        if not cases:
+            status = (
+                "Ready in the full report"
+                if flow.get("ready_in_view")
+                else "Awaiting technical coverage"
+                if flow.get("status") == "blocked"
+                else "No applicable flow"
+                if flow.get("reason")
+                else "Failed"
+                if failed
+                else "Retry scheduled"
+                if retrying
+                else "Pending"
+            )
+            reason = " · " + _single_line(flow["reason"], 140) if flow.get("reason") else ""
+            lines.append(f"- **{name}** · {status}{reason}")
+            continue
+        lines.extend(["", "<details>", f"<summary>{name} · Ready</summary>", ""])
+        for case in cases:
+            lines.extend(
+                [
+                    f"**{_single_line(case['title'], 100)}**",
+                    "",
+                    "```mermaid",
+                    case["diagram"],
+                    "```",
+                    "",
+                ]
+            )
+        lines.extend(["</details>", ""])
+    if url:
+        lines.extend(["", f"[Open the full narrative report]({url})"])
+    return lines
+
+
+def narrative_status_lines(
+    summary: str,
+    diagram: str | None,
+    *,
+    diagram_requested: bool,
+    retrying: bool,
+    failed: bool = False,
+    flows: list[dict] | None = None,
+    report_url: str = "",
+) -> list[str]:
+    """Render the replaceable portion of a completed technical comment."""
+    summary_status = (
+        "Ready" if summary else "Failed" if failed else "Retry scheduled" if retrying else "Pending"
+    )
+    diagram_status = (
+        "Ready"
+        if diagram
+        else "Disabled"
+        if not diagram_requested
+        else "Failed"
+        if failed
+        else "Retry scheduled"
+        if retrying
+        else "Pending"
+    )
+    technical_label = "Technical diagram" if flows else "Flow diagram"
+    lines = [
+        f"**Narrative:** {summary_status} · **{technical_label}:** {diagram_status}",
+    ]
+    if summary:
+        lines.extend(["", _single_line(summary, 700)])
+    if diagram:
+        lines.extend(
+            [
+                "",
+                "<details>",
+                "<summary>Flow diagram</summary>",
+                "",
+                "```mermaid",
+                diagram,
+                "```",
+                "",
+                "</details>",
+            ]
+        )
+    if flows:
+        flow_lines = _flow_diagrams_lines(flows, retrying=retrying, failed=failed, url=report_url)
+        if len("\n".join(lines + flow_lines).encode("utf-8")) <= _NARRATIVE_BYTES:
+            lines.extend(flow_lines)
+        else:
+            statuses = [
+                {
+                    **flow,
+                    "cases": [],
+                    "ready_in_view": bool(flow.get("cases")),
+                }
+                for flow in flows
+            ]
+            flow_lines = _flow_diagrams_lines(
+                statuses, retrying=retrying, failed=failed, url=report_url
+            )
+            # Try names and states first. The authenticated report is exhaustive.
+            if len("\n".join(lines + flow_lines).encode("utf-8")) <= _NARRATIVE_BYTES:
+                lines.extend(flow_lines)
+            elif report_url:
+                lines.extend(
+                    ["", f"[See the status and diagrams for all {len(flows)} flows]({report_url})"]
+                )
+    return lines
+
+
+def replace_narrative_section(
+    body: str, head_sha: str, lines: list[str], *, base_sha: str = ""
+) -> str | None:
+    """Only edit the registered narrative region of a matching SHA pair."""
+    first_line, _, _ = body.partition("\n")
+    if first_line != audit_comment_marker(head_sha, base_sha):
+        return None
+    start = "\n" + _NARRATIVE_START + "\n"
+    end = "\n" + _NARRATIVE_END + "\n"
+    if body.count(start) != 1 or body.count(end) != 1:
+        return None
+    before, _, remainder = body.partition(start)
+    _, present, after = remainder.partition(end)
+    section = "\n".join(lines)
+    if not present or len(section.encode("utf-8")) > _NARRATIVE_BYTES:
+        return None
+    updated = before + start + section + end + after
+    return updated if len(updated.encode("utf-8")) <= 64_000 else None
+
+
 def _single_line(value: str, limit: int = 180) -> str:
     text = " ".join((value or "").split())
     text = text.replace("<", "&lt;").replace(">", "&gt;").replace("|", "\\|")
@@ -663,14 +818,35 @@ def build_compact_audit_report(
     unverified_findings: list[ReviewComment] | None = None,
     audit_progress: str = "",
     coverage_manifest: dict | None = None,
+    pending_narrative_diagram: bool | None = None,
+    narrative_flows: list[dict] | None = None,
+    narrative_url: str = "",
+    marker_base_sha: str = "",
 ) -> str:
     """Render one high-signal, immutable audit comment for a reviewed SHA."""
     parts = [
-        make_report_marker("walkthrough", head_sha),
+        audit_comment_marker(head_sha, marker_base_sha),
         f"## Mira Audit · `{head_sha[:12]}`",
         "",
         _single_line(walkthrough.summary, 700),
     ]
+
+    if pending_narrative_diagram is not None:
+        parts.extend(
+            [
+                "",
+                _NARRATIVE_START,
+                *narrative_status_lines(
+                    "",
+                    None,
+                    diagram_requested=pending_narrative_diagram,
+                    retrying=False,
+                    flows=narrative_flows,
+                    report_url=narrative_url,
+                ),
+                _NARRATIVE_END,
+            ]
+        )
 
     if walkthrough.confidence_score:
         confidence = walkthrough.confidence_score
@@ -696,6 +872,14 @@ def build_compact_audit_report(
                 f"Comment `@{bot_name} review-rest` to retry.",
             ]
         )
+    if coverage_manifest and coverage_manifest.get("verification_pending"):
+        parts.extend(
+            ["", "> **Finding verification pending.** The verifier could not finish this version."]
+        )
+    if coverage_manifest is not None and coverage_manifest.get("related_pending"):
+        count = coverage_manifest["related_pending"]
+        repository = "repository" if count == 1 else "repositories"
+        parts.extend(["", f"> **Dependent coverage pending:** {count} consumer {repository}."])
     if security_failed:
         parts.extend(["", "> **Security review incomplete.** Security findings may be missing."])
     context = [f"change scope **{impact.magnitude.value}**"]
@@ -781,7 +965,7 @@ def build_compact_audit_report(
         head = coverage_manifest["head_sha"]
         parts.extend(["", f"Base `{base}` · Head `{head}`"])
         if not coverage_manifest["complete"]:
-            parts.append("> **Coverage incomplete.** See the manifest for unresolved files.")
+            parts.append("> **Coverage incomplete.** See the manifest for remaining coverage.")
     elif skipped_paths:
         total = len(total_paths) if total_paths else reviewed_files + len(skipped_paths)
         parts.append(
@@ -820,7 +1004,8 @@ def build_compact_audit_report(
     if coverage_manifest is not None:
         # Stay comfortably below GitHub's comment size limit. The immutable
         # manifest contains the complete lists even when an inline copy won't fit.
-        byte_budget = 58_000 - len("\n".join(parts).encode("utf-8"))
+        reserved_bytes = _NARRATIVE_BYTES if pending_narrative_diagram is not None else 0
+        byte_budget = 58_000 - reserved_bytes - len("\n".join(parts).encode("utf-8"))
         parts.extend(_coverage_manifest_lines(coverage_manifest, byte_budget=byte_budget))
     else:
         technical_evidence = impact.technical_evidence_lines()

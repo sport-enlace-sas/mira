@@ -247,6 +247,101 @@ class TestReviewEngine:
         mock_provider.post_review.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_adaptive_review_finishes_check_before_narrative_is_enqueued(
+        self, mock_llm, mock_provider, monkeypatch
+    ):
+        monkeypatch.setattr(engine_mod, "_load_review_lineage", lambda _info, **kwargs: ("", False))
+        mock_provider.find_bot_comment.return_value = 7
+        mock_provider.start_check_run.return_value = 19
+        order = []
+        check_finished = asyncio.Event()
+
+        def finish_check(*args, **kwargs):
+            order.append("check")
+            check_finished.set()
+
+        async def finish_overlap(*args):
+            await asyncio.wait_for(check_finished.wait(), timeout=1)
+            order.append("overlap")
+            return []
+
+        mock_provider.finish_check_run.side_effect = finish_check
+        mock_provider.update_comment.side_effect = lambda *args: (
+            order.append("technical_comment") if "**Narrative:** Pending" in args[2] else None
+        )
+        store = SimpleNamespace(
+            review_report_summaries=lambda _ids: {},
+            enqueue_review_report=lambda job_id, entry: order.append((job_id, entry)),
+        )
+        trace = ReviewTrace(SimpleNamespace(submit=MagicMock(), store=store), 42, 1, 1)
+        config = MiraConfig()
+        config.review.adaptive_audit = True
+        engine = ReviewEngine(
+            config=config,
+            llm=mock_llm,
+            provider=mock_provider,
+            trace=trace,
+            installation_id=91,
+        )
+        monkeypatch.setattr(engine, "_detect_overlaps_safe", finish_overlap)
+        result = await engine.review_pr("https://github.com/test/repo/pull/1")
+
+        mock_llm.walkthrough.assert_not_awaited()
+        assert result.reviewed_files > 0
+        assert mock_provider.finish_check_run.await_count == 1
+        assert trace.result["conclusion"] in {"success", "findings"}
+        assert trace.result["report_url"].endswith("#issuecomment-7")
+        assert order[:3] == ["check", "overlap", "technical_comment"]
+        job_id, entry = order[3]
+        assert job_id == 42 and entry["comment_id"] == 7
+        assert entry["pr"]["head_sha"] == "a" * 40
+        assert entry["technical_duration_ms"] is not None
+        trace.finish("completed")
+
+    @pytest.mark.asyncio
+    async def test_adaptive_review_finalizes_its_check_when_archived_during_review(
+        self, mock_llm, mock_provider, monkeypatch
+    ):
+        monkeypatch.setattr(engine_mod, "_load_review_lineage", lambda _info, **kwargs: ("", False))
+        mock_provider.find_bot_comment.return_value = 7
+        mock_provider.start_check_run.return_value = 19
+        enqueue = MagicMock()
+        store = SimpleNamespace(
+            review_report_summaries=lambda _ids: {}, enqueue_review_report=enqueue
+        )
+        trace = ReviewTrace(SimpleNamespace(submit=MagicMock(), store=store), 42, 1, 1)
+        config = MiraConfig()
+        config.review.adaptive_audit = True
+        publish = True
+        guard_calls = 0
+
+        async def snapshot_guard():
+            nonlocal publish, guard_calls
+            guard_calls += 1
+            if guard_calls == 2:
+                publish = False
+            return True  # The archived diff itself remains valid.
+
+        engine = ReviewEngine(
+            config=config,
+            llm=mock_llm,
+            provider=mock_provider,
+            trace=trace,
+            installation_id=91,
+            snapshot_guard=snapshot_guard,
+            can_publish=lambda: publish,
+        )
+        await engine.review_pr("https://github.com/test/repo/pull/1")
+
+        check_pr, check_id, conclusion = mock_provider.finish_check_run.await_args.args[:3]
+        assert check_pr.head_sha == "a" * 40 and check_id == 19
+        assert conclusion in {"success", "neutral"}
+        assert trace.result["conclusion"] in {"success", "findings"}
+        mock_provider.post_review.assert_not_awaited()
+        enqueue.assert_not_called()
+        trace.finish("completed")
+
+    @pytest.mark.asyncio
     async def test_changed_snapshot_closes_progress_without_reviewing_another_sha(
         self,
         mock_llm: LLMProvider,

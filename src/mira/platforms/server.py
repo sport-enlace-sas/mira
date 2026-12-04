@@ -10,11 +10,14 @@ background lifespan, and the dashboard + SPA mount.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -26,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from mira.ai.audit import ReviewTrace
 from mira.config import MiraConfig, ReviewConfig, load_config
 from mira.exceptions import ReviewSnapshotChanged
+from mira.models import PRInfo
 from mira.platforms.github.auth import GitHubAppAuth
 from mira.platforms.github.webhook import (
     _verify_signature,
@@ -103,15 +107,89 @@ async def _run_cancellable_review(
     from mira.platforms.handlers import run_pr_review
 
     policy = policy or ReviewConfig()
+    frozen = getattr(job, "snapshot_data", "")
+    if not isinstance(frozen, str):
+        frozen = ""
+    captured = PRInfo(**json.loads(frozen)) if frozen else None
+    if captured and (
+        captured.head_sha,
+        captured.base_sha,
+        captured.owner,
+        captured.repo,
+        captured.number,
+    ) != (job.head_sha, job.base_sha, job.owner, job.repo, job.pr_number):
+        raise ValueError("Queue snapshot identity mismatch")
+
+    publication_verified = False
+
+    def reconcile_frozen(current: PRInfo, checked_at: float) -> None:
+        nonlocal publication_verified
+        assert captured is not None
+        eligible = (
+            not current.merged
+            and current.state == "open"
+            and not current.draft
+            and all(
+                re.fullmatch(r"[a-f0-9]{40}", sha) for sha in (current.head_sha, current.base_sha)
+            )
+        )
+        accepted = db.observe_review_version(
+            job.owner,
+            job.repo,
+            job.pr_number,
+            head=current.head_sha,
+            base=current.base_sha,
+            eligible=eligible,
+            checked_at=checked_at,
+        )
+        publication_verified = bool(
+            accepted
+            and eligible
+            and (current.head_sha, current.base_sha) == (captured.head_sha, captured.base_sha)
+        )
+        if (
+            accepted
+            and eligible
+            and policy.adaptive_audit
+            and policy.exact_coverage
+            and policy.review_on_synchronize
+            and current.head_sha == captured.head_sha
+            and current.base_sha != captured.base_sha
+            and db.is_review_job_current(job.id)
+        ):
+            # A target branch can move without a head/synchronize webhook.
+            # Retain the previously admitted pair and give the live comparison its own job.
+            db.enqueue_review_job(
+                owner=job.owner,
+                repo=job.repo,
+                pr_number=job.pr_number,
+                head_sha=current.head_sha,
+                base_sha=current.base_sha,
+                pr_url=job.pr_url,
+                pr_title=current.title,
+                installation_id=job.installation_id,
+                is_private=bool(job.is_private),
+                platform=job.platform,
+                snapshot_data=json.dumps(asdict(current)),
+                version_time=checked_at,
+            )
+
+    checked_at = time.time()
     probe = asyncio.wait_for(provider.get_pr_info(job.pr_url), timeout=10)
     info = await trace.track("ingestion", probe) if trace else await probe
-    if not _review_job_can_continue(db, job, info, policy):
+    if captured:
+        reconcile_frozen(info, checked_at)
+        info = captured
+    elif not _review_job_can_continue(db, job, info, policy):
         db.complete_review_job_cancellation(job.id)
         return True
 
     snapshot_reconciled = False
 
-    def matches_snapshot(current: Any) -> bool:
+    def matches_snapshot(current: Any, checked_at: float) -> bool:
+        if captured:
+            reconcile_frozen(current, checked_at)
+            return db.is_review_job_current(job.id)
         if not _review_job_can_continue(db, job, current, policy):
             return False
         if policy.exact_coverage and info.base_sha != current.base_sha:
@@ -123,8 +201,9 @@ async def _run_cancellable_review(
 
     async def snapshot_guard() -> bool:
         nonlocal snapshot_reconciled
+        checked_at = time.time()
         current = await asyncio.wait_for(provider.get_pr_info(job.pr_url), timeout=10)
-        snapshot_reconciled = not matches_snapshot(current)
+        snapshot_reconciled = not matches_snapshot(current, checked_at)
         return not snapshot_reconciled
 
     async def watch() -> None:
@@ -135,13 +214,14 @@ async def _run_cancellable_review(
                 return
             if asyncio.get_running_loop().time() >= next_pr_check:
                 try:
+                    checked_at = time.time()
                     current = await asyncio.wait_for(provider.get_pr_info(job.pr_url), timeout=10)
                 except Exception as exc:
                     logger.warning(
                         "Unable to check PR lifecycle for job %s: %s", job.id, type(exc).__name__
                     )
                 else:
-                    if not matches_snapshot(current):
+                    if not matches_snapshot(current, checked_at):
                         return
                 next_pr_check = asyncio.get_running_loop().time() + _REVIEW_PR_POLL_SECONDS
 
@@ -156,7 +236,11 @@ async def _run_cancellable_review(
             bot_name,
             platform=job.platform,
             pr_title=job.pr_title,
-            publish_guard=lambda: db.is_review_job_current(job.id),
+            publish_guard=lambda: (
+                publication_verified and db.review_publication_allowed(job.id)
+                if frozen
+                else db.is_review_job_current(job.id)
+            ),
             job_id=job.id,
             pr_info=info,
             worker=worker,
@@ -164,6 +248,7 @@ async def _run_cancellable_review(
             snapshot_guard=snapshot_guard,
             force_full_review=getattr(job, "force_full_review", False),
             resume_checkpoints=getattr(job, "attempts", 1) > 1,
+            installation_id=job.installation_id,
         )
     )
     monitor = asyncio.create_task(watch())
@@ -196,6 +281,8 @@ async def _run_review_worker(app_auth: GitHubAppAuth, bot_name: str) -> None:
 
     async with get_store(_app_db).session_lock("github-review-queue-supervisor"):
         config = load_config()
+        if config.review.adaptive_audit and config.review.exact_coverage:
+            _app_db._enable_review_version_keys()
         recovered = _app_db.recover_interrupted_review_jobs()
         if recovered:
             logger.info("Requeued %s interrupted review job(s)", recovered)
@@ -218,6 +305,7 @@ async def _consume_review_jobs(
     from mira.providers import create_provider
 
     waiting_for_capacity = False
+    claimed = 0
     while True:
         if worker > 1 and _app_db.has_claimable_review_jobs():
             runtime = current()
@@ -237,10 +325,15 @@ async def _consume_review_jobs(
                 await asyncio.sleep(_REVIEW_WORKER_RESTART_SECONDS)
                 continue
             waiting_for_capacity = False
-        job = _app_db.claim_next_review_job()
+        job = (
+            _app_db.claim_next_review_job(prefer_history=(claimed + 1) % 5 == 0)
+            if config.review.adaptive_audit
+            else _app_db.claim_next_review_job()
+        )
         if job is None:
             await asyncio.sleep(1)
             continue
+        claimed += 1
         if not _app_db.is_review_job_current(job.id):
             # A synchronize event superseded it after it was claimed.
             continue
@@ -329,6 +422,8 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from mira.ai.api import get_store
         from mira.ai.catalog import maintain_codex_catalogs
+        from mira.analysis.thread_learning import supervise_thread_feedback
+        from mira.core.report_delivery import supervise_report_delivery
         from mira.dashboard.api import _app_db
 
         # Backfill is a GitHub-installation concept; skip it on GitLab-only.
@@ -347,6 +442,17 @@ def create_app(
         review_worker_task = (
             asyncio.create_task(_supervise_review_worker(app_auth, bot_name))
             if app_auth is not None
+            else None
+        )
+        thread_feedback_task = (
+            asyncio.create_task(supervise_thread_feedback(_app_db, app_auth, bot_name))
+            if app_auth is not None and load_config().review.adaptive_audit
+            else None
+        )
+
+        report_delivery_task = (
+            asyncio.create_task(supervise_report_delivery(get_store(_app_db), app_auth))
+            if app_auth is not None and load_config().review.adaptive_audit
             else None
         )
 
@@ -408,7 +514,13 @@ def create_app(
             yield
         finally:
             catalog_task.cancel()
+            if report_delivery_task is not None:
+                report_delivery_task.cancel()
+                await asyncio.gather(report_delivery_task, return_exceptions=True)
             await asyncio.gather(catalog_task, return_exceptions=True)
+            if thread_feedback_task is not None:
+                thread_feedback_task.cancel()
+                await asyncio.gather(thread_feedback_task, return_exceptions=True)
         if backfill_task is not None and not backfill_task.done():
             backfill_task.cancel()
         if review_worker_task is not None and not review_worker_task.done():

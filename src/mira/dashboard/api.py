@@ -229,6 +229,8 @@ class ReviewAuditResult(BaseModel):
     report_url: str | None = None
     report_kind: Literal["walkthrough", "check"] | None = None
     coverage_manifest_id: str | None = None
+    technical_duration_ms: int | None = None
+    related_pending: int = 0
 
 
 class ReviewAuditActiveStage(BaseModel):
@@ -261,6 +263,35 @@ class ReviewAuditTotals(BaseModel):
     tokens_partial: bool = False
 
 
+class ReviewReportAttempt(BaseModel):
+    attempt: int
+    duration_ms: int
+    outcome: str | None = None
+    models: list[str] = Field(default_factory=list)
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    tokens_partial: bool = False
+    flows_requested: list[str] = Field(default_factory=list)
+    flows_missing: list[str] = Field(default_factory=list)
+
+
+class ReviewReportFlow(BaseModel):
+    id: str
+    status: str
+
+
+class ReviewReportDelivery(BaseModel):
+    status: str
+    attempts: int
+    technical_duration_ms: int | None = None
+    duration_ms: int | None = None
+    summary_status: str | None = None
+    diagram_status: str | None = None
+    history: list[ReviewReportAttempt] = Field(default_factory=list)
+    flows: list[ReviewReportFlow] = Field(default_factory=list)
+    next_attempt_at: float | None = None
+
+
 class ReviewJobModel(BaseModel):
     id: int
     platform: str
@@ -268,6 +299,8 @@ class ReviewJobModel(BaseModel):
     repo: str
     pr_number: int
     head_sha: str
+    base_sha: str = ""
+    historical: bool = False
     pr_url: str
     pr_title: str
     status: str
@@ -288,6 +321,7 @@ class ReviewJobModel(BaseModel):
     updated_at: float
     audit_summary: ReviewAuditSummary | None = None
     audit_totals: ReviewAuditTotals | None = None
+    report_delivery: ReviewReportDelivery | None = None
 
 
 class ReviewCommentModel(BaseModel):

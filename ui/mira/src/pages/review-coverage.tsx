@@ -39,9 +39,30 @@ interface CoverageGroup extends ReviewMeasurement {
   reason?: string
 }
 
+interface RelatedReference {
+  repository: string
+  sha: string
+  path: string
+  kind?: "pending" | "consumer" | "test"
+  symbol?: string
+  line?: number
+}
+
+function relatedSourceUrl(reference: RelatedReference) {
+  const { repository, sha, path, line } = reference
+  const segments = path.split("/")
+  if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/.test(repository) ||
+      repository.endsWith("/.") || repository.endsWith("/..") ||
+      !/^[a-f0-9]{40,64}$/i.test(sha) ||
+      segments.some((segment) => !segment || segment === "." || segment === "..")) return null
+  const encodedPath = segments.map(encodeURIComponent).join("/")
+  return `https://github.com/${repository}/blob/${sha}/${encodedPath}${line ? "#L" + line : ""}`
+}
+
 interface CoverageManifest {
   id: string
   repository: string
+  platform?: string
   pr_number: number
   created_at: number
   base_sha: string
@@ -52,7 +73,10 @@ interface CoverageManifest {
   inventory_complete: boolean
   files: CoverageEntry[]
   groups: CoverageGroup[]
-  related_context: { repository: string; sha: string; path: string }[]
+  related_context: RelatedReference[]
+  verification_pending?: boolean
+  findings?: { path: string; line: number; severity: string; title: string; body: string }[]
+  related_pending?: number
   metrics: ReviewMeasurement | null
   estimate: { message?: string } | null
 }
@@ -162,10 +186,44 @@ export function ReviewCoveragePage() {
             <details className="rounded-lg border bg-card p-3">
               <summary className="cursor-pointer font-medium">Contexto de otros repositorios ({manifest.related_context.length})</summary>
               <ul className="mt-2 divide-y text-sm">
-                {manifest.related_context.map((reference) => (
-                  <li key={`${reference.repository}/${reference.sha}/${reference.path}`} className="space-y-1 py-1.5">
-                    <p className="break-all font-medium">{reference.repository}</p>
-                    <code className="block break-all">{reference.path} · {reference.sha}</code>
+                {manifest.related_context.map((reference) => {
+                  const source = manifest.platform === "github" ? relatedSourceUrl(reference) : null
+                  const anchor = reference.path + (reference.line ? ":" + reference.line : "")
+                  const kind = reference.kind === "test" ? "Prueba" : reference.kind === "consumer" ? "Consumidor" : null
+                  return (
+                    <li key={`${reference.repository}/${reference.sha}/${reference.path}/${reference.line ?? ""}/${reference.symbol ?? ""}`} className="space-y-1 py-1.5">
+                      <p className="break-all font-medium">
+                        {reference.repository}{kind && <span className="ml-2 text-xs font-normal text-muted-foreground">{kind}</span>}
+                      </p>
+                      {reference.kind === "pending" ? (
+                        <p className="text-muted-foreground">Cobertura de consumidor pendiente{reference.sha ? " · " + reference.sha : ""}</p>
+                      ) : (
+                        <>
+                          <code className="block break-all">
+                            {source
+                              ? <a href={source} target="_blank" rel="noreferrer" className="underline underline-offset-2">{anchor}</a>
+                              : anchor}
+                            {" · "}{reference.sha}
+                          </code>
+                          {reference.symbol && <p className="break-all text-xs text-muted-foreground">{reference.symbol}</p>}
+                        </>
+                      )}
+                    </li>
+                  )
+                })}
+              </ul>
+            </details>
+          )}
+          {manifest.verification_pending && <p role="status">La verificación de los hallazgos quedó pendiente.</p>}
+          {Boolean(manifest.findings?.length) && (
+            <details className="rounded-lg border bg-card p-3">
+              <summary className="cursor-pointer font-medium">Hallazgos de esta versión ({manifest.findings?.length})</summary>
+              <ul className="mt-2 space-y-3">
+                {manifest.findings?.map((finding, index) => (
+                  <li key={index} className="border-t pt-2 text-sm">
+                    <div className="break-words font-medium">{finding.title}</div>
+                    <code className="break-all text-xs">{finding.path} · línea {finding.line} · {finding.severity}</code>
+                    <p className="mt-1 whitespace-pre-wrap break-words">{finding.body}</p>
                   </li>
                 ))}
               </ul>

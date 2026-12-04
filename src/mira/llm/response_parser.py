@@ -360,6 +360,7 @@ class LLMWalkthroughResponse(BaseModel):
     effort: LLMWalkthroughEffort | None = None
     confidence_score: LLMWalkthroughConfidenceScore | None = None
     sequence_diagram: str | None = None
+    flow_diagrams: list[dict] = Field(default_factory=list)
 
 
 _CHANGE_TYPE_MAP: dict[str, FileChangeType] = {

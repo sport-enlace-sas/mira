@@ -5,6 +5,7 @@ from __future__ import annotations
 import unidiff
 
 from mira.core.file_types import language_from_path
+from mira.core.patch_archive import ArchivedPatch
 from mira.exceptions import DiffParseError
 from mira.models import FileChangeType, FileDiff, HunkInfo, PatchSet
 
@@ -24,8 +25,13 @@ def _determine_change_type(patched_file: unidiff.PatchedFile) -> FileChangeType:
     return FileChangeType.MODIFIED
 
 
-def parse_diff(diff_text: str) -> PatchSet:
+def parse_diff(diff_text: str | ArchivedPatch) -> PatchSet:
     """Parse unified diff text into a PatchSet."""
+    if isinstance(diff_text, ArchivedPatch):
+        files = []
+        for section in diff_text.sections():
+            files.extend(parse_diff(section).files)
+        return PatchSet(files=files)
     if not diff_text.strip():
         return PatchSet()
 
