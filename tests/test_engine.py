@@ -247,6 +247,153 @@ class TestReviewEngine:
         mock_provider.post_review.assert_called_once()
 
     @pytest.mark.asyncio
+    async def test_adaptive_review_finishes_check_before_narrative_is_enqueued(
+        self, mock_llm, mock_provider, monkeypatch
+    ):
+        monkeypatch.setattr(engine_mod, "_load_review_lineage", lambda _info, **kwargs: ("", False))
+        mock_provider.find_bot_comment.return_value = 7
+        mock_provider.start_check_run.return_value = 19
+        order = []
+        check_finished = asyncio.Event()
+
+        def finish_check(*args, **kwargs):
+            order.append("check")
+            check_finished.set()
+
+        async def finish_overlap(*args):
+            await asyncio.wait_for(check_finished.wait(), timeout=1)
+            order.append("overlap")
+            return []
+
+        mock_provider.finish_check_run.side_effect = finish_check
+        mock_provider.update_comment.side_effect = lambda *args: (
+            order.append("technical_comment") if "**Narrative:** Pending" in args[2] else None
+        )
+        store = SimpleNamespace(
+            review_report_summaries=lambda _ids: {},
+            enqueue_review_report=lambda job_id, entry: order.append((job_id, entry)),
+        )
+        trace = ReviewTrace(SimpleNamespace(submit=MagicMock(), store=store), 42, 1, 1)
+        config = MiraConfig()
+        config.review.adaptive_audit = True
+        engine = ReviewEngine(
+            config=config,
+            llm=mock_llm,
+            provider=mock_provider,
+            trace=trace,
+            installation_id=91,
+        )
+        monkeypatch.setattr(engine, "_detect_overlaps_safe", finish_overlap)
+        result = await engine.review_pr("https://github.com/test/repo/pull/1")
+
+        mock_llm.walkthrough.assert_not_awaited()
+        assert result.reviewed_files > 0
+        assert mock_provider.finish_check_run.await_count == 1
+        assert trace.result["conclusion"] in {"success", "findings"}
+        assert trace.result["report_url"].endswith("#issuecomment-7")
+        assert order[:3] == ["check", "overlap", "technical_comment"]
+        job_id, entry = order[3]
+        assert job_id == 42 and entry["comment_id"] == 7
+        assert entry["pr"]["head_sha"] == "a" * 40
+        assert entry["technical_duration_ms"] is not None
+        trace.finish("completed")
+
+    @pytest.mark.asyncio
+    async def test_adaptive_review_finalizes_its_check_when_archived_during_review(
+        self, mock_llm, mock_provider, monkeypatch
+    ):
+        monkeypatch.setattr(engine_mod, "_load_review_lineage", lambda _info, **kwargs: ("", False))
+        mock_provider.find_bot_comment.return_value = 7
+        mock_provider.start_check_run.return_value = 19
+        enqueue = MagicMock()
+        store = SimpleNamespace(
+            review_report_summaries=lambda _ids: {}, enqueue_review_report=enqueue
+        )
+        trace = ReviewTrace(SimpleNamespace(submit=MagicMock(), store=store), 42, 1, 1)
+        config = MiraConfig()
+        config.review.adaptive_audit = True
+        publish = True
+        guard_calls = 0
+
+        async def snapshot_guard():
+            nonlocal publish, guard_calls
+            guard_calls += 1
+            if guard_calls == 2:
+                publish = False
+            return True  # The archived diff itself remains valid.
+
+        engine = ReviewEngine(
+            config=config,
+            llm=mock_llm,
+            provider=mock_provider,
+            trace=trace,
+            installation_id=91,
+            snapshot_guard=snapshot_guard,
+            can_publish=lambda: publish,
+        )
+        await engine.review_pr("https://github.com/test/repo/pull/1")
+
+        check_pr, check_id, conclusion = mock_provider.finish_check_run.await_args.args[:3]
+        assert check_pr.head_sha == "a" * 40 and check_id == 19
+        assert conclusion in {"success", "neutral"}
+        assert trace.result["conclusion"] in {"success", "findings"}
+        mock_provider.post_review.assert_not_awaited()
+        enqueue.assert_not_called()
+        trace.finish("completed")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("existing_comment", [None, 7])
+    async def test_archived_audit_edits_only_its_existing_comment_or_keeps_the_report_private(
+        self, mock_llm, mock_provider, monkeypatch, existing_comment
+    ):
+        from mira.core.review_reports import audit_comment_marker
+
+        monkeypatch.setattr(engine_mod, "_load_review_lineage", lambda _info, **kwargs: ("", False))
+        mock_provider.find_bot_comment.return_value = existing_comment
+        pr_info = mock_provider.get_pr_info.return_value
+        expected_marker = audit_comment_marker(pr_info.head_sha, pr_info.base_sha)
+        other_marker = audit_comment_marker(pr_info.head_sha, "d" * 40)
+
+        async def edit(pr, comment_id, rewrite, *, expected_author):
+            assert pr.base_sha == pr_info.base_sha and comment_id == existing_comment
+            assert expected_author == "miracodeai"
+            assert rewrite(other_marker + "\n## Audit in progress") is None
+            assert rewrite(expected_marker + "\n### Coverage\nOld complete report") is None
+            body = rewrite(expected_marker + "\n## Audit in progress")
+            assert body.startswith(expected_marker)
+            assert "**Narrative:** Pending" in body
+            return True
+
+        mock_provider.edit_audit_comment = AsyncMock(side_effect=edit)
+        enqueue = MagicMock()
+        store = SimpleNamespace(
+            review_report_summaries=lambda _ids: {}, enqueue_review_report=enqueue
+        )
+        trace = ReviewTrace(SimpleNamespace(submit=MagicMock(), store=store), 42, 1, 1)
+        config = MiraConfig()
+        config.review.adaptive_audit = True
+        engine = ReviewEngine(
+            config=config,
+            llm=mock_llm,
+            provider=mock_provider,
+            trace=trace,
+            installation_id=91,
+            can_publish=lambda: False,
+            historical_delivery_guard=lambda: True,
+            private_delivery_guard=lambda: True,
+        )
+        await engine.review_pr(pr_info.url, pr_info=pr_info)
+
+        mock_provider.post_comment.assert_not_awaited()
+        mock_provider.update_comment.assert_not_awaited()
+        mock_provider.post_review.assert_not_awaited()
+        mock_provider.start_check_run.assert_not_awaited()
+        assert mock_provider.edit_audit_comment.await_count == int(existing_comment is not None)
+        enqueue.assert_called_once()
+        assert enqueue.call_args.args[1]["comment_id"] == existing_comment
+        trace.finish("completed")
+
+    @pytest.mark.asyncio
     async def test_changed_snapshot_closes_progress_without_reviewing_another_sha(
         self,
         mock_llm: LLMProvider,

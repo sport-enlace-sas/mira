@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import re
+from contextlib import closing
 
 from mira.llm.prompts.verify_fixes import (
     _RESOLVABLE_STATUSES,
@@ -11,13 +14,14 @@ from mira.llm.prompts.verify_fixes import (
     parse_verify_fixes_response,
 )
 from mira.llm.provider import LLMProvider
-from mira.models import FixVerification, PRInfo, ThreadDecision, UnresolvedThread
+from mira.models import BotThreadRecord, FixVerification, PRInfo, ThreadDecision, UnresolvedThread
 from mira.providers.base import BaseProvider
 
 logger = logging.getLogger(__name__)
 
 _MAX_FULL_FILE_LINES = 500
 _LARGE_FILE_CONTEXT_LINES = 50  # ±50 lines = 100-line window
+_COMMIT_SHA = re.compile(r"[0-9a-f]{40}", re.IGNORECASE)
 
 
 def short_thread_description(body: str) -> str:
@@ -107,6 +111,72 @@ async def verify_fix_decisions(
     return parse_verify_fix_results(response)
 
 
+def _approved_exact_thread_decisions(
+    pr_info: PRInfo,
+    records: list[BotThreadRecord],
+) -> dict[str, FixVerification]:
+    by_node_id = {
+        record.root_comment_node_id: record for record in records if record.root_comment_node_id
+    }
+    if (
+        not by_node_id
+        or pr_info.platform != "github"
+        or not _COMMIT_SHA.fullmatch(pr_info.head_sha)
+    ):
+        return {}
+    from mira.index.store import IndexStore
+
+    try:
+        with closing(IndexStore.open(pr_info.owner, pr_info.repo, "github")) as store:
+            approved = store.list_learned_rules(status="approved")
+    except Exception as exc:
+        logger.warning("Unable to reuse approved thread evidence (%s)", type(exc).__name__)
+        return {}
+
+    decisions: dict[str, FixVerification] = {}
+    seen: set[str] = set()
+    for rule in approved:
+        evidence = rule.evidence
+        if rule.source_signal != "thread_assessment" or evidence.get("assessment_version") != 2:
+            continue
+        record = by_node_id.get(evidence.get("finding_node_id", ""))
+        if (
+            record is None
+            or record.thread_id in seen
+            or evidence.get("pr") != pr_info.number
+            or evidence.get("path") != record.path
+            or evidence.get("finding_digest") != hashlib.sha256(record.body.encode()).hexdigest()
+            or not rule.decided_by
+        ):
+            continue
+        origin = evidence.get("sha", "")
+        fix_sha = evidence.get("fix_sha", "")
+        if _COMMIT_SHA.fullmatch(origin) and origin == pr_info.head_sha:
+            seen.add(record.thread_id)
+            if evidence.get("verdict") == "incorrect" and evidence.get("lines"):
+                decisions[record.thread_id] = FixVerification(
+                    record.thread_id, "rejected_false_positive", evidence["reason"]
+                )
+            elif evidence.get("verdict") == "correct" and evidence.get("lines"):
+                decisions[record.thread_id] = FixVerification(
+                    record.thread_id, "still_present", evidence["reason"]
+                )
+        elif _COMMIT_SHA.fullmatch(origin) and fix_sha == pr_info.head_sha:
+            seen.add(record.thread_id)
+            fix_status = evidence.get("fix_status")
+            if (
+                evidence.get("verdict") == "correct"
+                and evidence.get("lines")
+                and evidence.get("fix_lines")
+                and fix_status in {"fixed", "still_present"}
+            ):
+                status = "fixed_by_code" if fix_status == "fixed" else "still_present"
+                decisions[record.thread_id] = FixVerification(
+                    record.thread_id, status, evidence["fix_reason"]
+                )
+    return decisions
+
+
 async def resolve_verified_threads(
     provider: BaseProvider,
     llm: LLMProvider,
@@ -114,6 +184,7 @@ async def resolve_verified_threads(
     bot_name: str | None,
     dry_run: bool,
     allow_resolution: bool = True,
+    adaptive_audit: bool = False,
 ) -> tuple[int, int, list[UnresolvedThread], list[ThreadDecision]]:
     """Verify all historical bot threads and resolve eligible open threads.
 
@@ -145,20 +216,27 @@ async def resolve_verified_threads(
         pr_info.url,
     )
 
+    ref = pr_info.head_sha if _COMMIT_SHA.fullmatch(pr_info.head_sha) else ""
+    verifications = _approved_exact_thread_decisions(pr_info, records) if adaptive_audit else {}
     file_contents: dict[str, str] = {}
-    for t in threads:
-        if t.path not in file_contents:
-            file_contents[t.path] = await provider.get_file_content(
-                pr_info, t.path, pr_info.head_branch
-            )
-
     threads_by_path: dict[str, list[UnresolvedThread]] = {}
     for t in threads:
-        threads_by_path.setdefault(t.path, []).append(t)
+        if t.thread_id not in verifications and (ref or not adaptive_audit):
+            threads_by_path.setdefault(t.path, []).append(t)
+    for path in threads_by_path:
+        try:
+            file_contents[path] = await provider.get_file_content(
+                pr_info, path, ref or pr_info.head_branch
+            )
+        except Exception:
+            if not adaptive_audit:
+                raise
 
     file_groups: list[tuple[str, str, list[UnresolvedThread]]] = []
     for path, path_threads in threads_by_path.items():
         content = file_contents.get(path, "")
+        if adaptive_audit and not content.strip():
+            continue
         lines = content.splitlines()
         if len(lines) <= _MAX_FULL_FILE_LINES:
             file_groups.append((path, _number_lines(content), path_threads))
@@ -170,11 +248,15 @@ async def resolve_verified_threads(
                 snippet = _extract_sections(lines, path_threads, _LARGE_FILE_CONTEXT_LINES)
                 file_groups.append((path, snippet, path_threads))
 
-    verifications = await verify_fix_decisions(llm, file_groups)
+    if file_groups:
+        prompt_ids = {thread.thread_id for _, _, group in file_groups for thread in group}
+        fresh = await verify_fix_decisions(llm, file_groups)
+        verifications.update({key: value for key, value in fresh.items() if key in prompt_ids})
+    allowed_ids = {thread.thread_id for thread in threads}
     verified_ids = [
         thread_id
         for thread_id, verification in verifications.items()
-        if verification.status in _RESOLVABLE_STATUSES
+        if thread_id in allowed_ids and verification.status in _RESOLVABLE_STATUSES
     ]
     verified_set = set(verified_ids)
     open_verified_ids = [
@@ -187,7 +269,11 @@ async def resolve_verified_threads(
             path=t.path,
             line=t.line,
             body=t.body,
-            fixed=t.thread_id in verified_set,
+            fixed=(
+                verifications[t.thread_id].status == "fixed_by_code"
+                if adaptive_audit and t.thread_id in verifications
+                else t.thread_id in verified_set
+            ),
             status=(
                 verifications[t.thread_id].status
                 if t.thread_id in verifications
@@ -208,7 +294,9 @@ async def resolve_verified_threads(
             resolved = len(open_verified_ids)
             logger.info("Dry run: would resolve %d thread(s): %s", resolved, open_verified_ids)
         else:
-            resolved = await provider.resolve_threads(pr_info, open_verified_ids)
+            current = await provider.get_pr_info(pr_info.url) if adaptive_audit else pr_info
+            if not adaptive_audit or current.head_sha == ref:
+                resolved = await provider.resolve_threads(pr_info, open_verified_ids)
             if resolved < len(open_verified_ids):
                 logger.error(
                     "Failed to resolve %d/%d verified-fixed thread(s) on PR %s",

@@ -1,5 +1,5 @@
 import { deleteJson, fetchJson, patchJson, postJson, putJson } from "./http"
-import type { LearnedRuleModel, OrgLearnedRuleModel, RuleModel } from "./types"
+import type { LearnedRuleModel, OrgLearnedRuleModel, RuleModel, ThreadFeedbackJob } from "./types"
 
 // Custom rules (global + per-repo) and learned rules.
 export const rulesApi = {
@@ -8,6 +8,9 @@ export const rulesApi = {
     fetchJson<OrgLearnedRuleModel[]>(
       status ? `/api/learned-rules?status=${encodeURIComponent(status)}` : `/api/learned-rules`
     ),
+
+  listThreadFeedbackJobs: () =>
+    fetchJson<ThreadFeedbackJob[]>("/api/learned-rules/thread-feedback-jobs"),
 
   listRepoLearnedRules: (owner: string, repo: string) =>
     fetchJson<LearnedRuleModel[]>(`/api/repos/${owner}/${repo}/learned-rules`),

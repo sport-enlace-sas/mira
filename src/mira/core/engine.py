@@ -23,7 +23,12 @@ from mira.core.context import expand_context
 from mira.core.diff_parser import parse_diff
 from mira.core.ensemble import merge_ensemble_runs
 from mira.core.file_filter import filter_files
-from mira.core.flow_orchestrator import active_review_group, domain_for_path, plan_flow_chunks
+from mira.core.flow_orchestrator import (
+    active_review_group,
+    assign_flow_domains,
+    domain_for_path,
+    plan_flow_chunks,
+)
 from mira.core.noise_filter import drop_already_posted, filter_noise
 from mira.core.passes import (
     PassResult,
@@ -35,13 +40,15 @@ from mira.core.passes import (
     security_review_pass,
     self_critique,
 )
+from mira.core.patch_archive import ArchivedPatch
 from mira.core.priority import rank_files
 from mira.core.review_reports import (
     analyze_pr_impact,
+    audit_comment_marker,
     build_compact_audit_report,
-    make_report_marker,
 )
 from mira.core.review_snapshot import ReviewSnapshot
+from mira.core.symbol_consumers import exported_symbols
 from mira.core.threads import resolve_verified_threads, short_thread_description
 from mira.exceptions import (
     MiraError,
@@ -115,7 +122,7 @@ def _select_review_lineage(
     return "", current_seen
 
 
-def _load_review_lineage(pr_info: PRInfo) -> tuple[str, bool]:
+def _load_review_lineage(pr_info: PRInfo, *, exact_pair: bool = False) -> tuple[str, bool]:
     events: list[ReviewEvent] = []
     store = None
     try:
@@ -139,11 +146,17 @@ def _load_review_lineage(pr_info: PRInfo) -> tuple[str, bool]:
         )
     except Exception as exc:
         logger.debug("Failed to load review-progress lineage: %s", exc)
-    return _select_review_lineage(
+    previous, current_seen = _select_review_lineage(
         events,
         current_sha=pr_info.head_sha,
         fallback_sha=fallback_sha,
     )
+    if exact_pair:
+        current_seen = any(
+            event.head_sha == pr_info.head_sha and event.base_sha == pr_info.base_sha
+            for event in events
+        )
+    return previous, current_seen
 
 
 def _audit_drop(c: ReviewComment, stage: str, reason: str = "") -> dict:
@@ -523,6 +536,30 @@ def _drop_orphan_key_issues(
     return [ki for ki in key_issues if _matches(ki)]
 
 
+def _anchored_source_matches(comment: ReviewComment, files: list[FileDiff]) -> bool:
+    """A low-risk suggestion may skip the critic only when its cited code exists at the anchor."""
+    snippet = comment.existing_code.strip()
+    if not snippet or len(snippet) < 4:
+        return False
+    for file in files:
+        if file.path != comment.path:
+            continue
+        for hunk in file.hunks:
+            if not hunk.target_start <= comment.line < hunk.target_start + hunk.target_length:
+                continue
+            at = hunk.target_start
+            excerpt = []
+            for line in hunk.content.splitlines():
+                if line[:1] not in {" ", "+"}:
+                    continue
+                if comment.line <= at <= (comment.end_line or comment.line):
+                    excerpt.append(line[1:])
+                at += 1
+            if snippet in "\n".join(excerpt):
+                return True
+    return False
+
+
 def _diff_line_map(diff_text: str) -> dict[str, set[int]]:
     """New-side line numbers covered by each file's hunks.
 
@@ -616,6 +653,9 @@ class ReviewEngine:
         trace: ReviewTrace | None = None,
         snapshot_guard: Callable[[], Awaitable[bool]] | None = None,
         resume_checkpoints: bool = False,
+        installation_id: int | None = None,
+        historical_delivery_guard: Callable[[], bool] | None = None,
+        private_delivery_guard: Callable[[], bool] | None = None,
     ) -> None:
         self.config = config
         self.llm = llm
@@ -627,6 +667,14 @@ class ReviewEngine:
         self.trace = trace
         self._snapshot_guard = snapshot_guard
         self._resume_checkpoints = resume_checkpoints
+        self._installation_id = installation_id
+        self._historical_delivery_allowed = historical_delivery_guard or (lambda: False)
+        self._private_delivery_allowed = private_delivery_guard or (lambda: False)
+        self._version_delivery_guarded = private_delivery_guard is not None
+        self._defer_narrative = False
+        self._deferred_walkthrough: Callable[[], list[dict[str, str]]] | None = None
+        self._technical_check_recorded = False
+        self._technical_duration_ms: int | None = None
         self._progress_comment: tuple[int, str] | None = None
         self._published_walkthrough_id: int | None = None
         self._can_publish = can_publish or (lambda: True)
@@ -678,6 +726,26 @@ class ReviewEngine:
     async def _track_stage(self, stage: str, work: Awaitable[_T]) -> _T:
         return await self.trace.track(stage, work) if self.trace else await work
 
+    async def _finalize_historical_comment(
+        self, pr_info: PRInfo, comment_id: int, marker: str, markdown: str
+    ) -> bool:
+        edit = getattr(self.provider, "edit_audit_comment", None)
+        if not callable(edit) or not self._historical_delivery_allowed():
+            return False
+
+        def rewrite(body: str) -> str | None:
+            if (
+                not self._historical_delivery_allowed()
+                or body.partition("\n")[0] != marker
+                or "\n### Coverage\n" in body
+            ):
+                return None
+            return markdown
+
+        return bool(
+            await edit(pr_info, comment_id, rewrite, expected_author=self.bot_name or "miracodeai")
+        )
+
     async def _finalize_placeholder(
         self,
         pr_info: PRInfo,
@@ -692,7 +760,11 @@ class ReviewEngine:
         Keeps the PR from sitting on "Reviewing this PR…" when no walkthrough
         can be shown. Best effort: a failure here is only logged.
         """
-        if not self.provider or (not cancelled and not self._can_publish()):
+        if not self.provider:
+            return
+        can_publish = self._can_publish()
+        finalize_history = self._defer_narrative and self._historical_delivery_allowed()
+        if not can_publish and not finalize_history and (self._defer_narrative or not cancelled):
             return
         if self.trace:
             if cancelled:
@@ -704,8 +776,11 @@ class ReviewEngine:
         else:
             markdown = f"{marker}\n## Mira PR Walkthrough\n\n{reason}\n"
         try:
-            await self.provider.update_comment(pr_info, comment_id, markdown)
-            self._published_walkthrough_id = comment_id
+            if self._can_publish() or (cancelled and not self._defer_narrative):
+                await self.provider.update_comment(pr_info, comment_id, markdown)
+                self._published_walkthrough_id = comment_id
+            elif await self._finalize_historical_comment(pr_info, comment_id, marker, markdown):
+                self._published_walkthrough_id = comment_id
         except Exception as exc:
             logger.warning("Failed to finalize walkthrough placeholder: %s", exc)
 
@@ -766,10 +841,16 @@ class ReviewEngine:
         if (
             result.failed_chunks
             or result.security_failures
+            or result.verification_pending
+            or (self.config.review.adaptive_audit and result.dependency_failures)
             or (
                 result.coverage_manifest
                 and (
                     not result.coverage_manifest.get("inventory_complete", False)
+                    or any(
+                        item.get("kind") == "pending"
+                        for item in result.coverage_manifest.get("related_context", [])
+                    )
                     or any(
                         item["status"] in {"pending", "failed"}
                         for item in result.coverage_manifest.get("files", [])
@@ -785,6 +866,7 @@ class ReviewEngine:
         # finishes as success.
         walkthrough_missing = (
             self.config.review.walkthrough
+            and not self._defer_narrative
             and result.skipped_reason is None
             and result.walkthrough is None
         )
@@ -833,6 +915,10 @@ class ReviewEngine:
             )
         if result.security_failures:
             parts.append("security pass failed")
+        if result.verification_pending:
+            parts.append("finding verification did not finish")
+        if result.dependency_failures:
+            parts.append("dependency evidence unavailable")
         if result.coverage_manifest and result.coverage_manifest.get("url"):
             parts.append(f"[Complete file inventory]({result.coverage_manifest['url']})")
         return " · ".join(parts)
@@ -863,6 +949,10 @@ class ReviewEngine:
 
         if self.trace is None:
             return
+        if self._defer_narrative and result is not None:
+            self._technical_duration_ms = max(
+                0, int((time.monotonic() - self.trace.started_monotonic) * 1000)
+            )
         report_url = report_kind = None
         if pr_info.platform == "github":
             if self._published_walkthrough_id is not None:
@@ -883,8 +973,41 @@ class ReviewEngine:
                 if result is not None and result.total_paths
                 else None,
                 "findings_count": len(result.comments) if result is not None else None,
+                **(
+                    {
+                        "published_check_at": time.time(),
+                        "reviewed_base_sha": pr_info.base_sha,
+                        "reviewed_head_sha": pr_info.head_sha,
+                        "trial_verified": bool(
+                            result
+                            and not (
+                                result.skipped_reason
+                                or result.all_chunks_failed
+                                or result.failed_chunks
+                                or result.security_failures
+                                or result.dependency_failures
+                                or result.verification_pending
+                                or (result.coverage_manifest or {}).get("related_pending")
+                            )
+                            and (result.coverage_manifest or {}).get("complete") is True
+                        ),
+                    }
+                    if check_finished
+                    and (getattr(self.llm, "shared", None) or {}).get("live_trial") in ("v1", "v2")
+                    else {}
+                ),
                 "report_url": report_url,
                 "report_kind": report_kind,
+                **(
+                    {"technical_duration_ms": self._technical_duration_ms}
+                    if self._technical_duration_ms is not None
+                    else {}
+                ),
+                **(
+                    {"related_pending": result.coverage_manifest.get("related_pending", 0)}
+                    if result is not None and result.coverage_manifest
+                    else {}
+                ),
                 **(
                     {"coverage_manifest_id": result.coverage_manifest.get("id")}
                     if result is not None and result.coverage_manifest
@@ -1027,12 +1150,24 @@ class ReviewEngine:
         self._published_walkthrough_id = None
         self._review_snapshot = None
         self._progress_estimate = ""
+        self._progress_comment = None
+        self._deferred_walkthrough = None
+        self._technical_check_recorded = False
+        self._technical_duration_ms = None
+        self._defer_narrative = bool(
+            self.config.review.adaptive_audit
+            and pr_info.platform == "github"
+            and pr_info.head_sha
+            and self._installation_id
+            and self.trace is not None
+            and not self.dry_run
+        )
 
         import asyncio
 
         run_id = await self._start_check(pr_info)
         try:
-            result = await self._review_pr(pr_info)
+            result = await self._review_pr(pr_info, run_id=run_id)
         except (asyncio.CancelledError, ReviewSnapshotChanged):
             if self.trace and self._progress_comment:
                 # The review tracker still owns the PR while this attempt closes
@@ -1045,7 +1180,8 @@ class ReviewEngine:
                     "This audit was cancelled or superseded.",
                     cancelled=True,
                 )
-            await self._finish_check(pr_info, run_id, "cancelled", None)
+            if not self._technical_check_recorded:
+                await self._finish_check(pr_info, run_id, "cancelled", None)
             raise
         except Exception as exc:
             await self.cancel_background_tasks()
@@ -1054,13 +1190,15 @@ class ReviewEngine:
                 await self._finalize_placeholder(
                     pr_info, comment_id, marker, self._format_failure_notice(exc)
                 )
-            await self._finish_check(pr_info, run_id, "failure", None)
+            if not self._technical_check_recorded:
+                await self._finish_check(pr_info, run_id, "failure", None)
             raise
-        status = self._check_status_key(pr_info, result) if self._can_publish() else "cancelled"
-        await self._finish_check(pr_info, run_id, status, result)
+        if not self._technical_check_recorded:
+            status = self._check_status_key(pr_info, result) if self._can_publish() else "cancelled"
+            await self._finish_check(pr_info, run_id, status, result)
         return result
 
-    async def _review_pr(self, pr_info: PRInfo) -> ReviewResult:
+    async def _review_pr(self, pr_info: PRInfo, *, run_id: int | None = None) -> ReviewResult:
         """Core review pipeline: review the fetched PR and post results.
 
         Runs thread resolution and diff fetching in parallel to reduce latency.
@@ -1078,9 +1216,27 @@ class ReviewEngine:
         report_scope = pr_info.head_sha.strip().lower() or (
             f"pr-{pr_info.number}-run-{_time.time_ns()}"
         )
-        walkthrough_marker = make_report_marker("walkthrough", report_scope)
+        marker_base_sha = pr_info.base_sha if self._defer_narrative else ""
+        walkthrough_marker = audit_comment_marker(report_scope, marker_base_sha)
 
-        previous_reviewed_sha, current_sha_already_recorded = _load_review_lineage(pr_info)
+        if marker_base_sha:
+            previous_reviewed_sha, current_sha_already_recorded = _load_review_lineage(
+                pr_info, exact_pair=True
+            )
+        else:
+            previous_reviewed_sha, current_sha_already_recorded = _load_review_lineage(pr_info)
+        prior_delivery_exists = False
+        if self._defer_narrative and self.trace is not None:
+            prior_deliveries = await _asyncio.to_thread(
+                self.trace.writer.store.review_report_summaries, [self.trace.job_id]
+            )
+            prior = prior_deliveries.get(self.trace.job_id)
+            prior_delivery_exists = bool(
+                prior
+                and prior.get("base_sha") == pr_info.base_sha
+                and prior.get("head_sha") == pr_info.head_sha
+            )
+            current_sha_already_recorded |= prior_delivery_exists
 
         placeholder_id: int | None = None
         if not self.dry_run:
@@ -1124,6 +1280,7 @@ class ReviewEngine:
                     self.bot_name,
                     self.dry_run,
                     allow_resolution=self.config.review.auto_resolve_conversations,
+                    adaptive_audit=self.config.review.adaptive_audit,
                 )
             except Exception as exc:
                 logger.warning("Thread resolution failed, continuing: %s", exc)
@@ -1138,7 +1295,8 @@ class ReviewEngine:
             ):
                 repository = f"{pr_info.owner}/{pr_info.repo}".casefold()
                 defaults = self.config.review.coverage_defaults.get(repository)
-                self._review_snapshot = await fetch(pr_info, fallback_exclusions=defaults)
+                kwargs = {"archive": True} if self.config.review.adaptive_audit else {}
+                self._review_snapshot = await fetch(pr_info, fallback_exclusions=defaults, **kwargs)
                 return self._review_snapshot.diff
             return await self.provider.get_pr_diff(pr_info)
 
@@ -1156,7 +1314,13 @@ class ReviewEngine:
         threads_checked, llm_resolved, unresolved_threads, thread_decisions = thread_result
 
         _lines_changed = sum(
-            1 for line in diff_text.splitlines() if line.startswith("+") or line.startswith("-")
+            1
+            for line in (
+                diff_text.lines()
+                if isinstance(diff_text, ArchivedPatch)
+                else diff_text.splitlines()
+            )
+            if line.startswith(("+", "-"))
         )
 
         _walkthrough_result: list[WalkthroughResult | None] = [None]
@@ -1177,7 +1341,7 @@ class ReviewEngine:
         resolved_thread_dicts: list[dict] = []
         all_bot_threads: list[BotThreadRecord] = []
         try:
-            if self.bot_name and self.provider is not None:
+            if self.bot_name and self.provider is not None and self._can_publish():
                 all_bot_threads = await self.provider.get_all_bot_threads(
                     pr_info,
                     self.bot_name,
@@ -1319,7 +1483,7 @@ class ReviewEngine:
         # review itself is skipped (empty incremental diff): findings only
         # surface in the walkthrough, which won't be posted.
         overlap_task = None
-        if diff_text.strip():
+        if diff_text and self._can_publish():
             overlap_task = _asyncio.create_task(self._detect_overlaps_safe(pr_info, full_diff_text))
             self._overlap_task = overlap_task
 
@@ -1418,11 +1582,6 @@ class ReviewEngine:
             with contextlib.suppress(Exception):
                 await notify_task
 
-        overlaps: list[OverlapFinding] = []
-        if overlap_task is not None:
-            with contextlib.suppress(Exception):
-                overlaps = await overlap_task
-
         # Inline comments must anchor to lines in the PR's diff vs base, or
         # GitHub 422s them at posting time and the key-issues table ends up
         # naming findings with no inline attached. Drop them here and re-sync.
@@ -1452,6 +1611,10 @@ class ReviewEngine:
             else ""
         )
         compact_walkthrough = result.walkthrough
+        if self._deferred_walkthrough is not None:
+            compact_walkthrough = WalkthroughResult(
+                summary="Technical review finished. Coverage and findings are available below."
+            )
         if compact_walkthrough is None and (
             result.failed_chunks or result.security_failures or result.coverage_manifest
         ):
@@ -1504,6 +1667,13 @@ class ReviewEngine:
             llm_resolved,
         )
 
+        if (
+            self._defer_narrative
+            and self._snapshot_guard is not None
+            and not await self._snapshot_guard()
+        ):
+            raise ReviewSnapshotChanged("The PR changed before technical publication")
+
         posted_comment_ids: list[int] = []
         if result.comments:
             if self.dry_run:
@@ -1529,14 +1699,46 @@ class ReviewEngine:
 
         result.thread_decisions = thread_decisions
 
+        if self._defer_narrative:
+            status = self._check_status_key(pr_info, result)
+            # A check already opened by this attempt belongs to this immutable
+            # SHA, even when a synchronize event archived it during analysis.
+            check_allowed = (
+                not self._version_delivery_guarded
+                or self._can_publish()
+                or self._historical_delivery_allowed()
+            )
+            await self._finish_check(pr_info, run_id if check_allowed else None, status, result)
+            self._technical_check_recorded = True
+
+        overlaps: list[OverlapFinding] = []
+        if overlap_task is not None:
+            with contextlib.suppress(Exception):
+                overlaps = await overlap_task
+
+        narrative_flows: list[dict] = []
+        narrative_url = ""
+        if self._deferred_walkthrough is not None and self.trace is not None:
+            from mira.core.report_delivery import narrative_report_url, plan_narrative_flows
+
+            narrative_flows = plan_narrative_flows(
+                (result.coverage_manifest or {}).get("groups", []), result.reviewed_paths
+            )
+            narrative_url = narrative_report_url(self.trace.job_id)
+
         # Finalize one high-signal report per SHA. Inline findings stay native
         # GitHub/GitLab comments; evolution and impact are compact sections in
         # this same immutable audit comment instead of two diff-like companions.
+        finalize_history = (
+            self._defer_narrative
+            and bool(marker_base_sha)
+            and self._historical_delivery_allowed()
+            and not prior_delivery_exists
+        )
         if (
             not self.dry_run
-            and self._can_publish()
             and compact_walkthrough is not None
-            and not current_sha_already_recorded
+            and (finalize_history or (self._can_publish() and not current_sha_already_recorded))
         ):
             decided_ids = {decision.thread_id for decision in thread_decisions}
             unverifiable_threads = [
@@ -1632,17 +1834,30 @@ class ReviewEngine:
                     unverified_findings=unverified,
                     audit_progress=self.trace.markdown(final=True) if self.trace else "",
                     coverage_manifest=result.coverage_manifest,
+                    pending_narrative_diagram=(
+                        self.config.review.walkthrough_sequence_diagram
+                        if self._deferred_walkthrough is not None
+                        else None
+                    ),
+                    narrative_flows=narrative_flows,
+                    narrative_url=narrative_url,
+                    marker_base_sha=marker_base_sha,
                 )
                 comment_id = placeholder_id
-                if comment_id is None:
+                if comment_id is None and (self._can_publish() or finalize_history):
                     comment_id = await self.provider.find_bot_comment(pr_info, walkthrough_marker)
-                if comment_id is not None:
-                    await self.provider.update_comment(pr_info, comment_id, markdown)
+                if self._can_publish() and not current_sha_already_recorded:
+                    if comment_id is not None:
+                        await self.provider.update_comment(pr_info, comment_id, markdown)
+                        self._published_walkthrough_id = comment_id
+                    else:
+                        posted_id = await self.provider.post_comment(pr_info, markdown)
+                        if isinstance(posted_id, int):
+                            self._published_walkthrough_id = posted_id
+                elif isinstance(comment_id, int) and await self._finalize_historical_comment(
+                    pr_info, comment_id, walkthrough_marker, markdown
+                ):
                     self._published_walkthrough_id = comment_id
-                else:
-                    posted_id = await self.provider.post_comment(pr_info, markdown)
-                    if isinstance(posted_id, int):
-                        self._published_walkthrough_id = posted_id
             except Exception as exc:
                 logger.warning("Failed to publish compact audit report: %s", exc)
                 if placeholder_id is not None:
@@ -1654,6 +1869,94 @@ class ReviewEngine:
                         or "The walkthrough could not be posted. "
                         "Any findings are posted as review comments.",
                     )
+
+        if self._defer_narrative:
+            self._progress_comment = None
+            if self._published_walkthrough_id is not None and self.trace and self.trace.result:
+                self.trace.record_result(
+                    {
+                        **self.trace.result,
+                        "report_url": f"{pr_info.url}#issuecomment-{self._published_walkthrough_id}",
+                        "report_kind": "walkthrough",
+                    }
+                )
+            if (
+                self._deferred_walkthrough is not None
+                and not prior_delivery_exists
+                and (
+                    (self._can_publish() and not current_sha_already_recorded)
+                    or self._private_delivery_allowed()
+                )
+            ):
+                from mira.core.review_reports import (
+                    narrative_status_lines,
+                    replace_narrative_section,
+                )
+
+                archive = self._review_snapshot.diff if self._review_snapshot else None
+                assert self.trace is not None
+                try:
+                    await _asyncio.to_thread(
+                        self.trace.writer.store.enqueue_review_report,
+                        self.trace.job_id,
+                        {
+                            "pr": {
+                                "title": pr_info.title,
+                                "description": "",
+                                "base_branch": pr_info.base_branch,
+                                "head_branch": pr_info.head_branch,
+                                "url": pr_info.url,
+                                "number": pr_info.number,
+                                "owner": pr_info.owner,
+                                "repo": pr_info.repo,
+                                "head_sha": pr_info.head_sha,
+                                "base_sha": pr_info.base_sha,
+                            },
+                            "installation_id": self._installation_id,
+                            "comment_id": self._published_walkthrough_id,
+                            "bot_name": self.bot_name or "miracodeai",
+                            "marker_base_sha": marker_base_sha,
+                            "flows": narrative_flows,
+                            "patch_archive": str(archive.path)
+                            if isinstance(archive, ArchivedPatch)
+                            else "",
+                            "technical_duration_ms": self._technical_duration_ms,
+                            "diagram_requested": self.config.review.walkthrough_sequence_diagram,
+                            "messages": self._deferred_walkthrough(),
+                            "summary_status": "pending",
+                            "diagram_status": "pending"
+                            if self.config.review.walkthrough_sequence_diagram
+                            else "disabled",
+                        },
+                    )
+                except Exception as exc:
+                    logger.warning("Unable to schedule audit report: %s", type(exc).__name__)
+                    edit = getattr(self.provider, "edit_audit_comment", None)
+                    if edit is not None and self._published_walkthrough_id is not None:
+                        with contextlib.suppress(Exception):
+                            await edit(
+                                pr_info,
+                                self._published_walkthrough_id,
+                                lambda body: (
+                                    replace_narrative_section(
+                                        body,
+                                        pr_info.head_sha,
+                                        narrative_status_lines(
+                                            "",
+                                            None,
+                                            diagram_requested=self.config.review.walkthrough_sequence_diagram,
+                                            retrying=False,
+                                            failed=True,
+                                            flows=narrative_flows,
+                                            report_url=narrative_url,
+                                        ),
+                                        base_sha=marker_base_sha,
+                                    )
+                                    if self._can_publish() or self._historical_delivery_allowed()
+                                    else None
+                                ),
+                                expected_author=self.bot_name or "miracodeai",
+                            )
 
         try:
             import json as _json
@@ -1719,6 +2022,11 @@ class ReviewEngine:
             except Exception as synth_err:
                 logger.debug("Feedback synthesis failed: %s", synth_err)
             store.close()
+
+            if self.config.review.adaptive_audit and not self._can_publish():
+                return (
+                    result  # Historical findings belong to their own SHA, never the live PR cursor.
+                )
 
             # Merge with any prior progress for this PR so @miracodeai review-rest
             # can target only the still-unreviewed paths.
@@ -1912,14 +2220,23 @@ class ReviewEngine:
         filtered = selected
 
         if snapshot is not None:
-            expanded = expand_context(filtered, self.config.review.context_lines)
+            adaptive = self.config.review.adaptive_audit
+            assignments = assign_flow_domains(filtered) if adaptive else None
+            if assignments:
+                for path, domain in assignments.items():
+                    inventory[path]["flow"] = domain
+            expanded = (
+                filtered if adaptive else expand_context(filtered, self.config.review.context_lines)
+            )
             model_config = getattr(self.llm, "config", self.config.llm)
             context_window = getattr(
                 model_config, "max_context_tokens", self.config.llm.max_context_tokens
             )
             if not isinstance(context_window, int):
                 context_window = self.config.llm.max_context_tokens
-            plan = plan_flow_chunks(expanded, context_window, self.llm.count_tokens)
+            plan = plan_flow_chunks(
+                expanded, context_window, self.llm.count_tokens, assignments=assignments
+            )
             chunks = [chunk for _, chunk in plan]
             domains = [domain for domain, _ in plan]
             estimate = self._estimate_review_plan(chunks, domains)
@@ -1983,6 +2300,7 @@ class ReviewEngine:
                 return None
 
         related_contexts = []
+        contract_symbols = exported_symbols(filtered) if self.config.review.adaptive_audit else None
 
         async def _build_context(scope: list[FileDiff], *, setup_agentic: bool = False) -> str:
             if not self.config.review.code_context:
@@ -2086,15 +2404,26 @@ class ReviewEngine:
                 logger.warning("Code context lookup failed, continuing without: %s", exc)
             return ""
 
-        # Fire walkthrough early so review_pr can post it before chunk review finishes.
-        walkthrough_task = _asyncio.create_task(_generate_walkthrough())
-        self._review_tasks = [walkthrough_task]
+        # Managed advisory jobs reserve inference for technical work first.
+        walkthrough_task = None
+        self._review_tasks = []
+        if self._defer_narrative:
+            if self.config.review.walkthrough:
+                self._deferred_walkthrough = lambda: build_walkthrough_prompt(
+                    files=filtered,
+                    config=self.config,
+                    pr_title=pr_title,
+                    pr_description=pr_description,
+                )
+        else:
+            walkthrough_task = _asyncio.create_task(_generate_walkthrough())
+            self._review_tasks.append(walkthrough_task)
 
         # `_walkthrough_notify_task` exposed on self so review_pr can await it
         # before its own final write — otherwise the in-progress update can land
         # after the final one on fast PRs (see review_pr).
         self._walkthrough_notify_task = None
-        if on_walkthrough_ready is not None:
+        if on_walkthrough_ready is not None and walkthrough_task is not None:
 
             async def _notify_caller() -> None:
                 try:
@@ -2121,12 +2450,44 @@ class ReviewEngine:
                 logger.debug("File history fetch failed: %s", exc)
                 return {}
 
+        async def _read_risk_consumers(pr) -> list:
+            from mira.core.related_review_context import RelatedContext
+
+            lookup = getattr(self.provider, "find_consumer_uses", None)
+            if not self.config.review.adaptive_audit or not callable(lookup):
+                return []
+            definitions = [
+                f
+                for f in filtered
+                if domain_for_path(f.path) in {"payments", "authorization", "identity"}
+                or "/migrations/" in ("/" + f.path)
+            ]
+            symbols = exported_symbols(definitions)
+            if not symbols:
+                return []
+            own = f"{pr.owner}/{pr.repo}"
+            try:
+                matches = await lookup(pr.owner, pr.repo, pr.head_sha, "", symbols)
+            except Exception as exc:
+                logger.warning(
+                    "Could not verify affected symbols in %s (%s)", own, type(exc).__name__
+                )
+                return [RelatedContext(own, pr.head_sha, "", "", kind="pending")]
+            return [
+                RelatedContext(
+                    own, pr.head_sha, m["path"], m["excerpt"], m["kind"], m["symbol"], m["line"]
+                )
+                for m in matches
+            ]
+
         async def _prepare_context() -> str:
             if snapshot is None:
                 return await _build_context(filtered, setup_agentic=True)
             pr_info = getattr(self, "_pr_info", None)
             if pr_info is None or self.provider is None:
                 return ""
+            repo = None
+            denied_edges = set()
             try:
                 from mira.core.related_review_context import fetch_related_review_context
                 from mira.dashboard.api import _app_db
@@ -2135,6 +2496,7 @@ class ReviewEngine:
                 repo = await _asyncio.to_thread(
                     _app_db.get_repo, pr_info.owner, pr_info.repo, platform=pr_info.platform
                 )
+                related_contexts.extend(await _read_risk_consumers(pr_info))
                 if not repo or repo.private is not True:
                     return ""
 
@@ -2145,48 +2507,93 @@ class ReviewEngine:
                     finally:
                         rs.close()
 
-                async with _asyncio.timeout(25):
+                async with _asyncio.timeout(150 if contract_symbols else 25):
                     edges, overrides = await _asyncio.to_thread(load_edges)
+                    denied_edges = {
+                        (item.source_repo.casefold(), item.target_repo.casefold())
+                        for item in overrides
+                        if item.status == "denied"
+                    }
                     related_contexts.extend(
                         await fetch_related_review_context(
                             self.provider,
                             pr_info,
                             edges,
                             contracts=self.config.review.related_contracts,
-                            denied={
-                                (item.source_repo.casefold(), item.target_repo.casefold())
-                                for item in overrides
-                                if item.status == "denied"
-                            },
+                            **(
+                                {"symbols": contract_symbols}
+                                if contract_symbols is not None
+                                else {}
+                            ),
+                            denied=denied_edges,
                         )
                     )
             except Exception as exc:
                 logger.debug("Review relationship context skipped: %s", type(exc).__name__)
+                if contract_symbols and repo and repo.private is True:
+                    from mira.core.related_review_context import RelatedContext
+
+                    for name, contract in self.config.review.related_contracts.items():
+                        if name.casefold() == f"{pr_info.owner}/{pr_info.repo}".casefold():
+                            related_contexts.extend(
+                                RelatedContext(source, "", "", "", kind="pending")
+                                for source in contract.consumers
+                                if (source.casefold(), name.casefold()) not in denied_edges
+                            )
             return ""
 
         code_context_block, file_history = await _asyncio.gather(
             self._track_stage("indexing", _prepare_context()),
             self._track_stage("ingestion", _fetch_file_history()),
         )
-        scoped_context: dict[str, _asyncio.Task[str]] = {}
+        scoped_context: dict[str | int, _asyncio.Task[str]] = {}
         scope_by_domain: dict[str, list[FileDiff]] = {}
         if snapshot is not None:
             for file in filtered:
-                scope_by_domain.setdefault(domain_for_path(file.path), []).append(file)
+                scope_by_domain.setdefault(inventory[file.path]["flow"], []).append(file)
 
-        async def context_for_group(group: str) -> str:
-            task = scoped_context.get(group)
+        async def context_for_group(idx: int, group: str, chunk: ReviewChunk) -> str:
+            scope = chunk.files if self.config.review.adaptive_audit else scope_by_domain[group]
+            key = idx if self.config.review.adaptive_audit else group
+            task = scoped_context.get(key)
             if task is None:
-                task = _asyncio.create_task(_build_context(scope_by_domain[group]))
+                task = _asyncio.create_task(_build_context(scope))
                 self._review_tasks.append(task)
-                scoped_context[group] = task
+                scoped_context[key] = task
             context = await task
-            notes = [
-                f"Verified dependency {related.repository}@{related.sha}: {related.path}\n"
-                f"{related.excerpt}"
-                for related in related_contexts
-                if domain_for_path(related.path) in {"shared", group}
+            group_symbols = set(exported_symbols(scope)) if contract_symbols else set()
+            references = [
+                r
+                for r in related_contexts
+                if r.kind != "pending"
+                and (
+                    r.symbol in group_symbols
+                    if r.symbol
+                    else domain_for_path(r.path) in {"shared", group}
+                )
             ]
+            # Keep every inspected reference in the immutable manifest. Give scarce
+            # model context to actual call sites before package-level declarations.
+            if self.config.review.adaptive_audit:
+                references.sort(key=lambda item: {"consumer": 0, "test": 1}.get(item.kind, 2))
+            remaining = (
+                max(128, self.config.review.context_token_budget // 2)
+                if self.config.review.adaptive_audit
+                else None
+            )
+            notes = []
+            for ref in references:
+                note = (
+                    f"Verified {ref.kind} {ref.repository}@{ref.sha}: {ref.path}:{ref.line} {ref.symbol}\n{ref.excerpt}"
+                    if ref.line
+                    else f"Verified dependency {ref.repository}@{ref.sha}: {ref.path}\n{ref.excerpt}"
+                )
+                if remaining is not None:
+                    cost = self.llm.count_tokens(note)
+                    if cost > remaining:
+                        continue
+                    remaining -= cost
+                notes.append(note)
             if notes:
                 context += "\n\nRelated consumer context (private; do not quote externally):\n"
                 context += "\n\n".join(notes)
@@ -2313,7 +2720,7 @@ class ReviewEngine:
                             else base_existing
                         )
                         or None,
-                        code_context=await context_for_group(domains[idx])
+                        code_context=await context_for_group(idx, domains[idx], chunk)
                         if domains
                         else code_context_block,
                         learned_rules=learned_rules or None,
@@ -2322,7 +2729,13 @@ class ReviewEngine:
                         review_round=review_round,
                         resolved_threads=resolved_threads,
                         team_conventions=(
-                            team_conventions + f"\nReview only the assigned {domains[idx]} flow."
+                            team_conventions
+                            + f"\nReview the assigned {domains[idx]} flow and its contracts."
+                            + (
+                                " For every significant finding identify the trigger, observable consequence, and evidence at the cited lines."
+                                if self.config.review.adaptive_audit
+                                else ""
+                            )
                             if domains
                             else team_conventions
                         ),
@@ -2572,6 +2985,21 @@ class ReviewEngine:
                         "reason": outcome.failure.reason if outcome.failure else "",
                         "duration_ms": round((time.monotonic() - started) * 1000),
                         "estimated_input_tokens": chunk.token_estimate,
+                        "blocks": [
+                            {
+                                "path": f.path,
+                                "ranges": [
+                                    [
+                                        h.source_start,
+                                        h.source_length,
+                                        h.target_start,
+                                        h.target_length,
+                                    ]
+                                    for h in f.hunks
+                                ],
+                            }
+                            for f in chunk.files
+                        ],
                         "findings": len(outcome.comments),
                     }
                 )
@@ -2791,6 +3219,7 @@ class ReviewEngine:
         # filter can't, since confidence scores are LLM-generated too. Pass
         # the team's documented preferences so the critic doesn't strip
         # findings that enforce them as "style nits".
+        verification_pending = False
         if final_comments and self.config.review.self_critique:
             # A dependency finding can land on a manifest that lost the size
             # cull and so isn't in `filtered`. The critic grades on the hunk
@@ -2798,19 +3227,69 @@ class ReviewEngine:
             # drops the finding. Add those manifests back as evidence only.
             _selected = {f.path for f in filtered}
             critique_files = filtered + [f for f in manifest_candidates if f.path not in _selected]
+            strict = bool(snapshot and self.config.review.adaptive_audit)
+            candidates = final_comments
+            context_evidence = ""
+            grounded_suggestions = []
+            if strict:
+                from collections import Counter
+
+                locations = Counter((c.path, c.line) for c in candidates)
+                risk_groups = {"payments", "authorization", "identity"}
+                important = [
+                    c
+                    for c in candidates
+                    if (
+                        c.severity >= Severity.WARNING
+                        or c.source_pass != "main"
+                        or locations[(c.path, c.line)] > 1
+                        or domain_for_path(c.path) in risk_groups
+                        or (related_contexts and c.severity >= Severity.SUGGESTION)
+                    )
+                ]
+                for suggestion in (c for c in candidates if c not in important):
+                    if _anchored_source_matches(suggestion, critique_files):
+                        grounded_suggestions.append(suggestion)
+                    else:
+                        held_back.append(suggestion)
+                        audit.append(
+                            {
+                                "stage": "source_verification",
+                                "action": "held",
+                                "path": suggestion.path,
+                                "line": suggestion.line,
+                                "reason": "Cited source did not match the frozen diff",
+                            }
+                        )
+                candidates = important
+                context_evidence = (
+                    "\nVerified consumer evidence (read-only source):\n"
+                    + "\n".join(
+                        f"{r.repository}@{r.sha} {r.path}:{r.line} {r.symbol}\n{r.excerpt}"
+                        for r in related_contexts
+                        if r.kind in {"consumer", "test"}
+                    )[:8000]
+                )
             try:
                 final_comments = await self_critique(
                     self.llm,
-                    final_comments,
+                    candidates,
                     learned_rules=learned_rules or None,
                     custom_rules=custom_rules or None,
                     indexing_llm=self.indexing_llm,
                     diff_files=critique_files,
                     audit=audit,
                     held_back=held_back,
+                    **({"strict": True, "supporting_evidence": context_evidence} if strict else {}),
                 )
             except Exception as exc:
-                logger.warning("Self-critique pass failed, keeping original comments: %s", exc)
+                if strict:
+                    verification_pending = True
+                    held_back.extend(candidates)
+                    final_comments = []
+                    audit.append({"stage": "verification_pending", "reason": type(exc).__name__})
+                logger.warning("Self-critique could not finish (%s)", type(exc).__name__)
+            final_comments.extend(grounded_suggestions)
 
         all_key_issues = _drop_orphan_key_issues(all_key_issues, final_comments)
 
@@ -2824,6 +3303,12 @@ class ReviewEngine:
                     len(chunks),
                     original_summary,
                     self._mention(),
+                )
+            elif self._defer_narrative:
+                summary = (
+                    f"{len(final_comments)} findings were produced."
+                    if final_comments
+                    else "No findings were produced."
                 )
             else:
                 # Regenerate from the FINAL filed outputs so summary prose can't
@@ -2845,7 +3330,7 @@ class ReviewEngine:
         else:
             summary = ""
 
-        walkthrough = await walkthrough_task
+        walkthrough = await walkthrough_task if walkthrough_task is not None else None
 
         pr_summary_block = ""
         # Only generate when the result can actually be posted: the dry-run
@@ -2889,6 +3374,20 @@ class ReviewEngine:
                     "merge_base_sha": snapshot.merge_base,
                     "policy_source": snapshot.policy_source,
                     "policy_digest": snapshot.policy_digest,
+                    "verification_pending": verification_pending,
+                    "findings": [
+                        {
+                            "path": c.path,
+                            "line": c.line,
+                            "severity": c.severity.name.lower(),
+                            "title": c.title,
+                            "body": c.body,
+                            "source_pass": c.source_pass,
+                        }
+                        for c in final_comments
+                    ]
+                    if self.config.review.adaptive_audit
+                    else [],
                     "related_context": [item.evidence() for item in related_contexts],
                 }
                 if snapshot is not None
@@ -2899,6 +3398,7 @@ class ReviewEngine:
             total_chunks=len(chunks),
             security_failures=security_failures,
             dependency_failures=dependency_failures,
+            verification_pending=verification_pending,
             audit=audit,
             unverified_findings=held_back,
         )

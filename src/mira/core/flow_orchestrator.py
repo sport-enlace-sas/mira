@@ -82,11 +82,71 @@ def domain_for_path(path: str) -> str:
     return "shared"
 
 
+# Behavioral boundaries take precedence over technical directories (a test, a
+# database migration and its consumer often describe a single change).
+_BEHAVIORS = {name for name, _ in _DOMAINS} - {"infrastructure", "authorization"}
+_SUPPORT = {"shared", "database", "contracts", "trpc", "audit", "infrastructure", "authorization"}
+_SYMBOL = re.compile(r"\b[A-Z][a-zA-Z0-9]{4,}\b")
+_COMMON_SYMBOLS = {
+    "String",
+    "Promise",
+    "Record",
+    "Array",
+    "Object",
+    "Error",
+    "Module",
+    "Injectable",
+    "Controller",
+    "Service",
+    "Request",
+    "Response",
+    "Date",
+    "Logger",
+    "Buffer",
+    "Boolean",
+}
+
+
+def changed_symbols(file: FileDiff) -> set[str]:
+    symbols = set()
+    for hunk in file.hunks:
+        for line in hunk.content.splitlines():
+            if line.startswith(("+", "-", "@@")):
+                symbols.update(_SYMBOL.findall(line))
+    return symbols - _COMMON_SYMBOLS
+
+
+def assign_flow_domains(files: list[FileDiff]) -> dict[str, str]:
+    initial = {file.path: domain_for_path(file.path) for file in files}
+    primary: dict[str, set[str]] = {}
+    for file in files:
+        domain = initial[file.path]
+        if domain in _BEHAVIORS:
+            primary.setdefault(domain, set()).update(changed_symbols(file))
+    for file in files:
+        domain = initial[file.path]
+        if domain not in _SUPPORT:
+            continue
+        symbols = changed_symbols(file)
+        ranked = sorted(
+            ((len(symbols & related), name) for name, related in primary.items()), reverse=True
+        )
+        if ranked and ranked[0][0] and (len(ranked) == 1 or ranked[0][0] > ranked[1][0]):
+            initial[file.path] = ranked[0][1]
+        elif len(primary) == 1 and domain in {"contracts", "database", "trpc", "audit"}:
+            initial[file.path] = next(iter(primary))
+        else:
+            initial[file.path] = "shared"
+    return initial
+
+
 def _range_at(start: int, length: int) -> str:
     return f"{start},{length}"
 
 
-def _split_hunk(hunk: HunkInfo, budget: int, count: Callable[[str], int]) -> list[HunkInfo]:
+def _split_hunk(
+    hunk: HunkInfo, budget: int, count: Callable[[str], int], *, split_lines: bool = False
+) -> list[HunkInfo]:
     if count(hunk.content) <= budget:
         return [hunk]
     lines = hunk.content.splitlines(keepends=True)
@@ -109,8 +169,44 @@ def _split_hunk(hunk: HunkInfo, budget: int, count: Callable[[str], int]) -> lis
         old_count = new_count = tokens = 0
         buffer.clear()
 
+    # Reserve the synthetic range header inside the budget of every partial hunk.
+    if split_lines:
+        budget = max(
+            1,
+            budget
+            - count(
+                f"@@ -{old_start + hunk.source_length},1 +{new_start + hunk.target_length},1 @@\n"
+            )
+            - 8,
+        )
     for line in lines:
         cost = count(line)
+        if split_lines and cost > budget and line[:1] in {" ", "+", "-"}:
+            emit()
+            prefix = line[0]
+            source_len, target_len = int(prefix != "+"), int(prefix != "-")
+            header = f"@@ -{old_start},{source_len} +{new_start},{target_len} @@\n"
+            value = line[1:].removesuffix("\n")
+            start = 0
+            while start < len(value):
+                # A substring is cut on a Unicode boundary. All fragments point at the
+                # original line; no Git line is invented by a long single-line edit.
+                end = min(len(value), start + max(1, budget))
+                while end > start + 1 and count(prefix + value[start:end] + "\n") > budget:
+                    end = start + max(1, (end - start) // 2)
+                parts.append(
+                    HunkInfo(
+                        old_start,
+                        source_len,
+                        new_start,
+                        target_len,
+                        header + prefix + value[start:end] + "\n",
+                    )
+                )
+                start = end
+            old_start += source_len
+            new_start += target_len
+            continue
         if buffer and tokens + cost > budget:
             emit()
         # A single minified or machine-generated line can exceed a window.
@@ -126,14 +222,21 @@ def _split_hunk(hunk: HunkInfo, budget: int, count: Callable[[str], int]) -> lis
 
 
 def plan_flow_chunks(
-    files: list[FileDiff], max_context: int, count: Callable[[str], int]
+    files: list[FileDiff],
+    max_context: int,
+    count: Callable[[str], int],
+    *,
+    assignments: dict[str, str] | None = None,
 ) -> list[tuple[str, ReviewChunk]]:
     """Build bounded batches per domain. Files may span batches and never disappear."""
     limit = max(1, max_context - min(12_000, max_context // 3))
+    if assignments is not None:
+        # Leave room for instructions, verified consumers, tool schemas and the answer.
+        limit = min(limit, 36_000, max(1, max_context // 2))
     domains: dict[str, list[tuple[FileDiff, int]]] = defaultdict(list)
 
     for file in files:
-        domain = domain_for_path(file.path)
+        domain = assignments[file.path] if assignments is not None else domain_for_path(file.path)
         overhead = count(file.path) + 100
         hunk_budget = max(1, limit - overhead)
         if overhead + sum(count(hunk.content) for hunk in file.hunks) <= limit:
@@ -144,7 +247,7 @@ def plan_flow_chunks(
         gathered: list[HunkInfo] = []
         size = overhead
         for hunk in file.hunks:
-            for part in _split_hunk(hunk, hunk_budget, count):
+            for part in _split_hunk(hunk, hunk_budget, count, split_lines=assignments is not None):
                 cost = count(part.content)
                 if gathered and size + cost > limit:
                     domains[domain].append((replace(file, hunks=gathered), size))

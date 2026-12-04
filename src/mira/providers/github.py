@@ -94,6 +94,7 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
           comments(first: 1) {
             nodes {
               author { login }
+              id
               body
               path
               line
@@ -235,6 +236,7 @@ class GitHubProvider(BaseProvider):
             gh_repo = gh.get_repo(f"{owner}/{repo}")
             pr = gh_repo.get_pull(number)
             user = pr.user
+            head_repository = getattr(getattr(pr.head, "repo", None), "full_name", None)
             return PRInfo(
                 title=pr.title or "",
                 description=pr.body or "",
@@ -251,6 +253,8 @@ class GitHubProvider(BaseProvider):
                 state=pr.state,
                 merged=bool(pr.merged),
                 draft=bool(pr.draft),
+                from_fork=isinstance(head_repository, str)
+                and head_repository.casefold() != f"{owner}/{repo}".casefold(),
             )
 
         try:
@@ -294,13 +298,39 @@ class GitHubProvider(BaseProvider):
 
         return await asyncio.to_thread(fetch)
 
+    async def get_pinned_consumer_head(self, pr_info, owner: str, repo: str) -> str:
+        from mira.core.patch_archive import pin_consumer_head
+
+        return await pin_consumer_head(pr_info, owner, repo, self.get_default_head)
+
+    async def find_consumer_uses(self, owner, repo, sha, package, symbols, *, exclude=()):
+        from mira.core.symbol_consumers import consumer_uses
+
+        return await asyncio.to_thread(
+            consumer_uses,
+            owner,
+            repo,
+            sha,
+            await self._resolve_token(),
+            package,
+            symbols,
+            exclude=exclude,
+        )
+
     async def get_review_snapshot(
-        self, pr_info: PRInfo, *, fallback_exclusions: list[dict[str, str]] | None = None
+        self,
+        pr_info: PRInfo,
+        *,
+        fallback_exclusions: list[dict[str, str]] | None = None,
+        archive: bool = False,
     ):
         from mira.core.review_snapshot import fetch_review_snapshot
 
         return await fetch_review_snapshot(
-            pr_info, await self._resolve_token(), fallback_exclusions=fallback_exclusions
+            pr_info,
+            self._resolve_token,
+            fallback_exclusions=fallback_exclusions,
+            **({"archive": True} if archive else {}),
         )
 
     async def get_pr_diff(self, pr_info: PRInfo) -> str:
@@ -795,6 +825,48 @@ class GitHubProvider(BaseProvider):
         except Exception as e:
             raise ProviderError(f"Failed to update comment: {e}") from e
 
+    async def edit_audit_comment(
+        self,
+        pr_info: PRInfo,
+        comment_id: int,
+        rewrite: Callable[[str], str | None],
+        *,
+        expected_author: str = "",
+    ) -> bool:
+        """Replace a section in an exact issue comment, when its marker matches."""
+        token = await self._resolve_token()
+        gh = self._make_client(token)
+
+        @_retry_transient
+        def edit() -> bool:
+            repo = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}")
+            issue = repo.get_issue(pr_info.number)
+            comment = issue.get_comment(comment_id)
+            if (
+                issue.number != pr_info.number
+                or comment.id != comment_id
+                or comment.issue_url != issue.url
+            ):
+                return False
+            if expected_author:
+                author = comment.user
+                if (
+                    author is None
+                    or author.type != "Bot"
+                    or author.login.casefold().removesuffix("[bot]")
+                    != expected_author.casefold().removesuffix("[bot]")
+                ):
+                    return False
+            body = comment.body or ""
+            updated = rewrite(body)
+            if updated is None:
+                return False
+            if updated != body:
+                comment.edit(updated)
+            return True
+
+        return await asyncio.to_thread(edit)
+
     async def reply_to_review_comment(self, pr_info: PRInfo, comment_id: int, body: str) -> None:
         """Post a reply to an existing review (line) comment, threading it.
 
@@ -1275,6 +1347,7 @@ class GitHubProvider(BaseProvider):
                         body=first.get("body", ""),
                         is_resolved=bool(node["isResolved"]),
                         is_outdated=bool(node["isOutdated"]),
+                        root_comment_node_id=first.get("id") or "",
                     )
                 )
 
@@ -1325,7 +1398,11 @@ class GitHubProvider(BaseProvider):
                     resp = await client.get(
                         base,
                         headers=headers,
-                        params={"path": path, "per_page": max_per_file},
+                        params={
+                            "path": path,
+                            "per_page": max_per_file,
+                            **({"sha": pr_info.head_sha} if pr_info.head_sha else {}),
+                        },
                     )
                     if resp.status_code != 200:
                         return path, []

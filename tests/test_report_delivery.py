@@ -1,0 +1,431 @@
+"""Delivery retries leave the completed SHA's technical evidence intact."""
+
+import json
+from dataclasses import asdict
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from mira.ai.store import AIStore
+from mira.core import report_delivery
+from mira.core.report_delivery import attempt_report_delivery
+from mira.core.review_reports import (
+    analyze_pr_impact,
+    build_compact_audit_report,
+    replace_narrative_section,
+)
+from mira.dashboard.db import AppDatabase
+from mira.models import PRInfo, WalkthroughResult
+
+
+def _setup(tmp_path):
+    store = AIStore(AppDatabase(str(tmp_path / "mira.db")))
+    pr = PRInfo(
+        title="Job",
+        description="",
+        base_branch="main",
+        head_branch="topic",
+        url="https://github.com/acme/example/pull/4",
+        number=4,
+        owner="acme",
+        repo="example",
+        head_sha="a" * 40,
+        base_sha="b" * 40,
+    )
+    payload = {
+        "pr": asdict(pr),
+        "installation_id": 12,
+        "comment_id": 86,
+        "technical_duration_ms": 321,
+        "diagram_requested": True,
+        "messages": [{"role": "user", "content": "Summarize the flow."}],
+    }
+    markdown = build_compact_audit_report(
+        head_sha=pr.head_sha,
+        previous_sha="",
+        walkthrough=WalkthroughResult(summary="Technical result: no findings."),
+        impact=analyze_pr_impact("", head_sha=pr.head_sha),
+        decisions=[],
+        new_findings=[],
+        unverifiable_threads=[],
+        reviewed_files=3,
+        total_comments=0,
+        existing_issues=0,
+        provider_used="codex-cli",
+        full_pr_revalidation=True,
+        bot_name="mira",
+        pending_narrative_diagram=True,
+    )
+    return store, pr, payload, markdown
+
+
+@pytest.mark.asyncio
+async def test_missing_diagram_retries_on_the_same_comment_without_reopening_the_check(
+    tmp_path, monkeypatch
+):
+    store, pr, payload, body = _setup(tmp_path)
+    monkeypatch.setattr(report_delivery, "_RETRY_SECONDS", (0, 0))
+    original_technical_text = body.split("<!-- mira-narrative:end -->", 1)[1]
+    store.enqueue_review_report(42, payload)
+
+    async def edit(info, comment_id, rewrite):
+        nonlocal body
+        assert info.head_sha == pr.head_sha and comment_id == payload["comment_id"]
+        body = rewrite(body)
+        assert body.endswith(original_technical_text)
+        return True
+
+    provider = SimpleNamespace(edit_audit_comment=AsyncMock(side_effect=edit))
+    llm = SimpleNamespace(
+        walkthrough=AsyncMock(
+            side_effect=[
+                json.dumps({"summary": "Human summary", "change_groups": []}),
+                json.dumps(
+                    {
+                        "summary": "Human summary",
+                        "change_groups": [],
+                        "sequence_diagram": "graph LR\nA --> B\n",
+                    }
+                ),
+            ]
+        )
+    )
+
+    first = store.claim_review_report()
+    assert store.claim_review_report() is None
+    await attempt_report_delivery(store, *first, provider, llm)
+    waiting = store.review_report_summaries([42])[42]
+    assert waiting["status"] == "retrying" and waiting["technical_duration_ms"] == 321
+    assert "**Narrative:** Ready" in body and "**Flow diagram:** Retry scheduled" in body
+
+    second = store.claim_review_report()
+    await attempt_report_delivery(store, *second, provider, llm)
+    complete = store.review_report_summaries([42])[42]
+    assert complete["status"] == "completed" and complete["attempts"] == 2
+    assert [item["outcome"] for item in complete["history"]] == [
+        "missing_or_invalid_diagram",
+        "delivered",
+    ]
+    assert "**Flow diagram:** Ready" in body and "graph LR" in body
+    assert not store.claim_review_report()
+
+
+@pytest.mark.asyncio
+async def test_publication_retry_reuses_generated_content_and_refuses_another_sha(
+    tmp_path, monkeypatch
+):
+    store, pr, payload, body = _setup(tmp_path)
+    monkeypatch.setattr(report_delivery, "_RETRY_SECONDS", (0, 0))
+    store.enqueue_review_report(42, payload)
+    llm = SimpleNamespace(
+        walkthrough=AsyncMock(
+            return_value=json.dumps(
+                {
+                    "summary": "Ready",
+                    "sequence_diagram": "graph LR\nA --> B\n",
+                }
+            )
+        )
+    )
+    other_sha_body = body.replace(pr.head_sha, "c" * 40, 1)
+
+    async def reject_other_sha(info, comment_id, rewrite):
+        assert info.head_sha == pr.head_sha and comment_id == payload["comment_id"]
+        assert rewrite(other_sha_body) is None
+        return False
+
+    provider = SimpleNamespace(edit_audit_comment=AsyncMock(side_effect=[TimeoutError(), False]))
+    await attempt_report_delivery(store, *store.claim_review_report(), provider, llm)
+    provider.edit_audit_comment.side_effect = reject_other_sha
+    await attempt_report_delivery(store, *store.claim_review_report(), provider, llm)
+
+    llm.walkthrough.assert_awaited_once()
+    assert store.review_report_summaries([42])[42]["status"] == "failed"
+    assert replace_narrative_section(other_sha_body, pr.head_sha, ["New narrative"]) is None
+
+
+@pytest.mark.asyncio
+async def test_one_report_call_persists_two_behavior_flows_and_preserves_technical_diagram(
+    tmp_path,
+):
+    import gzip
+
+    from mira.core.report_delivery import plan_narrative_flows
+
+    store, pr, payload, body = _setup(tmp_path)
+    source = tmp_path / "example-archive.gz"
+    with gzip.open(source, "wt") as archive:
+        archive.write(
+            "diff --git a/src/payments/client.ts b/src/payments/client.ts\n"
+            "--- a/src/payments/client.ts\n"
+            "+++ b/src/payments/client.ts\n"
+            "@@ -1 +1 @@\n"
+            '-if (payment.isExpired()) reject("private value");\n'
+            '+if (payment.canRetry()) retry("private value");\n'
+        )
+    payload["patch_archive"] = str(source)
+    payload["flows"] = plan_narrative_flows(
+        [
+            {"flow": "payments", "paths": ["src/payments/client.ts"], "status": "reviewed"},
+            {"flow": "registration", "paths": ["src/registration/form.ts"], "status": "reviewed"},
+        ],
+        [],
+    )
+    original_body = body
+    body = replace_narrative_section(
+        body,
+        pr.head_sha,
+        report_delivery.narrative_status_lines(
+            "", None, diagram_requested=True, retrying=False, flows=payload["flows"]
+        ),
+    )
+    assert "Payments** · Pending" in body and "Registration** · Pending" in body
+    store.enqueue_review_report(42, payload)
+
+    async def edit(info, comment_id, rewrite):
+        nonlocal body
+        body = rewrite(body)
+        assert (
+            body.split("<!-- mira-narrative:end -->")[1]
+            == original_body.split("<!-- mira-narrative:end -->")[1]
+        )
+        return True
+
+    llm = SimpleNamespace(
+        complete_with_tools=AsyncMock(
+            return_value=json.dumps(
+                {
+                    "summary": "Payments and registration changed.",
+                    "sequence_diagram": "graph LR\nA --> B\n",
+                    "flow_diagrams": [
+                        {
+                            "id": "payments",
+                            "cases": [
+                                {"title": "Confirm payment", "diagram": "graph TD\nA --> B\n"}
+                            ],
+                        },
+                        {
+                            "id": "registration",
+                            "cases": [{"title": "Verify email", "diagram": "graph TD\nD --> E\n"}],
+                        },
+                    ],
+                }
+            )
+        )
+    )
+    await attempt_report_delivery(
+        store,
+        *store.claim_review_report(),
+        SimpleNamespace(edit_audit_comment=AsyncMock(side_effect=edit)),
+        llm,
+    )
+
+    llm.complete_with_tools.assert_awaited_once()
+    request = repr(llm.complete_with_tools.await_args.args[0])
+    assert "payment.canRetry" in request and "private value" not in request
+    assert "<summary>Flow diagram</summary>" in body
+    assert "<summary>Payments · Ready</summary>" in body
+    assert "<summary>Registration · Ready</summary>" in body
+    assert len(body.encode("utf-8")) < 64_000
+    assert store.review_report_summaries([42])[42]["flows"] == [
+        {"id": "payments", "status": "completed"},
+        {"id": "registration", "status": "completed"},
+    ]
+    persisted = AIStore(AppDatabase(str(tmp_path / "mira.db"))).review_report_detail(42)
+    assert persisted["technical_diagram"]
+    assert [flow["cases"][0]["title"] for flow in persisted["flows"]] == [
+        "Confirm payment",
+        "Verify email",
+    ]
+    assert "messages" not in persisted
+
+
+@pytest.mark.asyncio
+async def test_postgres_report_preserves_exact_base_head_pair(tmp_path):
+    import os
+
+    from mira.core.review_reports import audit_comment_marker
+
+    url = os.environ.get("MIRA_TEST_REPORT_POSTGRES_URL")
+    if not url:
+        pytest.skip("MIRA_TEST_REPORT_POSTGRES_URL is required for this integration case")
+    _, pr, payload, body = _setup(tmp_path)
+    store = AIStore(AppDatabase(url), root=tmp_path / "pg")
+    base_1, base_2 = pr.base_sha, "d" * 40
+
+    payload["marker_base_sha"] = base_1
+    store.enqueue_review_report(101, payload)
+    second = {**payload, "marker_base_sha": base_2, "pr": {**payload["pr"], "base_sha": base_2}}
+    store.enqueue_review_report(102, second)
+
+    first = store.claim_review_report()
+    assert first[:2] == (101, 1)
+    assert store.claim_review_report()[:2] == (102, 1)
+    store.recover_review_reports()
+    first = store.claim_review_report()
+    assert first[:2] == (101, 2)
+
+    initial = body.replace(
+        audit_comment_marker(pr.head_sha), audit_comment_marker(pr.head_sha, base_1), 1
+    )
+    other_base = initial.replace(
+        audit_comment_marker(pr.head_sha, base_1), audit_comment_marker(pr.head_sha, base_2), 1
+    )
+
+    async def edit(info, comment_id, rewrite):
+        assert info.base_sha == base_1 and comment_id == payload["comment_id"]
+        assert rewrite(other_base) is None
+        assert "**Narrative:** Ready" in rewrite(initial)
+        return True
+
+    llm = SimpleNamespace(
+        walkthrough=AsyncMock(
+            return_value=json.dumps(
+                {"summary": "Database-backed result.", "sequence_diagram": "graph LR\nA --> B\n"}
+            )
+        )
+    )
+    await attempt_report_delivery(
+        store, *first, SimpleNamespace(edit_audit_comment=AsyncMock(side_effect=edit)), llm
+    )
+    persisted = AIStore(AppDatabase(url), root=tmp_path / "pg")
+    assert persisted.review_report_summaries([101, 102])[101]["status"] == "completed"
+    assert persisted.review_report_detail(101)["base_sha"] == base_1
+    assert persisted.review_report_detail(102)["base_sha"] == base_2
+
+
+@pytest.mark.asyncio
+async def test_only_missing_flow_is_requested_again_and_named_in_comment(tmp_path, monkeypatch):
+    store, pr, payload, body = _setup(tmp_path)
+    monkeypatch.setattr(report_delivery, "_RETRY_SECONDS", (0, 0))
+    payload["flows"] = [{"id": "payments"}, {"id": "registration"}]
+    store.enqueue_review_report(42, payload)
+
+    async def edit(info, comment_id, rewrite):
+        nonlocal body
+        assert info.head_sha == pr.head_sha and comment_id == 86
+        body = rewrite(body)
+        return True
+
+    outputs = [
+        ("payments", "Authorize payment"),
+        ("registration", "Confirm registration"),
+    ]
+    llm = SimpleNamespace(
+        complete_with_tools=AsyncMock(
+            side_effect=[
+                json.dumps(
+                    {
+                        "summary": "Changes overview.",
+                        "sequence_diagram": "graph LR\nA --> B\n",
+                        "flow_diagrams": [
+                            {
+                                "id": flow,
+                                "cases": [{"title": title, "diagram": "graph TD\nB --> C\n"}],
+                            }
+                        ],
+                    }
+                )
+                for flow, title in outputs
+            ]
+        )
+    )
+    provider = SimpleNamespace(edit_audit_comment=AsyncMock(side_effect=edit))
+
+    await attempt_report_delivery(store, *store.claim_review_report(), provider, llm)
+    assert "<summary>Payments · Ready</summary>" in body
+    assert "**Registration** · Retry scheduled" in body
+    assert store.review_report_summaries([42])[42]["history"][0]["flows_missing"] == [
+        "registration"
+    ]
+
+    await attempt_report_delivery(store, *store.claim_review_report(), provider, llm)
+    second_prompt = llm.complete_with_tools.await_args.args[0][-1]["content"]
+    assert '"id": "registration"' in second_prompt
+    assert '"id": "payments"' not in second_prompt
+    assert "<summary>Payments · Ready</summary>" in body
+    assert "<summary>Registration · Ready</summary>" in body
+
+
+def test_long_behavior_diagrams_keep_named_status_and_link_to_full_report(tmp_path):
+    _, pr, _, body = _setup(tmp_path)
+    diagram = "graph TD\n" + "\n".join(f'node{i}["{"x" * 40}"]' for i in range(45))
+    lines = report_delivery.narrative_status_lines(
+        "Overview",
+        "graph LR\nA --> B",
+        diagram_requested=True,
+        retrying=True,
+        flows=[
+            {
+                "id": "payments",
+                "cases": [
+                    {"title": "Confirm a payment", "diagram": diagram},
+                    {"title": "Cancel a payment", "diagram": diagram},
+                ],
+            },
+            {"id": "registration"},
+            {
+                "id": "identity",
+                "cases": [{"title": "Verify identity", "diagram": diagram}],
+            },
+        ],
+        report_url="https://mira.example.com/advisory-jobs/42/report",
+    )
+    updated = replace_narrative_section(body, pr.head_sha, lines)
+    assert "**Payments** · Ready in the full report" in updated
+    assert "**Registration** · Retry scheduled" in updated
+    assert "/advisory-jobs/42/report" in updated
+    assert len(updated.encode("utf-8")) < 64_000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manually_cancel", [False, True])
+async def test_private_historical_delivery_uses_job_pair_and_honors_manual_cancel(
+    tmp_path, manually_cancel
+):
+    store, pr, payload, _ = _setup(tmp_path)
+    db = store.db
+    assert db.enqueue_review_job(
+        owner=pr.owner,
+        repo=pr.repo,
+        pr_number=pr.number,
+        head_sha=pr.head_sha,
+        base_sha=pr.base_sha,
+        pr_url=pr.url,
+        pr_title=pr.title,
+        installation_id=12,
+        is_private=True,
+        snapshot_data=json.dumps(asdict(pr)),
+    )
+    parent = db.claim_next_review_job()
+    db.archive_review_versions(pr.owner, pr.repo, pr.number)
+    assert db.review_historical_delivery_allowed(parent.id)
+    payload["comment_id"] = 86 if manually_cancel else None
+    store.enqueue_review_report(parent.id, payload)
+
+    async def generate(messages):
+        if manually_cancel:
+            assert db.cancel_review_job(parent.id)
+        return json.dumps({"summary": "Ready", "sequence_diagram": "graph TD\nA --> B\n"})
+
+    llm = SimpleNamespace(walkthrough=AsyncMock(side_effect=generate))
+    provider = SimpleNamespace(edit_audit_comment=AsyncMock())
+    await attempt_report_delivery(
+        store,
+        *store.claim_review_report(),
+        provider,
+        llm,
+        can_continue=lambda: store.review_report_delivery_allowed(parent.id, payload),
+    )
+    provider.edit_audit_comment.assert_not_awaited()
+    report = store.review_report_detail(parent.id)
+    if manually_cancel:
+        assert report["status"] == "cancelled" and report["publication"] == "cancelled"
+        assert not db.review_historical_delivery_allowed(parent.id)
+    else:
+        assert report["status"] == "completed" and report["publication"] == "dashboard"
+        assert report["technical_diagram"]
+        assert not store.review_report_delivery_allowed(
+            parent.id, {**payload, "pr": {**payload["pr"], "base_sha": "d" * 40}}
+        )

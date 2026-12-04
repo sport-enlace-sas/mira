@@ -240,6 +240,7 @@ class ReviewConfig(BaseModel):
     # user can invoke `@miracodeai review-rest` to review them.
     max_diff_size: int = 250_000
     exact_coverage: bool = False
+    adaptive_audit: bool = False
     coverage_defaults: dict[str, list[dict[str, str]]] = Field(default_factory=dict)
     related_contracts: dict[str, RelatedReviewContract] = Field(default_factory=dict)
     # Per-file size cap. A single huge file (lockfile, generated SDK, etc.)
@@ -489,6 +490,7 @@ _DEPLOYMENT_ONLY_REVIEW_KEYS = frozenset(
         "ocr_max_rule_groups",
         "queue_workers",
         "exact_coverage",
+        "adaptive_audit",
         "coverage_defaults",
         "related_contracts",
     }
@@ -594,6 +596,10 @@ def load_config(
     if overrides:
         for key, value in overrides.items():
             _set_nested(data, key.split("."), value)
+
+    # Deployment-owned switch for candidate comparisons and gradual promotion.
+    if "MIRA_ADAPTIVE_AUDIT" in os.environ:
+        data.setdefault("review", {})["adaptive_audit"] = os.environ["MIRA_ADAPTIVE_AUDIT"]
 
     # Respect DATABASE_URL env var
     env_db_url = os.environ.get("DATABASE_URL")

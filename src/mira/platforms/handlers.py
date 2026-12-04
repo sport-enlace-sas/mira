@@ -120,6 +120,10 @@ async def run_pr_review(
     snapshot_guard: Callable[[], Awaitable[bool]] | None = None,
     force_full_review: bool = False,
     resume_checkpoints: bool = False,
+    installation_id: int | None = None,
+    historical_delivery_guard: Callable[[], bool] | None = None,
+    private_delivery_guard: Callable[[], bool] | None = None,
+    adaptive_override: bool | None = None,
 ) -> bool:
     """Platform-neutral review core: review a PR/MR and post the result.
 
@@ -131,6 +135,8 @@ async def run_pr_review(
 
     review_started_at = time.monotonic()
     config = load_config()
+    if adaptive_override is not None:
+        config.review.adaptive_audit = adaptive_override
     if force_full_review:
         config.review.full_revalidation_on_synchronize = True
     from mira.ai.runtime import FlowProvider
@@ -138,8 +144,14 @@ async def run_pr_review(
     llm = create_llm(llm_config_for("review", config.llm))
     if isinstance(llm, FlowProvider):
         llm.shared["job_id"] = str(job_id or "")
+        llm.shared["pr_key"] = f"{repo_full}#{number}"
         llm.shared["worker"] = worker
         llm.shared["audit_trace"] = trace
+        llm.shared["adaptive_audit"] = config.review.adaptive_audit
+        if adaptive_override is not None:
+            llm.shared["live_trial"] = "v2" if adaptive_override else "v1"
+        if config.review.adaptive_audit and publish_guard:
+            llm.shared["is_historical"] = lambda: not publish_guard()
         indexing_llm = llm.for_scenario("indexing")
         security_llm = llm.for_scenario("security")
     else:
@@ -156,6 +168,9 @@ async def run_pr_review(
         trace=trace,
         snapshot_guard=snapshot_guard,
         resume_checkpoints=resume_checkpoints,
+        installation_id=installation_id,
+        historical_delivery_guard=historical_delivery_guard,
+        private_delivery_guard=private_delivery_guard,
     )
 
     from mira.dashboard.api import _app_db
@@ -170,7 +185,13 @@ async def run_pr_review(
     repo_record = _app_db.get_repo(owner, repo, platform=platform)
     is_indexed = bool(repo_record and repo_record.status == "ready")
 
-    if not review_tracker.try_start(repo_full, number, pr_title, pr_url):
+    # Different immutable versions can run concurrently while Advisory Jobs keeps their individual traces.
+    track_id = (
+        f"{repo_full}@{pr_info.base_sha}..{pr_info.head_sha}"
+        if config.review.adaptive_audit and pr_info
+        else repo_full
+    )
+    if not review_tracker.try_start(track_id, number, pr_title, pr_url):
         logger.info("Review already in progress for %s, skipping", pr_url)
         return False
 
@@ -181,13 +202,13 @@ async def run_pr_review(
             from mira.exceptions import NonRetriableLLMError
 
             raise NonRetriableLLMError("review_chunks_failed")
-        review_tracker.complete(repo_full, number)
+        review_tracker.complete(track_id, number)
     except (asyncio.CancelledError, ReviewSnapshotChanged):
         await engine.cancel_background_tasks()
-        review_tracker.cancel(repo_full, number)
+        review_tracker.cancel(track_id, number)
         raise
     except Exception as exc:
-        review_tracker.fail(repo_full, number, str(exc))
+        review_tracker.fail(track_id, number, str(exc))
         from mira.outbound_webhooks import REVIEW_FAILED, dispatch_event
 
         if publish_guard is None or publish_guard():

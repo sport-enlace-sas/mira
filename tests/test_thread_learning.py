@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from contextlib import closing
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -12,11 +13,13 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
 from mira.analysis import thread_learning
+from mira.config import MiraConfig
+from mira.core.threads import resolve_verified_threads
 from mira.dashboard import api
-from mira.dashboard.db import AppDatabase, User
+from mira.dashboard.db import THREAD_FEEDBACK_TIMEOUT_SECONDS, AppDatabase, User
 from mira.dashboard.routers import rules
 from mira.index.store import IndexStore
-from mira.models import PRInfo
+from mira.models import BotThreadRecord, PRInfo
 from mira.platforms.github.webhook import dispatch_github_event
 
 SHA = "1" * 40
@@ -281,3 +284,298 @@ async def test_github_queues_human_reply_and_validates_mira_root_and_repo_write(
     parent["pull_request_url"] = "https://api.github.com/repos/acme/commizzion/pulls/8"
     await thread_learning.handle_github_thread_learning(payload, game, "mira")
     verdict.assert_awaited_once()
+
+
+def test_thread_feedback_claim_survives_restart_and_fences_stale_workers(tmp_path, monkeypatch):
+    now = [3000.0]
+    monkeypatch.setattr("mira.dashboard.db.time.time", lambda: now[0])
+    db_path = str(tmp_path / "app.db")
+    first = AppDatabase(db_path)
+    assert first.enqueue_thread_feedback("acme", "gannar", 8, 10, 51, 52)
+    old = first.claim_next_thread_feedback()
+    assert old and old.attempts == 1
+    assert not first.enqueue_thread_feedback("acme", "gannar", 8, 10, 51, 52)
+    restarted = AppDatabase(db_path)
+    assert restarted.claim_next_thread_feedback() is None
+    now[0] += THREAD_FEEDBACK_TIMEOUT_SECONDS + 31
+    current = restarted.claim_next_thread_feedback()
+    assert current and current.attempts == 2
+    assert not first.finish_thread_feedback(old)
+    assert restarted.finish_thread_feedback(current, error="github_503", retry=True)
+    assert restarted.claim_next_thread_feedback() is None
+    assert restarted.list_thread_feedback()[0]["last_error"] == "github_503"
+    now[0] += 31
+    next_claim = restarted.claim_next_thread_feedback()
+    assert next_claim and next_claim.attempts == 3
+    assert restarted.finish_thread_feedback(next_claim)
+    assert restarted.list_thread_feedback()[0]["status"] == "completed"
+
+
+async def test_thread_worker_retries_transport_and_records_semantic_ambiguity_once(
+    index, monkeypatch
+):
+    from mira.platforms.github import webhook
+
+    pr_url = "https://api.github.com/repos/acme/gannar/pulls/8"
+    parent = {
+        "id": 51,
+        "path": PATH,
+        "original_line": 2,
+        "original_commit_id": SHA,
+        "user": {"login": "mira[bot]", "type": "Bot"},
+        "pull_request_url": pr_url,
+    }
+    reply = {
+        "id": 52,
+        "in_reply_to_id": 51,
+        "commit_id": REPLY_SHA,
+        "user": {"login": "author", "type": "User"},
+        "pull_request_url": pr_url,
+    }
+    cfg = MiraConfig()
+    cfg.review.adaptive_audit = True
+    monkeypatch.setattr(webhook, "load_config", lambda: cfg)
+    monkeypatch.setattr(webhook, "_get_app_db", lambda: api._app_db)
+    provider = SimpleNamespace(
+        get_review_comment_data=AsyncMock(
+            side_effect=lambda _, cid: parent if cid == 51 else reply
+        ),
+        get_file_content=AsyncMock(
+            side_effect=[
+                TimeoutError(),
+                "try {\n  return amount\n}",
+                "try {\n  return formatted\n}",
+            ]
+        ),
+    )
+    monkeypatch.setattr(thread_learning, "create_provider", lambda *_: provider)
+    monkeypatch.setattr(thread_learning, "is_command_allowed", AsyncMock(return_value=True))
+    llm = SimpleNamespace(
+        complete=AsyncMock(return_value='{"verdict":"inconclusive","reason":"Falta contexto"}')
+    )
+    monkeypatch.setattr(thread_learning, "create_llm", lambda _: llm)
+    auth = SimpleNamespace(
+        get_bot_identity=AsyncMock(return_value="mira"), get_installation_token=AsyncMock()
+    )
+    payload = {
+        "action": "created",
+        "repository": {"owner": {"login": "acme"}, "name": "gannar"},
+        "pull_request": {"number": 8},
+        "installation": {"id": 10},
+        "comment": reply,
+    }
+    tasks = BackgroundTasks()
+    for _ in range(2):
+        assert (
+            await dispatch_github_event("pull_request_review_comment", payload, auth, "mira", tasks)
+            == "processing"
+        )
+    assert not tasks.tasks
+    db = api._app_db
+    job = db.claim_next_thread_feedback()
+    assert job
+    await thread_learning.process_thread_feedback_job(db, job, auth, "mira")
+    assert db.list_thread_feedback()[0]["status"] == "pending"
+    with closing(IndexStore.open("acme", "gannar")) as store:
+        assert store.list_learned_rules() == []
+        retry_at = db.list_thread_feedback()[0]["next_attempt_at"]
+        monkeypatch.setattr("mira.dashboard.db.time.time", lambda: retry_at + 1)
+        retry = db.claim_next_thread_feedback()
+        assert retry and retry.attempts == 2
+        await thread_learning.process_thread_feedback_job(db, retry, auth, "mira")
+        assert len(store.list_learned_rules("pending")) == 1
+        assert store.list_learned_rules()[0].evidence["verdict"] == "inconclusive"
+        assert db.list_thread_feedback()[0]["status"] == "completed"
+        llm.complete.assert_awaited_once()
+
+
+def test_thread_feedback_recovery_keeps_only_explicit_technical_legacy_failures(index):
+    with closing(IndexStore.open("acme", "gannar")) as store:
+        base = {"pr": 8, "finding_comment_id": 51, "verdict": "inconclusive"}
+        store.record_thread_learnings(
+            [
+                (
+                    "thread:51:52",
+                    "thread_assessment",
+                    "other",
+                    PATH,
+                    "Falla",
+                    {
+                        **base,
+                        "reply_comment_id": 52,
+                        "reason": "No se pudo completar la evaluación basada en código.",
+                    },
+                ),
+                (
+                    "thread:51:53",
+                    "thread_assessment",
+                    "other",
+                    PATH,
+                    "Ambiguo",
+                    {
+                        **base,
+                        "reply_comment_id": 53,
+                        "reason": "Falta contexto",
+                    },
+                ),
+            ]
+        )
+        records = store.list_learned_rules()
+    db = api._app_db
+    assert db.enqueue_thread_feedback("acme", "gannar", 8, 10, 51, 52)
+    thread_learning.recover_legacy_thread_feedback(db)
+    thread_learning.recover_legacy_thread_feedback(db)
+    assert len(db.list_thread_feedback()) == 1
+    job = db.claim_next_thread_feedback()
+    assert job and job.reply_comment_id == 52
+    assert job.recovery_id == next(row.id for row in records if row.rule_text == "Falla")
+
+
+async def test_thread_fixture_distinguishes_validity_and_exact_fix_then_reuses_approval(index):
+    source = "try {\n  return amount\n}"
+    after = "try {\n  return formatAmount(amount)\n}"
+    provider = SimpleNamespace(
+        get_file_content=AsyncMock(
+            side_effect=[source, after, source, after, source, after, after]
+        ),
+        get_all_bot_threads=AsyncMock(
+            return_value=[
+                BotThreadRecord(
+                    "thread-1",
+                    PATH,
+                    2,
+                    anchor().finding,
+                    False,
+                    root_comment_node_id="comment-node-51",
+                )
+            ]
+        ),
+    )
+    anchored = replace(anchor(), finding_node_id="comment-node-51")
+    answers = iter(
+        [
+            {
+                "verdict": "correct",
+                "reason": "El original devuelve amount",
+                "lines": [2],
+                "fix_status": "fixed",
+                "fix_reason": "La línea usa formatAmount",
+                "fix_lines": [2],
+            },
+            {
+                "verdict": "incorrect",
+                "reason": "La línea preserva el importe",
+                "lines": [2],
+                "fix_status": "fixed",
+                "fix_reason": "La línea usa formatAmount",
+                "fix_lines": [2],
+            },
+            {
+                "verdict": "correct",
+                "reason": "El original devuelve amount",
+                "lines": [2],
+                "fix_status": "fixed",
+                "fix_reason": "La línea sigue igual",
+                "fix_lines": [1],
+            },
+        ]
+    )
+    llm = SimpleNamespace(
+        complete=AsyncMock(side_effect=lambda *_, **kwargs: json.dumps(next(answers)))
+    )
+    with closing(IndexStore.open("acme", "gannar")) as store:
+        assert await thread_learning.assess_thread(
+            provider, PR, anchored, store, llm, compare_fix=True
+        )
+        assert await thread_learning.assess_thread(
+            provider, PR, replace(anchored, reply_id=53), store, llm, compare_fix=True
+        )
+        assert await thread_learning.assess_thread(
+            provider, PR, replace(anchored, reply_id=54), store, llm, compare_fix=True
+        )
+        rows = {
+            row.evidence["reply_comment_id"]: row for row in store.list_learned_rules("pending")
+        }
+        assert rows[52].evidence["fix_status"] == "fixed"
+        assert rows[52].evidence["sha"] == SHA and rows[52].evidence["fix_sha"] == REPLY_SHA
+        assert rows[53].evidence["fix_status"] == "not_applicable"
+        assert rows[54].evidence["fix_status"] == "inconclusive"
+        rules.approve_learned_rule("acme", "gannar", rows[52].id, admin())
+    provider.get_file_content.reset_mock()
+    llm.complete.reset_mock()
+    _, _, _, decisions = await resolve_verified_threads(
+        provider,
+        llm,
+        replace(PR, head_sha=REPLY_SHA),
+        "mira",
+        True,
+        allow_resolution=False,
+        adaptive_audit=True,
+    )
+    assert decisions[0].status == "fixed_by_code"
+    provider.get_file_content.assert_not_awaited()
+    llm.complete.assert_not_awaited()
+    different = "3" * 40
+    llm.complete = AsyncMock(return_value='{"results": []}')
+    await resolve_verified_threads(
+        provider,
+        llm,
+        replace(PR, head_sha=different),
+        "mira",
+        True,
+        allow_resolution=False,
+        adaptive_audit=True,
+    )
+    provider.get_file_content.assert_awaited_once_with(
+        replace(PR, head_sha=different), PATH, different
+    )
+    llm.complete.assert_awaited_once()
+
+
+async def test_thread_verification_does_not_resolve_when_pr_sha_advanced(index):
+    provider = SimpleNamespace(
+        get_all_bot_threads=AsyncMock(
+            return_value=[BotThreadRecord("thread-1", PATH, 2, "Finding", False)]
+        ),
+        get_file_content=AsyncMock(return_value="try {\n  return fixed\n}"),
+        get_pr_info=AsyncMock(return_value=replace(PR, head_sha=REPLY_SHA)),
+        resolve_threads=AsyncMock(),
+    )
+    llm = SimpleNamespace(
+        complete=AsyncMock(
+            return_value=json.dumps(
+                {
+                    "results": [
+                        {"id": "thread-1", "status": "fixed_by_code", "evidence": "Code at line 2"},
+                        {"id": "other-thread", "status": "fixed_by_code", "evidence": "Unprompted"},
+                    ]
+                }
+            )
+        )
+    )
+    resolved = await resolve_verified_threads(
+        provider,
+        llm,
+        replace(PR, head_sha=SHA),
+        "mira",
+        False,
+        adaptive_audit=True,
+    )
+    assert resolved[1] == 0
+    provider.resolve_threads.assert_not_awaited()
+    provider.get_file_content.assert_awaited_once_with(replace(PR, head_sha=SHA), PATH, SHA)
+
+
+def test_postgres_thread_feedback_queue_claim_is_atomic_and_idempotent():
+    dsn = os.environ.get("MIRA_THREAD_LEARNING_TEST_POSTGRES_URL")
+    if not dsn:
+        pytest.skip("Dedicated PostgreSQL database is not configured")
+    db = AppDatabase(dsn)
+    owner = f"fixture-{uuid4().hex}"
+    assert db.enqueue_thread_feedback(owner, "gannar", 8, 10, 51, 52)
+    assert not db.enqueue_thread_feedback(owner, "gannar", 8, 10, 51, 52)
+    job = db.claim_next_thread_feedback()
+    assert job and job.owner == owner and job.attempts == 1
+    assert db.claim_next_thread_feedback() is None
+    assert db.finish_thread_feedback(job)
+    assert not db.finish_thread_feedback(job)

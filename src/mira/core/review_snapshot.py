@@ -5,17 +5,20 @@ from __future__ import annotations
 import asyncio
 import base64
 import fnmatch
+import gzip
 import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 import yaml
 
+from mira.core.patch_archive import ArchivedPatch, archive_lock
 from mira.models import PRInfo
 
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
@@ -30,7 +33,7 @@ class ChangedPath:
 
 @dataclass(frozen=True)
 class ReviewSnapshot:
-    diff: str
+    diff: str | ArchivedPatch
     paths: tuple[ChangedPath, ...]
     exclusions: tuple[tuple[str, str], ...]
     merge_base: str
@@ -107,7 +110,11 @@ def parse_name_status(data: bytes) -> tuple[ChangedPath, ...]:
 
 
 async def fetch_review_snapshot(
-    pr: PRInfo, token: str, *, fallback_exclusions: list[dict[str, str]] | None = None
+    pr: PRInfo,
+    token: str | Callable[[], Awaitable[str]],
+    *,
+    fallback_exclusions: list[dict[str, str]] | None = None,
+    archive: bool = False,
 ) -> ReviewSnapshot:
     if (
         not _FULL_SHA.fullmatch(pr.base_sha)
@@ -119,6 +126,45 @@ async def fetch_review_snapshot(
     ):
         raise ValueError("GitHub review requires valid base and head commits")
 
+    if not archive:
+        return await _fetch(
+            pr, await token() if callable(token) else token, fallback_exclusions, None
+        )
+    # The directory name is entirely server-derived; the READY metadata is published last.
+    identity = [
+        pr.owner.casefold(),
+        pr.repo.casefold(),
+        pr.base_sha,
+        pr.head_sha,
+        fallback_exclusions,
+    ]
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    cache = (
+        Path(os.environ.get("MIRA_INDEX_DIR", "./data/indexes"))
+        / "_review_snapshots"
+        / key[:2]
+        / key
+    )
+    cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+    async with archive_lock(cache / "capture.lock"):
+        manifest = cache / "inventory.json"
+        if manifest.is_file():
+            data = json.loads(manifest.read_text())
+            return ReviewSnapshot(
+                ArchivedPatch(cache / "patch.gz", data["size"]),
+                tuple(ChangedPath(**path) for path in data["paths"]),
+                tuple(tuple(rule) for rule in data["exclusions"]),
+                data["merge_base"],
+                data["policy_source"],
+            )
+        return await _fetch(
+            pr, await token() if callable(token) else token, fallback_exclusions, cache
+        )
+
+
+async def _fetch(
+    pr: PRInfo, token: str, fallback_exclusions: list[dict[str, str]] | None, cache: Path | None
+) -> ReviewSnapshot:
     with TemporaryDirectory(prefix="mira-review-objects-") as directory:
         root = Path(directory)
         env = {
@@ -135,7 +181,9 @@ async def fetch_review_snapshot(
             "GIT_CONFIG_VALUE_0": f"Authorization: Basic {credential}",
         }
 
-        async def git(*args: str, authenticated: bool = False, missing_ok: bool = False) -> bytes:
+        async def git(
+            *args: str, authenticated: bool = False, missing_ok: bool = False, output=None
+        ) -> bytes:
             proc = await asyncio.create_subprocess_exec(
                 "git",
                 "-c",
@@ -151,10 +199,13 @@ async def fetch_review_snapshot(
                 stderr=asyncio.subprocess.DEVNULL,
             )
             try:
-                async with asyncio.timeout(180):
+                async with asyncio.timeout(None if output is not None else 180):
                     assert proc.stdout is not None
                     buffer = bytearray()
-                    while block := await proc.stdout.read(64 * 1024):
+                    while block := await asyncio.wait_for(proc.stdout.read(64 * 1024), timeout=180):
+                        if output is not None:
+                            output.write(block)
+                            continue
                         buffer.extend(block)
                         if len(buffer) > 160 * 1024 * 1024:
                             raise ValueError("Git review output exceeds processing budget")
@@ -227,6 +278,24 @@ async def fetch_review_snapshot(
         referenced = {file.path for file in inventory if not classification.exclusion(file)}
         exclude_paths = [f":(exclude,literal){path}" for path in ignored if path not in referenced]
         args = (*diff_args, "--", *exclude_paths) if exclude_paths else diff_args
+        if cache is not None:
+            with gzip.open(cache / "patch.tmp", "wb", compresslevel=1) as stream:
+                await git(*args, output=stream)
+                size = stream.tell()
+            (cache / "patch.tmp").replace(cache / "patch.gz")
+            metadata = {
+                "paths": [asdict(path) for path in inventory],
+                "exclusions": exclusions,
+                "merge_base": base,
+                "policy_source": policy_source,
+                "size": size,
+            }
+            temp = cache / "inventory.tmp"
+            temp.write_text(json.dumps(metadata, ensure_ascii=True))
+            temp.replace(cache / "inventory.json")
+            return ReviewSnapshot(
+                ArchivedPatch(cache / "patch.gz", size), inventory, exclusions, base, policy_source
+            )
         patch = await git(*args)
         return ReviewSnapshot(
             patch.decode("utf-8", errors="replace"), inventory, exclusions, base, policy_source

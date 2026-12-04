@@ -562,6 +562,7 @@ class ReviewResult:
     total_chunks: int = 0
     security_failures: list[ChunkFailure] = field(default_factory=list)
     dependency_failures: list[ChunkFailure] = field(default_factory=list)
+    verification_pending: bool = False
     # Diagnostic trail: per-chunk draft counts and every comment dropped by a
     # filter/critique stage, so a benchmark run can show whether a missed
     # finding was never drafted or drafted-then-dropped. Not posted anywhere.
@@ -602,6 +603,7 @@ class PRInfo:
     state: str = "open"
     merged: bool = False
     draft: bool = False
+    from_fork: bool = False
 
 
 @dataclass
@@ -678,6 +680,7 @@ class BotThreadRecord:
     body: str
     is_resolved: bool
     is_outdated: bool = False
+    root_comment_node_id: str = ""
 
 
 @dataclass

@@ -53,6 +53,7 @@ async def is_command_allowed(
     owner: str,
     repo: str,
     user_id: int | str | None = None,
+    raise_permission_error: bool = False,
 ) -> bool:
     """Whether ``actor`` may run ``command`` on ``owner/repo``.
 
@@ -118,6 +119,8 @@ async def is_command_allowed(
     try:
         permission = await provider.get_repo_permission(owner, repo, actor, user_id=user_id)
     except Exception as exc:  # noqa: BLE001 - authorization must fail closed
+        if raise_permission_error:
+            raise
         logger.warning(
             "Command %s denied for @%s on %s/%s — permission lookup failed: %s",
             command,

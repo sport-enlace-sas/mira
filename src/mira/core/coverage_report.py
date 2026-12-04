@@ -65,6 +65,29 @@ def build_coverage_manifest(pr: PRInfo, payload: dict, *, job_id: int | None = N
             }
         )
         counts[status] += 1
+    related_context = []
+    for item in payload.get("related_context", []):
+        if not item.get("repository"):
+            continue
+        if item.get("kind") == "pending":
+            related_context.append(
+                {
+                    "repository": item["repository"],
+                    "sha": item.get("sha", ""),
+                    "path": "",
+                    "kind": "pending",
+                }
+            )
+        elif item.get("sha") and item.get("path"):
+            reference = {key: item[key] for key in ("repository", "sha", "path")}
+            if item.get("kind") in {"consumer", "test"}:
+                reference["kind"] = item["kind"]
+            if isinstance(item.get("symbol"), str) and item["symbol"]:
+                reference["symbol"] = item["symbol"]
+            if type(item.get("line")) is int and item["line"] > 0:
+                reference["line"] = item["line"]
+            related_context.append(reference)
+    related_pending = sum(item.get("kind") == "pending" for item in related_context)
     report_id = uuid4().hex
     origin = _dashboard_origin()
     return {
@@ -80,17 +103,17 @@ def build_coverage_manifest(pr: PRInfo, payload: dict, *, job_id: int | None = N
         "policy_digest": payload.get("policy_digest"),
         "policy_source": payload.get("policy_source"),
         "inventory_complete": inventory_complete,
-        "complete": inventory_complete and not (counts["pending"] or counts["failed"]),
+        "complete": inventory_complete
+        and not (counts["pending"] or counts["failed"] or related_pending),
         "counts": counts,
         "files": sorted(files, key=lambda row: row["path"]),
         "groups": payload.get("groups") or [],
         "estimate": payload.get("estimate"),
         "metrics": payload.get("metrics"),
-        "related_context": [
-            {key: item[key] for key in ("repository", "sha", "path")}
-            for item in payload.get("related_context", [])
-            if all(item.get(key) for key in ("repository", "sha", "path"))
-        ],
+        "related_context": related_context,
+        "related_pending": related_pending,
+        "verification_pending": bool(payload.get("verification_pending")),
+        "findings": payload.get("findings", []),
         "url": f"{origin}/advisory-jobs/coverage/{report_id}" if origin else "",
     }
 

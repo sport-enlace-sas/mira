@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import math
+import time
+from collections import Counter
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from functools import partial
+from statistics import median
+from types import SimpleNamespace
 
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
+from mira.core.live_trial import configured_trial, job_arms
 from mira.dashboard import api as _api
 from mira.dashboard.api import (
     ActivityEventModel,
@@ -202,13 +209,188 @@ def list_activity(limit: int = 200, repo: str = "", q: str = "") -> ActivityResp
     return ActivityResponse(events=events[:limit], repos=repo_slugs)
 
 
+@router.get("/api/review-trial")
+def live_review_trial(
+    request: Request, trial_id: str | None = None, summary_only: bool = False
+) -> dict:
+    """Read the entire live cohort, including unstarted, cancelled and failed versions."""
+    from mira.ai.api import get_store
+
+    _api._require_admin(request)
+    db = _api._app_db
+    if not trial_id:
+        current = configured_trial()
+        trial_id = current.id if current else None
+    windows = db._rows(
+        "SELECT starts_at,ends_at,repositories FROM mira_live_trials WHERE id=?", (trial_id,)
+    )
+    if not windows:
+        return {"trial": None, "arms": {}, "versions": []}
+    start, end, repositories = windows[0]
+    assigned = dict(
+        db._rows(
+            "SELECT arm,count(*) FROM mira_live_trial_prs WHERE trial_id=? GROUP BY arm",
+            (trial_id,),
+        )
+    )
+    rows = db._rows(
+        "SELECT t.job_id,t.arm,t.event_base,t.event_head,t.received_at,t.app_revision,t.deployment_id,"
+        "j.owner,j.repo,j.pr_number,j.status,j.attempts,j.error,j.audit_duration_ms,j.input_tokens,j.output_tokens,j.historical "
+        "FROM mira_live_trial_jobs t JOIN mira_review_jobs j ON j.id=t.job_id WHERE t.trial_id=? "
+        "AND t.received_at>=? AND t.received_at<? ORDER BY t.received_at,j.id",
+        (trial_id, start, end),
+    )
+    store = get_store(db)
+    versions = []
+    for offset in range(0, len(rows), 200):
+        batch = rows[offset : offset + 200]
+        ids = [row[0] for row in batch]
+        traces = store.review_traces(ids)
+        reports = store.review_report_summaries(ids)
+        for (
+            job_id,
+            arm,
+            base,
+            head,
+            received,
+            revision,
+            deployment,
+            owner,
+            repo,
+            pr,
+            status,
+            attempts,
+            error,
+            duration,
+            inputs,
+            outputs,
+            historical,
+        ) in batch:
+            job = SimpleNamespace(
+                status=status,
+                attempts=attempts,
+                error=error,
+                audit_duration_ms=duration,
+                input_tokens=inputs,
+                output_tokens=outputs,
+            )
+            audit = traces.get(job_id, [])
+            latest = audit[0][0] if audit else None
+            report = reports.get(job_id)
+            totals = _audit_totals(job, audit, _audit_summary(job, latest), report)
+            checks = [
+                t["result"]["published_check_at"]
+                for t, _ in audit
+                if (t.get("result") or {}).get("trial_verified")
+                and t["result"].get("reviewed_base_sha") == base
+                and t["result"].get("reviewed_head_sha") == head
+                and t["result"].get("published_check_at")
+            ]
+            terminal = status in {"completed", "failed", "cancelled", "superseded"}
+            report_status = report["status"] if report else None
+            finished = terminal and (
+                not report or report_status in {"completed", "partial", "failed", "cancelled"}
+            )
+            tokens = (
+                (totals.input_tokens or 0) + (totals.output_tokens or 0)
+                if totals.input_tokens is not None or totals.output_tokens is not None
+                else None
+            )
+            first_started = min((t["created_at"] for t, _ in audit), default=None)
+            finished_at = max(
+                (t["finished_at"] for t, _ in audit if t.get("finished_at")), default=None
+            )
+            for attempt in (report or {}).get("history", []):
+                if attempt.get("finished_at"):
+                    finished_at = max(finished_at or 0, attempt["finished_at"])
+            versions.append(
+                {
+                    "job": job_id,
+                    "repository": f"{owner}/{repo}",
+                    "pr": pr,
+                    "base": base,
+                    "head": head,
+                    "arm": arm,
+                    "app_revision": revision,
+                    "deployment_id": deployment,
+                    "received_at": received,
+                    "state": status,
+                    "historical": bool(historical),
+                    "attempts": attempts,
+                    "workers": sorted(
+                        {t["worker"] for t, _ in audit if t.get("worker") is not None}
+                    ),
+                    "queue_ms": round(1000 * (first_started - received)) if first_started else None,
+                    "waiting_age_ms": round(1000 * (time.time() - received))
+                    if not first_started and not terminal
+                    else None,
+                    "verified_check_ms": round(1000 * (min(checks) - received)) if checks else None,
+                    "total_elapsed_ms": round(1000 * (finished_at - received))
+                    if finished and finished_at
+                    else None,
+                    "tokens_observed": tokens,
+                    "tokens_complete": finished
+                    and tokens is not None
+                    and not totals.tokens_partial,
+                    "report_state": report_status,
+                    "outcome": (latest or {}).get("result") or None,
+                    "error": error or None,
+                }
+            )
+    arms = {}
+    for arm in ("v1", "v2"):
+        sample = [v for v in versions if v["arm"] == arm]
+        arms[arm] = {
+            "assigned_prs": assigned.get(arm, 0),
+            "versions": len(sample),
+            "states": dict(Counter(v["state"] for v in sample)),
+            "time_to_verified_check_ms": _percentiles(
+                [v["verified_check_ms"] for v in sample if v["verified_check_ms"] is not None]
+            ),
+            "total_tokens_per_version": _percentiles(
+                [v["tokens_observed"] for v in sample if v["tokens_complete"]]
+            ),
+            "oldest_pending_historical_ms": max(
+                (
+                    v["waiting_age_ms"]
+                    for v in sample
+                    if v["historical"] and v["waiting_age_ms"] is not None
+                ),
+                default=None,
+            ),
+        }
+    return {
+        "trial": trial_id,
+        "starts_at": start,
+        "ends_at": end,
+        "enrollment_open": start <= time.time() < end,
+        "repositories": json.loads(repositories),
+        "assignment_unit": "pull_request",
+        "arms": arms,
+        **({} if summary_only else {"versions": versions}),
+    }
+
+
+def _percentiles(values: list[int]) -> dict:
+    ordered = sorted(values)
+    return {
+        "measured": len(ordered),
+        "median": median(ordered) if ordered else None,
+        "p90": ordered[math.ceil(0.9 * len(ordered)) - 1] if ordered else None,
+    }
+
+
 @router.get("/api/review-jobs", response_model=list[ReviewJobModel])
 def list_review_jobs(limit: int = 200, prioritize_active: bool = False) -> list[ReviewJobModel]:
     """Durable advisory queue, including SHA state and provider provenance."""
     from mira.ai.api import get_store
 
     jobs = _api._app_db.list_review_jobs(limit, prioritize_active=prioritize_active)
-    traces = get_store(_api._app_db).review_traces([job.id for job in jobs])
+    store = get_store(_api._app_db)
+    job_ids = [job.id for job in jobs]
+    trial_arms = job_arms(_api._app_db, job_ids) if configured_trial() else {}
+    traces = store.review_traces(job_ids)
+    deliveries = store.review_report_summaries([job.id for job in jobs if job.base_sha])
     result = []
     for job in jobs:
         attempts = traces.get(job.id, [])
@@ -216,15 +398,20 @@ def list_review_jobs(limit: int = 200, prioritize_active: bool = False) -> list[
         result.append(
             ReviewJobModel(
                 **job.__dict__,
+                trial_arm=trial_arms.get(job.id),
                 audit_summary=summary,
-                audit_totals=_audit_totals(job, attempts, summary),
+                audit_totals=_audit_totals(job, attempts, summary, deliveries.get(job.id)),
+                report_delivery=deliveries.get(job.id),
             )
         )
     return result
 
 
 def _audit_totals(
-    job: ReviewJobStatus, traces: list[tuple[dict, bool]], summary: ReviewAuditSummary | None
+    job: ReviewJobStatus,
+    traces: list[tuple[dict, bool]],
+    summary: ReviewAuditSummary | None,
+    report_delivery: dict | None = None,
 ) -> ReviewAuditTotals:
     duration_ms = job.audit_duration_ms or None
     input_tokens, output_tokens = job.input_tokens, job.output_tokens
@@ -268,6 +455,15 @@ def _audit_totals(
         )
     )
     has_usage |= duplicate_before_review
+    if report_delivery is not None:
+        report_duration = report_delivery["duration_ms"]
+        if report_duration is not None:
+            duration_ms = (duration_ms or 0) + report_duration
+        for attempt in report_delivery["history"]:
+            has_usage |= attempt.get("input_tokens") is not None
+            tokens_partial |= attempt.get("tokens_partial", False)
+            input_tokens += attempt.get("input_tokens") or 0
+            output_tokens += attempt.get("output_tokens") or 0
     return ReviewAuditTotals(
         duration_ms=duration_ms,
         input_tokens=input_tokens if has_usage else None,
@@ -315,6 +511,17 @@ def review_job_trace(job_id: int) -> dict | None:
     from mira.ai.api import get_store
 
     return get_store(_api._app_db).review_trace(job_id)
+
+
+@router.get("/api/review-jobs/{job_id}/report")
+def review_job_report(job_id: int, response: Response) -> dict:
+    from mira.ai.api import get_store
+
+    report = get_store(_api._app_db).review_report_detail(job_id)
+    if report is None:
+        raise HTTPException(status_code=404, detail="Narrative report not found")
+    response.headers["Cache-Control"] = "private, no-store"
+    return report
 
 
 @router.get("/api/review-coverage/{report_id}")

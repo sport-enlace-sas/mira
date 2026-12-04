@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import time
+from dataclasses import asdict
 from uuid import UUID
 
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field
 
 from mira.config import load_config
+from mira.core.live_trial import admit_pr, configured_trial
 from mira.dashboard import api as dashboard
 from mira.dashboard.api import router
+from mira.models import PRInfo
 from mira.platforms.github.pr_target import (
     PullRequestUnavailable,
     PullTarget,
@@ -57,8 +61,20 @@ async def queue_manual_review(body: ReviewRequest, request: Request) -> dict:
     dashboard._require_admin(request)
     received_at = time.time()
     target = await _resolve(body.url)
+    result = enqueue_resolved_review(target, received_at, reaudit=body.reaudit)
+    dashboard.logger.info(
+        "Manual review requested by dashboard user %s for %s at %s",
+        request.state.user.id,
+        target.url,
+        target.head,
+    )
+    return result
+
+
+def enqueue_resolved_review(target: PullTarget, received_at: float, *, reaudit: bool) -> dict:
     config = load_config()
-    if target.closed or (target.draft and config.review.skip_draft_prs):
+    freeze = config.review.adaptive_audit and config.review.exact_coverage
+    if target.closed or (target.draft and (config.review.skip_draft_prs or freeze)):
         raise HTTPException(409, "La revisión requiere un PR abierto y listo para revisión")
     names = mention_names(dashboard._app_db.get_setting("bot_name") or "miracodeai", None)
     if (
@@ -72,6 +88,36 @@ async def queue_manual_review(body: ReviewRequest, request: Request) -> dict:
         )
     ):
         raise HTTPException(409, "La política de revisión excluye este PR")
+    snapshot = {}
+    trial = configured_trial()
+    if trial and not target.draft:
+        assignment = admit_pr(
+            dashboard._app_db,
+            trial,
+            f"{target.owner}/{target.repo}",
+            target.number,
+            received_at=received_at,
+        )
+        if assignment:
+            freeze = assignment.arm == "v2" and config.review.exact_coverage
+            snapshot.update(trial_assignment=assignment, trial_base=target.base)
+    if freeze:
+        info = PRInfo(
+            target.title,
+            target.description,
+            target.base_ref,
+            target.head,
+            target.url,
+            number=target.number,
+            owner=target.owner,
+            repo=target.repo,
+            head_sha=target.head,
+            base_sha=target.base,
+            author=target.author,
+        )
+        snapshot.update(
+            snapshot_data=json.dumps(asdict(info)), version_time=received_at, base_sha=target.base
+        )
     queued = dashboard._app_db.enqueue_review_job(
         owner=target.owner,
         repo=target.repo,
@@ -83,19 +129,24 @@ async def queue_manual_review(body: ReviewRequest, request: Request) -> dict:
         is_private=target.private,
         authoritative=True,
         manual_since=received_at,
-        reaudit=body.reaudit,
+        reaudit=reaudit,
+        **snapshot,
     )
+    if freeze:
+        dashboard._app_db.observe_review_version(
+            target.owner,
+            target.repo,
+            target.number,
+            head=target.head,
+            base=target.base,
+            eligible=True,
+            checked_at=received_at,
+        )
     if not queued:
         raise HTTPException(
             409,
             "Ya existe una revisión de este SHA o cambió el PR. Actualiza la lista o elige Reauditar.",
         )
-    dashboard.logger.info(
-        "Manual review requested by dashboard user %s for %s at %s",
-        request.state.user.id,
-        target.url,
-        target.head,
-    )
     return {"url": target.url, "head_sha": target.head}
 
 

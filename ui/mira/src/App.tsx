@@ -19,6 +19,7 @@ import { RepoDetailPage } from "@/pages/repo-detail"
 import { RelationshipsPage } from "@/pages/relationships"
 import { ReposPage } from "@/pages/repos"
 import { ReviewCoveragePage } from "@/pages/review-coverage"
+import { ReviewReportPage } from "@/pages/review-report"
 import { ReviewJobsPage } from "@/pages/review-jobs"
 import { SettingsPage } from "@/pages/settings"
 import { AIPage } from "@/pages/ai"
@@ -208,6 +209,7 @@ export function App() {
           <Route path="activity" element={<ActivityPage />} />
           <Route path="advisory-jobs" element={<ReviewJobsPage />} />
           <Route path="advisory-jobs/coverage/:reportId" element={<ReviewCoveragePage />} />
+          <Route path="advisory-jobs/:jobId/report" element={<ReviewReportPage />} />
           <Route path="repos" element={<ReposPage />} />
           <Route path="repos/*" element={<RepoDetailPage />} />
           <Route path="contributors" element={<ContributorsPage />} />

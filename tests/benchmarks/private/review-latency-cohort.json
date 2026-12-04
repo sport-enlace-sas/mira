@@ -1,0 +1,370 @@
+{
+  "schema": 1,
+  "cases": [
+    {
+      "repository": "sport-enlace-sas/gannar-monorepo",
+      "pr": 1326,
+      "base": "8e61effc0f8b9dcbe1ca11e2a561c7e95ad779a3",
+      "head": "5d5a49ad11f028fe4794220cb47114f50ea84441",
+      "base_ref": "dev",
+      "head_at": "2026-12-03T20:05:26Z",
+      "opened_at": "2026-12-03T19:47:54Z",
+      "consumer_heads": {},
+      "human_thread_evidence": [
+        {
+          "kind": "test_gap",
+          "finding_comment": 4790983965,
+          "human_reply": 4791055169
+        },
+        {
+          "kind": "test_gap",
+          "finding_comment": 4790983991,
+          "human_reply": 4791061354
+        },
+        {
+          "kind": "behavior",
+          "finding_comment": 4790984004,
+          "human_reply": 4791061974
+        },
+        {
+          "kind": "test_gap",
+          "finding_comment": 4790984015,
+          "human_reply": 4791062619
+        },
+        {
+          "kind": "behavior",
+          "finding_comment": 4790984093,
+          "human_reply": 4791063222
+        }
+      ],
+      "base_evidence": {
+        "actions_run": 47192166228,
+        "artifact": "quality-plan"
+      }
+    },
+    {
+      "repository": "sport-enlace-sas/gannar-monorepo",
+      "pr": 1322,
+      "base": "f1af5872846707645d33d398c276f50d34ff50ad",
+      "head": "8e61effc0f8b9dcbe1ca11e2a561c7e95ad779a3",
+      "base_ref": "main",
+      "head_at": "2026-12-03T16:36:53Z",
+      "opened_at": "2026-12-03T01:40:38Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/gannar-monorepo",
+      "pr": 1324,
+      "base": "8574343bf6b40ae17c9f0256856b43808daec3eb",
+      "head": "03ab39825a33b67271f7cbe01d6222a56a33cd40",
+      "base_ref": "dev",
+      "head_at": "2026-12-03T17:21:57Z",
+      "opened_at": "2026-12-03T16:31:47Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/gannar-monorepo",
+      "pr": 1319,
+      "base": "e370042a0177dec2ba21a3bc0bb1e39452615b50",
+      "head": "5873ee7298b38a354486ad80211088f530ef9aa7",
+      "base_ref": "dev",
+      "head_at": "2026-12-02T19:26:02Z",
+      "opened_at": "2026-12-02T18:46:55Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/gannar-monorepo",
+      "pr": 1315,
+      "base": "2aafb710d016375ddfe2211a584ef9e0072f1f21",
+      "head": "f3ac2f39c628535ffad127bfbc42047f41d2ce17",
+      "base_ref": "dev",
+      "head_at": "2026-12-02T20:45:05Z",
+      "opened_at": "2026-12-02T17:27:14Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/gannar-monorepo",
+      "pr": 1316,
+      "base": "d4255368413387c8f4758370e0393ac50a0c389a",
+      "head": "860d91d9f80e1a76b1d2018bf2b23fae06f70462",
+      "base_ref": "dev",
+      "head_at": "2026-12-02T17:55:11Z",
+      "opened_at": "2026-12-02T17:55:16Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/gannar-monorepo",
+      "pr": 1304,
+      "base": "3ae137dec1c123873dd7804bfc12a4beac11decd",
+      "head": "9de3f1c3fb160c73750bf46090d6cb3e479c3944",
+      "base_ref": "dev",
+      "head_at": "2026-12-02T00:35:15Z",
+      "opened_at": "2026-12-02T00:05:16Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/gannar-monorepo",
+      "pr": 1303,
+      "base": "be0bf7b0ffae0a858634b4953b55a43f00968b92",
+      "head": "8b70c3e0d61d640250521eec2e206b9a7d74047a",
+      "base_ref": "dev",
+      "head_at": "2026-12-01T23:14:39Z",
+      "opened_at": "2026-12-01T23:14:57Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/gannar-monorepo",
+      "pr": 1296,
+      "base": "d4255368413387c8f4758370e0393ac50a0c389a",
+      "head": "0ce3cb2a0a86b4c0f83911fac6e4d5c5a5aab16a",
+      "base_ref": "dev",
+      "head_at": "2026-12-02T17:09:20Z",
+      "opened_at": "2026-12-01T15:12:29Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/gannar-monorepo",
+      "pr": 1279,
+      "base": "b6bd8357bbcee6e17a57b9c4b0b945e454dc9d60",
+      "head": "75e402f7c8d4811fc280462e4cfd0e89f289b38c",
+      "base_ref": "dev",
+      "head_at": "2026-11-30T14:28:37Z",
+      "opened_at": "2026-11-29T13:59:41Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/gannar-monorepo",
+      "pr": 1263,
+      "base": "f28528b8093a8f91948afc97b4beabb7d6a232be",
+      "head": "0ca093899ea881a35995d2552b8f5be3304b911d",
+      "base_ref": "dev",
+      "head_at": "2026-11-28T00:36:44Z",
+      "opened_at": "2026-11-27T20:03:01Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/gannar-monorepo",
+      "pr": 1249,
+      "base": "32dc086d3976fbb0e2e864080c93b45c81cef9a6",
+      "head": "2f214a3f4b36a60856e547df9c62d94a2c2d8839",
+      "base_ref": "dev",
+      "head_at": "2026-11-27T16:42:33Z",
+      "opened_at": "2026-11-27T03:00:15Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/gannar-monorepo",
+      "pr": 1231,
+      "base": "ea19d01e0b681a2b993144c03e6080da9276eb3d",
+      "head": "0e0f322e8c3f2afe902f7ebd8a01c81f2c474134",
+      "base_ref": "dev",
+      "head_at": "2026-11-25T19:54:56Z",
+      "opened_at": "2026-11-25T19:55:04Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/gannar-monorepo",
+      "pr": 1178,
+      "base": "90beb5e1e300fe895475c031419412f41747641c",
+      "head": "a719ced3bab9fe5d69eada18dfae8c852b931080",
+      "base_ref": "dev",
+      "head_at": "2026-11-20T22:06:55Z",
+      "opened_at": "2026-11-20T16:34:52Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/gannar-monorepo",
+      "pr": 1168,
+      "base": "d7231048cb59e2594db52c5237914a67c7e1d81c",
+      "head": "5c086b224f32fd4863cec656ba4505d19ce15dc0",
+      "base_ref": "main",
+      "head_at": "2026-11-20T22:25:09Z",
+      "opened_at": "2026-11-20T02:07:55Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/libs-backend-commizzion",
+      "pr": 174,
+      "base": "46b2a2a14621851430eb9f4e04dd5061a5d056c9",
+      "head": "2d277d8e5d3da3b6099a152f101c42f38ef930e9",
+      "base_ref": "dev",
+      "head_at": "2026-12-03T18:12:46Z",
+      "opened_at": "2026-11-24T15:57:57Z",
+      "consumer_heads": {
+        "sport-enlace-sas/api-commizzion": "5292f02397c4b064e60ab3c407a83a8c03a7ccb1",
+        "sport-enlace-sas/api-postback-commizzion": "c0b3270a9f6e1fe1bf94e878fe729ff800edcb9b",
+        "sport-enlace-sas/worker-task-commizzion": "e376bcf4062b0d4ee80fb49e6b91b99d5c054a8d"
+      },
+      "bot_thread_evidence": [
+        4785520154,
+        4789834454,
+        4789834466,
+        4789834476,
+        4789834486,
+        4789834502,
+        4789834507,
+        4789834514
+      ]
+    },
+    {
+      "repository": "sport-enlace-sas/libs-backend-commizzion",
+      "pr": 172,
+      "base": "f1270c32664aa0f8b879dceda0af3ae400df608b",
+      "head": "e8c8093f68dc399f7ef59d96b26f2d59b97da251",
+      "base_ref": "dev",
+      "head_at": "2026-11-17T19:46:50Z",
+      "opened_at": "2026-11-17T19:30:16Z",
+      "consumer_heads": {
+        "sport-enlace-sas/api-commizzion": "b8197f08c19639cc7386922db63700bda257305c",
+        "sport-enlace-sas/api-postback-commizzion": "c0b3270a9f6e1fe1bf94e878fe729ff800edcb9b",
+        "sport-enlace-sas/worker-task-commizzion": "c14be46ee7b8ae43bd19f9fd960768536a23e53e"
+      }
+    },
+    {
+      "repository": "sport-enlace-sas/libs-backend-commizzion",
+      "pr": 173,
+      "base": "f9924753cff634ff68d86e3d11443b6b97ae3975",
+      "head": "9c9a603264b869d16142ff038e1c25436156c2ef",
+      "base_ref": "dev",
+      "head_at": "2026-11-19T16:35:03Z",
+      "opened_at": "2026-11-19T13:00:59Z",
+      "consumer_heads": {
+        "sport-enlace-sas/api-commizzion": "b8197f08c19639cc7386922db63700bda257305c",
+        "sport-enlace-sas/api-postback-commizzion": "c0b3270a9f6e1fe1bf94e878fe729ff800edcb9b",
+        "sport-enlace-sas/worker-task-commizzion": "46289d47a42201535231f593fb3ea815005cb5d1"
+      }
+    },
+    {
+      "repository": "sport-enlace-sas/api-commizzion",
+      "pr": 843,
+      "base": "287edf9eeab2336310c0094ac4a1295711aa1a3c",
+      "head": "37d1502cf208012c1a417782b1ec383fdbebd6f5",
+      "base_ref": "dev",
+      "head_at": "2026-12-03T14:57:05Z",
+      "opened_at": "2026-12-03T14:57:58Z",
+      "consumer_heads": {
+        "sport-enlace-sas/libs-backend-commizzion": "d41375de56e91b003ab6d1b85d173efb8b8f573c"
+      }
+    },
+    {
+      "repository": "sport-enlace-sas/api-commizzion",
+      "pr": 839,
+      "base": "67c8e0e9c869fcc809d99b67a0038f7f6c3d6394",
+      "head": "b4d49696deb63f80fad56426b82a3ad3192eaeb0",
+      "base_ref": "dev",
+      "head_at": "2026-12-02T20:03:23Z",
+      "opened_at": "2026-12-02T20:04:33Z",
+      "consumer_heads": {
+        "sport-enlace-sas/libs-backend-commizzion": "d41375de56e91b003ab6d1b85d173efb8b8f573c"
+      }
+    },
+    {
+      "repository": "sport-enlace-sas/api-commizzion",
+      "pr": 831,
+      "base": "35f7408283b3b53468f7c7d16958f862f3b916cc",
+      "head": "a807fdb4f6a0ef66390c8e3b14b210c379a561aa",
+      "base_ref": "dev",
+      "head_at": "2026-11-30T22:37:28Z",
+      "opened_at": "2026-11-30T22:38:05Z",
+      "consumer_heads": {
+        "sport-enlace-sas/libs-backend-commizzion": "d41375de56e91b003ab6d1b85d173efb8b8f573c"
+      }
+    },
+    {
+      "repository": "sport-enlace-sas/api-commizzion",
+      "pr": 827,
+      "base": "6cfbc46b0a99cfb5db3a693d072a0c5426a43cda",
+      "head": "46a064319a41bfb5613ee28fa775ebd4fbfdf9ad",
+      "base_ref": "dev",
+      "head_at": "2026-11-30T16:11:22Z",
+      "opened_at": "2026-11-30T16:12:22Z",
+      "consumer_heads": {
+        "sport-enlace-sas/libs-backend-commizzion": "d41375de56e91b003ab6d1b85d173efb8b8f573c"
+      }
+    },
+    {
+      "repository": "sport-enlace-sas/front-backoffice-commizzion",
+      "pr": 386,
+      "base": "dc0d20e536a2a8d082fa251b5fbc5a7e59bb70f3",
+      "head": "e7228101ede0a3984aec4c991fd146089fc0a51e",
+      "base_ref": "dev",
+      "head_at": "2026-12-03T14:57:07Z",
+      "opened_at": "2026-12-03T14:58:17Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/front-backoffice-commizzion",
+      "pr": 384,
+      "base": "4ffd0a1b846f285566918656a8e3e25db7cb3f40",
+      "head": "b0298c62974917413ba778856ea6790143110190",
+      "base_ref": "dev",
+      "head_at": "2026-12-02T20:03:24Z",
+      "opened_at": "2026-12-02T20:04:47Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/front-backoffice-commizzion",
+      "pr": 380,
+      "base": "13f827542aef3b4e26f23dbff4fc4dbd8b3e54f1",
+      "head": "9371a8d023f95bf6ef7a6e03ff5881659f9b3cdd",
+      "base_ref": "dev",
+      "head_at": "2026-11-30T15:26:11Z",
+      "opened_at": "2026-11-30T15:15:44Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/front-account-commizzion",
+      "pr": 896,
+      "base": "576a529f0016b8dd2357a2eb0b7ad6d470a79f50",
+      "head": "ad7aa31412d6d126f977394d4ed77cae3a31f3dc",
+      "base_ref": "dev",
+      "head_at": "2026-12-03T15:25:52Z",
+      "opened_at": "2026-12-03T15:26:21Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/front-account-commizzion",
+      "pr": 894,
+      "base": "e2d01e750206bf99cf6f3c3deaa9ef7a40d7dbe7",
+      "head": "71b8470d8d5dd74ee929e5ed03a0e9122dafbf02",
+      "base_ref": "dev",
+      "head_at": "2026-12-03T14:57:06Z",
+      "opened_at": "2026-12-03T14:58:19Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/front-account-commizzion",
+      "pr": 892,
+      "base": "f5e19fa6090ef40c7487b903549ec5b0c98f1135",
+      "head": "d20bb01128d6c8192181ce42f74c708fbb315f65",
+      "base_ref": "dev",
+      "head_at": "2026-12-02T22:28:57Z",
+      "opened_at": "2026-12-02T22:29:59Z",
+      "consumer_heads": {}
+    },
+    {
+      "repository": "sport-enlace-sas/api-postback-commizzion",
+      "pr": 50,
+      "base": "3174e1d54b44db98278253d84b3ddbdfc7f6287a",
+      "head": "ce1ce612460e5134704fe6fdd9743e2e99ca2c79",
+      "base_ref": "dev",
+      "head_at": "2026-10-27T19:50:44Z",
+      "opened_at": "2026-10-27T17:47:36Z",
+      "consumer_heads": {
+        "sport-enlace-sas/libs-backend-commizzion": "d41375de56e91b003ab6d1b85d173efb8b8f573c"
+      }
+    },
+    {
+      "repository": "sport-enlace-sas/worker-task-commizzion",
+      "pr": 87,
+      "base": "3056307d4bf526054c2cee5bc85a1d4399dabe1e",
+      "head": "dca2981942b38ad6836df7ce20fa74a0c75179c9",
+      "base_ref": "dev",
+      "head_at": "2026-11-21T01:29:57Z",
+      "opened_at": "2026-11-20T13:25:41Z",
+      "consumer_heads": {
+        "sport-enlace-sas/libs-backend-commizzion": "d41375de56e91b003ab6d1b85d173efb8b8f573c"
+      }
+    }
+  ]
+}

@@ -964,6 +964,8 @@ async def self_critique(
     diff_files: list | None = None,
     audit: list[dict] | None = None,
     held_back: list[ReviewComment] | None = None,
+    strict: bool = False,
+    supporting_evidence: str = "",
 ) -> list[ReviewComment]:
     """Grade each draft comment's evidence and drop the unsupported ones.
 
@@ -1041,6 +1043,7 @@ async def self_critique(
         "inferred. Reserve `plausible` for comments whose claimed behaviour "
         "itself, not merely its impact, depends on code you cannot see.\n\n"
         + rules_block
+        + supporting_evidence
         + "## Draft comments\n\n"
         + "\n".join(draft_lines)
     )
@@ -1059,13 +1062,19 @@ async def self_critique(
         if data is None:
             data = {}
     except Exception as exc:
+        if strict:
+            raise
         logger.warning("Self-critique LLM call failed: %s. Keeping all drafts.", exc)
         return comments
 
     verdicts = data.get("verdicts") or []
     if not isinstance(verdicts, list):
+        if strict:
+            raise ValueError("Missing finding verdicts")
         return comments
     if not verdicts:
+        if strict:
+            raise ValueError("Missing finding verdicts")
         # A reply with no verdicts at all is a critic that did not do its job
         # (unparseable arguments, empty reply), not a grade of every draft as
         # unsupported. Keep the drafts, exactly as a failed critic call does.
@@ -1090,10 +1099,18 @@ async def self_critique(
             continue
         if not 0 <= idx < len(comments):
             continue
+        if strict and (
+            idx in verdict_by_idx
+            or v.get("evidence") not in {"proven", "plausible", "unsupported"}
+            or not str(v.get("reason") or "").strip()
+        ):
+            raise ValueError("Invalid or duplicate finding verdict")
         verdict_by_idx[idx] = v
         if _critique_keep(v, comments[idx]):
             keep_indices.add(idx)
 
+    if strict and len(verdict_by_idx) != len(comments):
+        raise ValueError("A finding lacks verification")
     for i, c in enumerate(comments):
         if i in keep_indices:
             continue

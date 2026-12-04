@@ -178,6 +178,9 @@ async def test_report_projects_measured_batch_usage_and_private_context_metadata
                     "sha": "a" * 40,
                     "path": "api.ts",
                     "excerpt": "private",
+                    "kind": "consumer",
+                    "symbol": "consume_api",
+                    "line": 24,
                 }
             ],
             "files": [
@@ -195,6 +198,39 @@ async def test_report_projects_measured_batch_usage_and_private_context_metadata
     assert result["groups"][0]["inference_ms"] == 65
     assert result["groups"][1]["input_tokens"] is None
     assert result["related_context"] == [
-        {"repository": "org/private", "sha": "a" * 40, "path": "api.ts"}
+        {
+            "repository": "org/private",
+            "sha": "a" * 40,
+            "path": "api.ts",
+            "kind": "consumer",
+            "symbol": "consume_api",
+            "line": 24,
+        }
     ]
     assert result["files"][0]["previous_path"] == "old.py"
+
+
+def test_consumer_pending_remains_auditable_without_disclosing_its_name_in_the_pr():
+    repository = "example/private-consumer"
+    manifest = build_coverage_manifest(
+        _pr(),
+        {
+            "files": [{"path": "src/app.py", "status": "reviewed"}],
+            "related_context": [
+                {
+                    "repository": repository,
+                    "sha": "",
+                    "path": "",
+                    "kind": "pending",
+                    "excerpt": "Internal source example",
+                }
+            ],
+        },
+    )
+    assert manifest["related_context"] == [
+        {"repository": repository, "sha": "", "path": "", "kind": "pending"}
+    ]
+    assert manifest["related_pending"] == 1 and not manifest["complete"]
+    markdown = _render(manifest)
+    assert "Dependent coverage pending" in markdown
+    assert repository not in markdown
