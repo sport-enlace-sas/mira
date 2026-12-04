@@ -80,6 +80,7 @@ EXPECTED_ROUTES = {
     ("/api/repos/{owner:path}/{repo}/rules/{rule_id}", "PUT"),
     ("/api/repos/{owner:path}/{repo}/vulnerabilities", "GET"),
     ("/api/review-jobs", "GET"),
+    ("/api/review-trial", "GET"),
     ("/api/review-jobs/manual", "POST"),
     ("/api/review-jobs/{job_id}/trace", "GET"),
     ("/api/review-jobs/{job_id}/report", "GET"),

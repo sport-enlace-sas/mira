@@ -153,6 +153,11 @@ def admit_pr(
         return Assignment(trial.id, arm, received_at)
 
 
+def assigned_job(db: AppDatabase, job_id: int) -> Assignment | None:
+    rows = db._rows("SELECT trial_id, arm FROM mira_live_trial_jobs WHERE job_id=?", (job_id,))
+    return Assignment(*rows[0], time.time()) if rows else None
+
+
 def job_arms(db: AppDatabase, job_ids: list[int]) -> dict[int, str]:
     if not job_ids:
         return {}

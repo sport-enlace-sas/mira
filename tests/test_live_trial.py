@@ -168,3 +168,75 @@ def test_report_keeps_cancellations_and_background_costs_separate(tmp_path, monk
     cancelled = next(v for v in results["versions"] if v["state"] == "cancelled")
     assert cancelled["tokens_observed"] is None and not cancelled["tokens_complete"]
     assert sum(arm["assigned_prs"] for arm in results["arms"].values()) == 2
+
+
+@pytest.mark.asyncio
+async def test_workers_apply_the_persisted_arm_to_the_engine(tmp_path, monkeypatch):
+    import asyncio
+    import json
+    from dataclasses import asdict
+
+    from mira import providers
+    from mira.ai import runtime
+    from mira.dashboard import api
+    from mira.models import PRInfo
+    from mira.platforms import handlers, server
+
+    db = AppDatabase(str(tmp_path / "workers.db"))
+    monkeypatch.setenv("MIRA_LIVE_TRIAL_ID", "worker-test")
+    monkeypatch.setenv("MIRA_LIVE_TRIAL_REPOS", "org/api")
+    trial = configured_trial()
+    start_trial(db, trial)
+    monkeypatch.setattr(api, "_app_db", db)
+    monkeypatch.setattr(runtime, "current", lambda: None)
+    info_by_url = {}
+    expected = {}
+    for pr in (101, 107):
+        arm = admit_pr(db, trial, "org/api", pr)
+        url = f"https://github.com/org/api/pull/{pr}"
+        info = PRInfo(
+            "t", "", "main", "topic", url, pr, "org", "api", head_sha="a" * 40, base_sha="b" * 40
+        )
+        info_by_url[url] = info
+        expected[pr] = arm.arm == "v2"
+        db.enqueue_review_job(
+            owner="org",
+            repo="api",
+            pr_number=pr,
+            head_sha=info.head_sha,
+            pr_url=url,
+            pr_title="t",
+            installation_id=1,
+            is_private=True,
+            trial_assignment=arm,
+            trial_base=info.base_sha,
+            snapshot_data=json.dumps(asdict(info)) if expected[pr] else "",
+        )
+
+    async def get_info(url):
+        return info_by_url[url]
+
+    monkeypatch.setattr(
+        providers, "create_provider", lambda *_: SimpleNamespace(get_pr_info=get_info)
+    )
+    observed = {}
+    finished = asyncio.Event()
+
+    async def review(_provider, owner, repo, number, *args, **kwargs):
+        observed[number] = kwargs["adaptive_override"]
+        if len(observed) == len(expected):
+            finished.set()
+        return True
+
+    monkeypatch.setattr(handlers, "run_pr_review", review)
+    worker = asyncio.create_task(
+        server._consume_review_jobs(
+            SimpleNamespace(get_installation_token=AsyncMock()), "mira", MiraConfig(), worker=1
+        )
+    )
+    try:
+        await asyncio.wait_for(finished.wait(), timeout=3)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+    assert observed == expected and set(observed.values()) == {True, False}

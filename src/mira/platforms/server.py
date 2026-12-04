@@ -28,7 +28,7 @@ from fastapi.staticfiles import StaticFiles
 
 from mira.ai.audit import ReviewTrace
 from mira.config import MiraConfig, ReviewConfig, load_config
-from mira.core.live_trial import Assignment, configured_trial, job_arms, start_trial
+from mira.core.live_trial import Assignment, assigned_job, configured_trial, start_trial
 from mira.exceptions import ReviewSnapshotChanged
 from mira.models import PRInfo
 from mira.platforms.github.auth import GitHubAppAuth
@@ -325,7 +325,7 @@ async def _run_review_worker(app_auth: GitHubAppAuth, bot_name: str) -> None:
 
     async with get_store(_app_db).session_lock("github-review-queue-supervisor"):
         config = load_config()
-        if (config.review.adaptive_audit or configured_trial()) and config.review.exact_coverage:
+        if config.review.adaptive_audit and config.review.exact_coverage:
             _app_db._enable_review_version_keys()
         recovered = _app_db.recover_interrupted_review_jobs()
         if recovered:
@@ -390,12 +390,14 @@ async def _consume_review_jobs(
                 "github", partial(app_auth.get_installation_token, job.installation_id)
             )
             logger.info("Review worker %s claimed job %s", worker, job.id)
-            arm = job_arms(_app_db, [job.id]).get(job.id) if trial else None
+            frozen = getattr(job, "snapshot_data", "")
+            lookup = trial or config.review.adaptive_audit or (isinstance(frozen, str) and frozen)
+            assignment = assigned_job(_app_db, job.id) if lookup else None
             policy = config.review
             trial_args = {}
-            if arm:
-                policy = policy.model_copy(update={"adaptive_audit": arm == "v2"})
-                trial_args["trial_assignment"] = Assignment(trial.id, arm, time.time())
+            if assignment:
+                policy = policy.model_copy(update={"adaptive_audit": assignment.arm == "v2"})
+                trial_args["trial_assignment"] = assignment
             reviewed = await _run_cancellable_review(
                 _app_db,
                 job,

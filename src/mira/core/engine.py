@@ -979,7 +979,8 @@ class ReviewEngine:
                         "trial_verified": bool(
                             result
                             and not (
-                                result.all_chunks_failed
+                                result.skipped_reason
+                                or result.all_chunks_failed
                                 or result.failed_chunks
                                 or result.security_failures
                                 or result.dependency_failures
