@@ -13,6 +13,8 @@ python scripts/bundle_review_pilot.py --mirrors /tmp/mira-mirrors --output /tmp/
 
 El paquete privado incluye `cohort.json` con los merge bases verificados y `mirrors/` con los objetos de los SHAs fijados. El exportador compara los 30 diffs y sus inventarios con los espejos originales. Empaqueta árboles, objetos modificados y archivos de contexto de los SHAs elegidos. Los repositorios exportados son bare y carecen de remotos y credenciales.
 
+OCR requiere encontrar el merge base con Git. Los paquetes nuevos incluyen los commits necesarios entre el merge base y cada head. Para un paquete anterior, prepara `--ocr-ancestry-only` desde los espejos originales y extrae ese suplemento en la misma carpeta de los inputs. Conserva así las fronteras shallow y el contenido congelado sin traer más archivos.
+
 Transfiere el paquete y su `.sha256` por un canal privado autorizado. En el contenedor, usa un directorio dedicado y valida antes de extraer:
 
 ```sh
@@ -47,6 +49,15 @@ PYTHONPATH=/tmp/mira-baseline/src python "$RUNNER" --cohort "$PILOT/cohort.json"
 ```
 
 Cambia el valor de `PYTHONPATH` para verificar el candidato. Debe mostrar `adaptive_audit_supported: true`. El modo `replay` permite ejecutar un brazo directamente con `--version baseline|candidate` y `--app-revision SHA`.
+
+`ocr-preview` ejecuta la preparación, la vista previa y el plan de reglas corporativo, sin inferencia. Corre la misma consulta con cada `PYTHONPATH` para comprobar las versiones y huellas del plan antes de iniciar el piloto:
+
+```sh
+PYTHONPATH=/tmp/mira-baseline/src python "$RUNNER" --cohort "$PILOT/cohort.json" ocr-preview \
+  --config /app/deploy/inlaze-advisory.yaml --mirrors "$PILOT/mirrors" --pr 1326
+```
+
+El perfil del piloto incluye las huellas del binario, las reglas y el contrato del checkout. Al incorporar OCR a un diagnóstico existente, usa otro directorio de resultados y una etiqueta de entorno nueva. El puntaje requiere que el plan efectivo de OCR coincida en ambos brazos.
 
 `--shared-broker` requiere ejecutarse en el servicio Railway con el almacén gestionado existente. Si hay un trabajo listo para iniciar, el piloto cede un intervalo de sondeo antes de adquirir el lock PostgreSQL nativo. El límite de espera del modelo gobierna la adquisición y deja que la revisión continúe mientras haya capacidad, incluso con trabajos preparando sus entradas. Los pendientes diferidos aparecen en el preflight. Los bloqueos reales de cuota suspenden con código 75 y dejan el motivo en `suspensions/`; el horario de reintento solo aparece cuando el proveedor o el broker lo registra. El mismo comando vuelve a usar los tramos técnicos ya procesados y retoma el informe narrativo pendiente.
 

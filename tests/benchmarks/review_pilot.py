@@ -263,6 +263,21 @@ def _consumer_context_matches(case: dict, run: dict) -> bool:
     return bool(pins) and set(pins).issubset(sources)
 
 
+def _ocr_matches(left: dict, right: dict) -> bool:
+    first, second = left.get("ocr", {}), right.get("ocr", {})
+    if first.get("expected") is False and second.get("expected") is False:
+        return first.get("status") == second.get("status") == "disabled"
+    return (
+        first.get("expected") is True
+        and second.get("expected") is True
+        and first.get("status") == second.get("status") == "used"
+        and all(
+            first.get(field) and first.get(field) == second.get(field)
+            for field in ("version", "from_sha", "plan_digest", "checkout")
+        )
+    )
+
+
 def evaluate(cohort: dict, results: list[dict], mapping: dict, adjudication: dict) -> dict:
     cases = cohort["cases"]
     runs = _pair_runs(cases, results)
@@ -272,7 +287,8 @@ def evaluate(cohort: dict, results: list[dict], mapping: dict, adjudication: dic
         pair = tuple(runs.get((identifier, version)) for version in VERSIONS)
         if all(run is not None and run["status"] == "complete" for run in pair):
             pairs.append(pair)
-    comparable = all(
+    ocr_matches = all(_ocr_matches(first, second) for first, second in pairs)
+    comparable = ocr_matches and all(
         first.get("input_digest")
         and first["input_digest"] == second.get("input_digest")
         and first.get("profile_digest")
@@ -342,6 +358,7 @@ def evaluate(cohort: dict, results: list[dict], mapping: dict, adjudication: dic
 
     gates = {
         "all_pairs_comparable": complete and comparable,
+        "ocr_plan_matches_for_all_pairs": complete and ocr_matches,
         "technical_check_median_at_least_30_percent_faster": reduction(
             "time_to_technical_check_ms"
         ),

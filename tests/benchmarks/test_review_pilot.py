@@ -40,6 +40,7 @@ def example_pair():
             {"path": "payment.ts", "line": 2, "body": "One decision is wrong.", "title": "Decision"}
         ],
         "historical_queue_age_seconds": 47,
+        "ocr": {"expected": False, "status": "disabled"},
     }
     results = [
         {**common, "version": "baseline", "time_to_technical_check_ms": 100, "total_tokens": 100},
@@ -379,6 +380,27 @@ def test_register_review_repositories_marks_root_and_consumers_private(tmp_path,
     for repo in ("library", "consumer"):
         entry = database.get_repo("org", repo)
         assert entry.private is True and entry.status == "ready"
+
+
+def test_ocr_gate_rejects_degraded_or_different_plans():
+    cohort, results, key, adjudication, _ = example_pair()
+    plan = {
+        "expected": True,
+        "status": "used",
+        "version": "ocr 1",
+        "from_sha": "a" * 40,
+        "plan_digest": "plan",
+        "checkout": "frozen-git-ocr-v2",
+    }
+    for result in results:
+        result["ocr"] = dict(plan)
+    assert evaluate(cohort, results, key, adjudication)["eligible_for_rollout"]
+    results[1]["ocr"]["plan_digest"] = "other"
+    assert not evaluate(cohort, results, key, adjudication)["gates"][
+        "ocr_plan_matches_for_all_pairs"
+    ]
+    results[1]["ocr"] = {**plan, "status": "degraded"}
+    assert not evaluate(cohort, results, key, adjudication)["gates"]["all_pairs_comparable"]
 
 
 def test_incomplete_verifier_cannot_count_as_a_fast_technical_result():

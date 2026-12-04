@@ -310,12 +310,23 @@ def local_provider(case: dict, mirrors: Path, entered: float):
             )
             self.refs = {name: {case["base"], case["head"]}}
             self.refs.update({repo: {sha} for repo, sha in case["consumer_heads"].items()})
+            self.ocr_mirror = mirror(mirrors, name)
             self.snapshot = None
             self.digest = None
             self.comments: dict[int, str] = {}
             self.filed = []
             self.check_time = None
             self.check_conclusion = None
+
+        def ocr_merge_base(self):
+            if self.snapshot:
+                return self.snapshot.merge_base
+            return (
+                case.get("merge_base")
+                or git(self.ocr_mirror, "merge-base", case["base"], case["head"])
+                .decode("ascii")
+                .strip()
+            )
 
         async def get_pr_info(self, url):
             if url != self.info.url:
@@ -783,6 +794,10 @@ def register_review_repositories(database, case: dict) -> None:
 
 
 async def replay(args, cohort: dict, shared_database: str | None, work: Path) -> None:
+    from unittest.mock import patch
+
+    from scripts.review_pilot_ocr import CHECKOUT_CONTRACT, FrozenOCRDelegation, evidence
+
     from mira.ai.api import get_store
     from mira.ai.audit import AuditWriter, ReviewTrace
     from mira.ai.runtime import FlowProvider
@@ -821,7 +836,13 @@ async def replay(args, cohort: dict, shared_database: str | None, work: Path) ->
                 "configuration": sha256(config_file),
                 "flows": snapshot,
                 "session_fingerprint": sha256(canonical(sessions)),
-                "ocr": sha256(Path(config.review.ocr_command).read_bytes())
+                "ocr": {
+                    "checkout": CHECKOUT_CONTRACT,
+                    "binary": sha256(Path(config.review.ocr_command).read_bytes()),
+                    "rules": sha256(Path(config.review.ocr_rule_path).read_bytes())
+                    if config.review.ocr_rule_path
+                    else None,
+                }
                 if config.review.ocr_delegation
                 else None,
                 "environment": args.environment_label,
@@ -903,8 +924,16 @@ async def replay(args, cohort: dict, shared_database: str | None, work: Path) ->
                     if hasattr(store, "recover_review_reports"):
                         await asyncio.to_thread(store.recover_review_reports)
                 else:
-                    result = await engine.review_pr(provider.info.url, pr_info=provider.info)
+                    # The engine imports the planner lazily. The override is
+                    # scoped to this replay and delegates all real OCR work.
+                    with patch("mira.ocr_delegation.OpenCodeReviewDelegation", FrozenOCRDelegation):
+                        result = await engine.review_pr(provider.info.url, pr_info=provider.info)
                     technical = technical_result(provider, result, entered_at)
+                    technical["ocr"] = evidence(
+                        getattr(engine, "_ocr_plan", None),
+                        expected=config.review.ocr_delegation,
+                        merge_base=technical["merge_base"],
+                    )
                     if technical["checkpointable"]:
                         publish(checkpoint, {"technical": technical, "comments": provider.comments})
                         ledger.write(
@@ -944,6 +973,11 @@ async def replay(args, cohort: dict, shared_database: str | None, work: Path) ->
 
             if not technical:
                 technical = technical_result(provider, result, entered_at)
+                technical["ocr"] = evidence(
+                    getattr(engine, "_ocr_plan", None),
+                    expected=config.review.ocr_delegation,
+                    merge_base=technical["merge_base"],
+                )
             if shared_store is not None and shared_store.pause is None:
                 quota_steps = any(
                     step.get("cause") == "quota"
@@ -1189,6 +1223,34 @@ def scored_results(output: Path) -> list[dict]:
     return results
 
 
+async def preview_ocr(args, cohort) -> bool:
+    import yaml
+    from scripts.review_pilot_ocr import evidence, planner
+
+    from mira.config import ReviewConfig
+
+    review = ReviewConfig.model_validate(yaml.safe_load(args.config.read_bytes())["review"])
+    valid = True
+    for case in _selected(cohort, args.pr):
+        provider = local_provider(case, args.mirrors, time.monotonic())
+        snapshot = await provider.get_review_snapshot(
+            provider.info, fallback_exclusions=review.coverage_defaults.get(case["repository"])
+        )
+        plan = (
+            await planner(review).prepare(provider, provider.info)
+            if review.ocr_delegation
+            else None
+        )
+        report = evidence(plan, expected=review.ocr_delegation, merge_base=snapshot.merge_base)
+        print(
+            json.dumps(
+                {"case": case_id(case), "head": case["head"], "ocr": report}, ensure_ascii=True
+            )
+        )
+        valid &= report["status"] == ("used" if review.ocr_delegation else "disabled")
+    return valid
+
+
 def main() -> None:
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1196,7 +1258,7 @@ def main() -> None:
         "--cohort", type=Path, default=ROOT / "tests/benchmarks/private/review-latency-cohort.json"
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("freeze", "replay", "paired", "preflight"):
+    for command in ("freeze", "replay", "paired", "preflight", "ocr-preview"):
         options = commands.add_parser(command)
         if command != "preflight":
             options.add_argument("--mirrors", type=Path, required=True)
@@ -1205,6 +1267,9 @@ def main() -> None:
             options.add_argument(
                 "--fetch", action="store_true", help="Fetch missing pinned Git objects using gh"
             )
+            continue
+        if command == "ocr-preview":
+            options.add_argument("--config", type=Path, required=True)
             continue
         if command == "replay":
             options.add_argument("--version", choices=VERSIONS, required=True)
@@ -1249,6 +1314,10 @@ def main() -> None:
         return
     if args.command == "paired":
         run_pairs(args, cohort)
+        return
+    if args.command == "ocr-preview":
+        if not asyncio.run(preview_ocr(args, cohort)):
+            raise SystemExit(1)
         return
     if args.command in {"replay", "preflight"}:
         shared_database = os.environ.pop("DATABASE_URL", None)
