@@ -239,6 +239,38 @@ async def test_worker_retains_old_pair_and_admits_live_base_drift_as_distinct_jo
     assert current.base_sha == BASE_B and db.review_publication_allowed(current.id)
 
 
+async def test_frozen_worker_keeps_review_private_when_github_is_unreachable(tmp_path, monkeypatch):
+    db = AppDatabase(str(tmp_path / "app.db"))
+    assert enqueue(db)
+    job = db.claim_next_review_job()
+    assert job is not None
+    provider = SimpleNamespace(get_pr_info=AsyncMock(side_effect=TimeoutError))
+
+    async def run(
+        *_args,
+        pr_info,
+        publish_guard,
+        snapshot_guard,
+        historical_delivery_guard,
+        private_delivery_guard,
+        **_kwargs,
+    ):
+        assert pr_info.head_sha == HEAD_A and pr_info.base_sha == BASE_A
+        assert await snapshot_guard()
+        assert private_delivery_guard()
+        assert not publish_guard() and not historical_delivery_guard()
+        assert db.cancel_review_job(job.id)
+        assert not await snapshot_guard()
+        assert not private_delivery_guard()
+        return True
+
+    monkeypatch.setattr(handlers, "run_pr_review", run)
+    assert await server._run_cancellable_review(
+        db, job, provider, "mira", policy=ReviewConfig(adaptive_audit=True, exact_coverage=True)
+    )
+    assert db.get_review_job(job.id).error == "cancelled_by_user"
+
+
 def test_postgres_pair_migration_keeps_old_key_until_activation_and_preserves_ids():
     dsn = os.environ.get("MIRA_ADMISSION_TEST_POSTGRES_URL")
     if not dsn:

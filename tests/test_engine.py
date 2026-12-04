@@ -342,6 +342,58 @@ class TestReviewEngine:
         trace.finish("completed")
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("existing_comment", [None, 7])
+    async def test_archived_audit_edits_only_its_existing_comment_or_keeps_the_report_private(
+        self, mock_llm, mock_provider, monkeypatch, existing_comment
+    ):
+        from mira.core.review_reports import audit_comment_marker
+
+        monkeypatch.setattr(engine_mod, "_load_review_lineage", lambda _info, **kwargs: ("", False))
+        mock_provider.find_bot_comment.return_value = existing_comment
+        pr_info = mock_provider.get_pr_info.return_value
+        expected_marker = audit_comment_marker(pr_info.head_sha, pr_info.base_sha)
+        other_marker = audit_comment_marker(pr_info.head_sha, "d" * 40)
+
+        async def edit(pr, comment_id, rewrite, *, expected_author):
+            assert pr.base_sha == pr_info.base_sha and comment_id == existing_comment
+            assert expected_author == "miracodeai"
+            assert rewrite(other_marker + "\n## Audit in progress") is None
+            assert rewrite(expected_marker + "\n### Coverage\nOld complete report") is None
+            body = rewrite(expected_marker + "\n## Audit in progress")
+            assert body.startswith(expected_marker)
+            assert "**Narrative:** Pending" in body
+            return True
+
+        mock_provider.edit_audit_comment = AsyncMock(side_effect=edit)
+        enqueue = MagicMock()
+        store = SimpleNamespace(
+            review_report_summaries=lambda _ids: {}, enqueue_review_report=enqueue
+        )
+        trace = ReviewTrace(SimpleNamespace(submit=MagicMock(), store=store), 42, 1, 1)
+        config = MiraConfig()
+        config.review.adaptive_audit = True
+        engine = ReviewEngine(
+            config=config,
+            llm=mock_llm,
+            provider=mock_provider,
+            trace=trace,
+            installation_id=91,
+            can_publish=lambda: False,
+            historical_delivery_guard=lambda: True,
+            private_delivery_guard=lambda: True,
+        )
+        await engine.review_pr(pr_info.url, pr_info=pr_info)
+
+        mock_provider.post_comment.assert_not_awaited()
+        mock_provider.update_comment.assert_not_awaited()
+        mock_provider.post_review.assert_not_awaited()
+        mock_provider.start_check_run.assert_not_awaited()
+        assert mock_provider.edit_audit_comment.await_count == int(existing_comment is not None)
+        enqueue.assert_called_once()
+        assert enqueue.call_args.args[1]["comment_id"] == existing_comment
+        trace.finish("completed")
+
+    @pytest.mark.asyncio
     async def test_changed_snapshot_closes_progress_without_reviewing_another_sha(
         self,
         mock_llm: LLMProvider,

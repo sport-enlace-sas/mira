@@ -56,11 +56,14 @@ const REPORT_STATUS: Record<string, string> = {
   completed: "Publicado",
   partial: "Publicación parcial",
   failed: "Falló",
+  cancelled: "Cancelado",
   disabled: "Desactivado",
 }
 
 const REPORT_OUTCOME: Record<string, string> = {
   delivered: "Publicado",
+  saved_to_dashboard: "Guardado en Advisory Jobs",
+  cancelled: "Cancelado",
   missing_summary: "Respuesta sin resumen",
   missing_or_invalid_diagram: "Diagrama ausente o inválido",
   missing_flow_diagrams: "Faltan diagramas por flujo",
@@ -445,6 +448,7 @@ function JobCard({
                     <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground">
                       <span>Resumen · {REPORT_STATUS[report.summary_status ?? "pending"]}</span>
                       <span>Diagrama técnico · {REPORT_STATUS[report.diagram_status ?? "pending"]}</span>
+                      {report.publication === "dashboard" && <span>Entrega en Advisory Jobs</span>}
                     </div>
                     {report.flows.length > 0 && (
                       <ul className="mt-2 flex flex-wrap gap-2 text-muted-foreground">

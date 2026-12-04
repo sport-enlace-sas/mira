@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -110,7 +111,7 @@ def parse_name_status(data: bytes) -> tuple[ChangedPath, ...]:
 
 async def fetch_review_snapshot(
     pr: PRInfo,
-    token: str,
+    token: str | Callable[[], Awaitable[str]],
     *,
     fallback_exclusions: list[dict[str, str]] | None = None,
     archive: bool = False,
@@ -126,7 +127,9 @@ async def fetch_review_snapshot(
         raise ValueError("GitHub review requires valid base and head commits")
 
     if not archive:
-        return await _fetch(pr, token, fallback_exclusions, None)
+        return await _fetch(
+            pr, await token() if callable(token) else token, fallback_exclusions, None
+        )
     # The directory name is entirely server-derived; the READY metadata is published last.
     identity = [
         pr.owner.casefold(),
@@ -154,7 +157,9 @@ async def fetch_review_snapshot(
                 data["merge_base"],
                 data["policy_source"],
             )
-        return await _fetch(pr, token, fallback_exclusions, cache)
+        return await _fetch(
+            pr, await token() if callable(token) else token, fallback_exclusions, cache
+        )
 
 
 async def _fetch(

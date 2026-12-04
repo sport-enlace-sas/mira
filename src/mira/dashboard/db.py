@@ -1898,6 +1898,19 @@ class AppDatabase:
             cur.execute(query.replace("?", "%s"), (job_id,))
             return cur.fetchone() is not None
 
+    def review_historical_delivery_allowed(self, job_id: int) -> bool:
+        """An admitted historical snapshot may finish while its job remains owned."""
+        query = (
+            "SELECT 1 FROM mira_review_jobs WHERE id=? AND platform='github' "
+            "AND snapshot_data<>'' AND historical=1 AND status='running'"
+        )
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            return self._sqlite_conn.execute(query, (job_id,)).fetchone() is not None
+        with self._pg_cursor() as cur:
+            cur.execute(query.replace("?", "%s"), (job_id,))
+            return cur.fetchone() is not None
+
     def archive_review_versions(
         self, owner: str, repo: str, number: int, *, head: str = "", base: str = ""
     ) -> None:

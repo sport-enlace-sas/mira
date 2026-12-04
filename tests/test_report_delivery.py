@@ -377,3 +377,55 @@ def test_long_behavior_diagrams_keep_named_status_and_link_to_full_report(tmp_pa
     assert "**Registration** · Retry scheduled" in updated
     assert "/advisory-jobs/42/report" in updated
     assert len(updated.encode("utf-8")) < 64_000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("manually_cancel", [False, True])
+async def test_private_historical_delivery_uses_job_pair_and_honors_manual_cancel(
+    tmp_path, manually_cancel
+):
+    store, pr, payload, _ = _setup(tmp_path)
+    db = store.db
+    assert db.enqueue_review_job(
+        owner=pr.owner,
+        repo=pr.repo,
+        pr_number=pr.number,
+        head_sha=pr.head_sha,
+        base_sha=pr.base_sha,
+        pr_url=pr.url,
+        pr_title=pr.title,
+        installation_id=12,
+        is_private=True,
+        snapshot_data=json.dumps(asdict(pr)),
+    )
+    parent = db.claim_next_review_job()
+    db.archive_review_versions(pr.owner, pr.repo, pr.number)
+    assert db.review_historical_delivery_allowed(parent.id)
+    payload["comment_id"] = 86 if manually_cancel else None
+    store.enqueue_review_report(parent.id, payload)
+
+    async def generate(messages):
+        if manually_cancel:
+            assert db.cancel_review_job(parent.id)
+        return json.dumps({"summary": "Ready", "sequence_diagram": "graph TD\nA --> B\n"})
+
+    llm = SimpleNamespace(walkthrough=AsyncMock(side_effect=generate))
+    provider = SimpleNamespace(edit_audit_comment=AsyncMock())
+    await attempt_report_delivery(
+        store,
+        *store.claim_review_report(),
+        provider,
+        llm,
+        can_continue=lambda: store.review_report_delivery_allowed(parent.id, payload),
+    )
+    provider.edit_audit_comment.assert_not_awaited()
+    report = store.review_report_detail(parent.id)
+    if manually_cancel:
+        assert report["status"] == "cancelled" and report["publication"] == "cancelled"
+        assert not db.review_historical_delivery_allowed(parent.id)
+    else:
+        assert report["status"] == "completed" and report["publication"] == "dashboard"
+        assert report["technical_diagram"]
+        assert not store.review_report_delivery_allowed(
+            parent.id, {**payload, "pr": {**payload["pr"], "base_sha": "d" * 40}}
+        )

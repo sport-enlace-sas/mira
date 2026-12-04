@@ -211,7 +211,7 @@ def list_review_jobs(limit: int = 200, prioritize_active: bool = False) -> list[
     store = get_store(_api._app_db)
     job_ids = [job.id for job in jobs]
     traces = store.review_traces(job_ids)
-    deliveries = store.review_report_summaries(job_ids)
+    deliveries = store.review_report_summaries([job.id for job in jobs if job.base_sha])
     result = []
     for job in jobs:
         attempts = traces.get(job.id, [])

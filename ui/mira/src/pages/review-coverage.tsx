@@ -22,6 +22,8 @@ interface ReviewMeasurement {
   calls_with_usage?: number
   input_tokens?: number | null
   output_tokens?: number | null
+  session_wait_ms?: number | null
+  inference_ms?: number | null
   observed_queue_ms?: number
   analysis_duration_ms?: number
   worker?: number | null
@@ -36,6 +38,7 @@ interface CoverageGroup extends ReviewMeasurement {
   duration_ms?: number
   estimated_input_tokens?: number
   findings?: number
+  blocks?: { path: string; ranges: [number, number, number, number][] }[]
   reason?: string
 }
 
@@ -86,6 +89,11 @@ const LABELS: Record<CoverageStatus, string> = {
   ignored: "Archivos ignorados",
   pending: "Archivos pendientes",
   failed: "Archivos con fallos",
+}
+
+function linesLabel(start: number, count: number) {
+  if (count === 0) return "sin líneas"
+  return count === 1 ? String(start) : `${start}–${start + count - 1}`
 }
 
 function Usage({ measurement }: { measurement: ReviewMeasurement }) {
@@ -177,6 +185,25 @@ export function ReviewCoveragePage() {
                     )}
                     {group.findings != null && <span>{group.findings} hallazgos</span>}
                     {group.reason && <span className="text-muted-foreground">{group.reason}</span>}
+                    {group.session_wait_ms != null && <span>Espera de IA {formatDuration(group.session_wait_ms)}</span>}
+                    {group.inference_ms != null && <span>Inferencia {formatDuration(group.inference_ms)}</span>}
+                    {!!group.blocks?.length && (
+                      <details className="basis-full rounded border px-3 py-2">
+                        <summary className="cursor-pointer">Archivos y líneas de este lote ({group.blocks.length})</summary>
+                        <ul className="mt-2 space-y-2">
+                          {group.blocks.map((block) => (
+                            <li key={block.path}>
+                              <code className="break-all text-xs">{block.path}</code>
+                              {block.ranges.map(([oldLine, oldCount, newLine, newCount], offset) => (
+                                <div key={offset} className="text-xs text-muted-foreground">
+                                  Base {linesLabel(oldLine, oldCount)} · cambio {linesLabel(newLine, newCount)}
+                                </div>
+                              ))}
+                            </li>
+                          ))}
+                        </ul>
+                      </details>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -184,7 +211,7 @@ export function ReviewCoveragePage() {
           )}
           {manifest.related_context?.length > 0 && (
             <details className="rounded-lg border bg-card p-3">
-              <summary className="cursor-pointer font-medium">Contexto de otros repositorios ({manifest.related_context.length})</summary>
+              <summary className="cursor-pointer font-medium">Consumidores y pruebas consultados ({manifest.related_context.length})</summary>
               <ul className="mt-2 divide-y text-sm">
                 {manifest.related_context.map((reference) => {
                   const source = manifest.platform === "github" ? relatedSourceUrl(reference) : null

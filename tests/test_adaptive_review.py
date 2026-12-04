@@ -272,3 +272,48 @@ class Payout {
     assert (symbol, line) == ("LoggerService", 5)
     assert "3: " in excerpt and "this.log.info" in excerpt
     assert rank[0] > 2
+
+
+@pytest.mark.asyncio
+async def test_cached_frozen_patch_is_available_without_github_token(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from mira.models import PRInfo
+    from mira.providers.github import GitHubProvider
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    pr = PRInfo(
+        "PR",
+        "",
+        "main",
+        "feature",
+        "https://github.com/acme/lib/pull/2",
+        2,
+        "acme",
+        "lib",
+        "a" * 40,
+        "b" * 40,
+    )
+    identity = [pr.owner, pr.repo, pr.base_sha, pr.head_sha, None]
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    cache = tmp_path / "_review_snapshots" / key[:2] / key
+    cache.mkdir(parents=True)
+    raw = "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old\n+new\n"
+    with gzip.open(cache / "patch.gz", "wt") as patch:
+        patch.write(raw)
+    (cache / "inventory.json").write_text(
+        json.dumps(
+            {
+                "size": len(raw),
+                "paths": [{"path": "a.ts"}],
+                "exclusions": [],
+                "merge_base": pr.base_sha,
+                "policy_source": "repository",
+            }
+        )
+    )
+    token = AsyncMock(side_effect=TimeoutError)
+    snapshot = await GitHubProvider(token).get_review_snapshot(pr, archive=True)
+    assert [entry.path for entry in snapshot.paths] == ["a.ts"]
+    assert parse_diff(snapshot.diff) == parse_diff(raw)
+    token.assert_not_awaited()

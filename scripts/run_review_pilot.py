@@ -644,13 +644,23 @@ def technical_result(provider, result, entered_at):
         eligible = {file.path for file in captured.paths if not captured.exclusion(file)} - binary
     expected_paths = {file.path for file in captured.paths} if captured else set()
     usable = result is not None and not result.all_chunks_failed and provider.check_time is not None
+    verified = bool(
+        usable
+        and not (
+            result.failed_chunks
+            or result.security_failures
+            or result.dependency_failures
+            or getattr(result, "verification_pending", False)
+            or manifest.get("related_pending")
+        )
+        and manifest.get("complete") is True
+    )
     return {
         "has_result": usable,
-        "checkpointable": usable
-        and not (result.failed_chunks or result.security_failures or result.dependency_failures),
+        "checkpointable": verified,
         "input_digest": provider.digest,
         "effective_check": provider.check_conclusion,
-        "technical_check_at": entered_at + provider.check_time / 1000 if usable else None,
+        "technical_check_at": entered_at + provider.check_time / 1000 if verified else None,
         "check_attempt_duration_ms": provider.check_time,
         "comments": [
             {key: getattr(comment, key) for key in ("path", "line", "body", "title")}
@@ -878,7 +888,7 @@ async def replay(args, cohort: dict, shared_database: str | None, work: Path) ->
                 llm=llm,
                 provider=provider,
                 trace=trace,
-                installation_id=1,
+                **({"installation_id": 1} if args.version == "candidate" else {}),
                 indexing_llm=llm.for_scenario("indexing"),
                 security_llm=llm.for_scenario("security"),
                 resume_checkpoints=True,
@@ -964,7 +974,7 @@ async def replay(args, cohort: dict, shared_database: str | None, work: Path) ->
                 if main_total is not None and narrative_tokens is not None
                 else None
             )
-            finished = bool(technical["has_result"] and error is None)
+            finished = bool(technical.get("checkpointable") and error is None)
             status = "complete" if finished else "incomplete"
             telemetry = {
                 "entered_at": entered_at,

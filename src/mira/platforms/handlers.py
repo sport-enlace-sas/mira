@@ -121,6 +121,8 @@ async def run_pr_review(
     force_full_review: bool = False,
     resume_checkpoints: bool = False,
     installation_id: int | None = None,
+    historical_delivery_guard: Callable[[], bool] | None = None,
+    private_delivery_guard: Callable[[], bool] | None = None,
 ) -> bool:
     """Platform-neutral review core: review a PR/MR and post the result.
 
@@ -162,6 +164,8 @@ async def run_pr_review(
         snapshot_guard=snapshot_guard,
         resume_checkpoints=resume_checkpoints,
         installation_id=installation_id,
+        historical_delivery_guard=historical_delivery_guard,
+        private_delivery_guard=private_delivery_guard,
     )
 
     from mira.dashboard.api import _app_db

@@ -236,6 +236,7 @@ class GitHubProvider(BaseProvider):
             gh_repo = gh.get_repo(f"{owner}/{repo}")
             pr = gh_repo.get_pull(number)
             user = pr.user
+            head_repository = getattr(getattr(pr.head, "repo", None), "full_name", None)
             return PRInfo(
                 title=pr.title or "",
                 description=pr.body or "",
@@ -252,6 +253,8 @@ class GitHubProvider(BaseProvider):
                 state=pr.state,
                 merged=bool(pr.merged),
                 draft=bool(pr.draft),
+                from_fork=isinstance(head_repository, str)
+                and head_repository.casefold() != f"{owner}/{repo}".casefold(),
             )
 
         try:
@@ -325,7 +328,7 @@ class GitHubProvider(BaseProvider):
 
         return await fetch_review_snapshot(
             pr_info,
-            await self._resolve_token(),
+            self._resolve_token,
             fallback_exclusions=fallback_exclusions,
             **({"archive": True} if archive else {}),
         )
@@ -827,6 +830,8 @@ class GitHubProvider(BaseProvider):
         pr_info: PRInfo,
         comment_id: int,
         rewrite: Callable[[str], str | None],
+        *,
+        expected_author: str = "",
     ) -> bool:
         """Replace a section in an exact issue comment, when its marker matches."""
         token = await self._resolve_token()
@@ -837,8 +842,21 @@ class GitHubProvider(BaseProvider):
             repo = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}")
             issue = repo.get_issue(pr_info.number)
             comment = issue.get_comment(comment_id)
-            if comment.issue_url != issue.url:
+            if (
+                issue.number != pr_info.number
+                or comment.id != comment_id
+                or comment.issue_url != issue.url
+            ):
                 return False
+            if expected_author:
+                author = comment.user
+                if (
+                    author is None
+                    or author.type != "Bot"
+                    or author.login.casefold().removesuffix("[bot]")
+                    != expected_author.casefold().removesuffix("[bot]")
+                ):
+                    return False
             body = comment.body or ""
             updated = rewrite(body)
             if updated is None:

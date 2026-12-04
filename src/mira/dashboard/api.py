@@ -287,6 +287,7 @@ class ReviewReportDelivery(BaseModel):
     duration_ms: int | None = None
     summary_status: str | None = None
     diagram_status: str | None = None
+    publication: str | None = None
     history: list[ReviewReportAttempt] = Field(default_factory=list)
     flows: list[ReviewReportFlow] = Field(default_factory=list)
     next_attempt_at: float | None = None

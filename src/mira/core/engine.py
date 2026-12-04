@@ -654,6 +654,8 @@ class ReviewEngine:
         snapshot_guard: Callable[[], Awaitable[bool]] | None = None,
         resume_checkpoints: bool = False,
         installation_id: int | None = None,
+        historical_delivery_guard: Callable[[], bool] | None = None,
+        private_delivery_guard: Callable[[], bool] | None = None,
     ) -> None:
         self.config = config
         self.llm = llm
@@ -666,6 +668,9 @@ class ReviewEngine:
         self._snapshot_guard = snapshot_guard
         self._resume_checkpoints = resume_checkpoints
         self._installation_id = installation_id
+        self._historical_delivery_allowed = historical_delivery_guard or (lambda: False)
+        self._private_delivery_allowed = private_delivery_guard or (lambda: False)
+        self._version_delivery_guarded = private_delivery_guard is not None
         self._defer_narrative = False
         self._deferred_walkthrough: Callable[[], list[dict[str, str]]] | None = None
         self._technical_check_recorded = False
@@ -721,6 +726,26 @@ class ReviewEngine:
     async def _track_stage(self, stage: str, work: Awaitable[_T]) -> _T:
         return await self.trace.track(stage, work) if self.trace else await work
 
+    async def _finalize_historical_comment(
+        self, pr_info: PRInfo, comment_id: int, marker: str, markdown: str
+    ) -> bool:
+        edit = getattr(self.provider, "edit_audit_comment", None)
+        if not callable(edit) or not self._historical_delivery_allowed():
+            return False
+
+        def rewrite(body: str) -> str | None:
+            if (
+                not self._historical_delivery_allowed()
+                or body.partition("\n")[0] != marker
+                or "\n### Coverage\n" in body
+            ):
+                return None
+            return markdown
+
+        return bool(
+            await edit(pr_info, comment_id, rewrite, expected_author=self.bot_name or "miracodeai")
+        )
+
     async def _finalize_placeholder(
         self,
         pr_info: PRInfo,
@@ -735,7 +760,11 @@ class ReviewEngine:
         Keeps the PR from sitting on "Reviewing this PR…" when no walkthrough
         can be shown. Best effort: a failure here is only logged.
         """
-        if not self.provider or (not cancelled and not self._can_publish()):
+        if not self.provider:
+            return
+        can_publish = self._can_publish()
+        finalize_history = self._defer_narrative and self._historical_delivery_allowed()
+        if not can_publish and not finalize_history and (self._defer_narrative or not cancelled):
             return
         if self.trace:
             if cancelled:
@@ -747,8 +776,11 @@ class ReviewEngine:
         else:
             markdown = f"{marker}\n## Mira PR Walkthrough\n\n{reason}\n"
         try:
-            await self.provider.update_comment(pr_info, comment_id, markdown)
-            self._published_walkthrough_id = comment_id
+            if self._can_publish() or (cancelled and not self._defer_narrative):
+                await self.provider.update_comment(pr_info, comment_id, markdown)
+                self._published_walkthrough_id = comment_id
+            elif await self._finalize_historical_comment(pr_info, comment_id, marker, markdown):
+                self._published_walkthrough_id = comment_id
         except Exception as exc:
             logger.warning("Failed to finalize walkthrough placeholder: %s", exc)
 
@@ -943,10 +975,16 @@ class ReviewEngine:
                 "findings_count": len(result.comments) if result is not None else None,
                 "report_url": report_url,
                 "report_kind": report_kind,
-                "technical_duration_ms": self._technical_duration_ms,
-                "related_pending": result.coverage_manifest.get("related_pending", 0)
-                if result is not None and result.coverage_manifest
-                else 0,
+                **(
+                    {"technical_duration_ms": self._technical_duration_ms}
+                    if self._technical_duration_ms is not None
+                    else {}
+                ),
+                **(
+                    {"related_pending": result.coverage_manifest.get("related_pending", 0)}
+                    if result is not None and result.coverage_manifest
+                    else {}
+                ),
                 **(
                     {"coverage_manifest_id": result.coverage_manifest.get("id")}
                     if result is not None and result.coverage_manifest
@@ -1164,16 +1202,18 @@ class ReviewEngine:
             )
         else:
             previous_reviewed_sha, current_sha_already_recorded = _load_review_lineage(pr_info)
-        if self._defer_narrative and self.trace is not None and not current_sha_already_recorded:
+        prior_delivery_exists = False
+        if self._defer_narrative and self.trace is not None:
             prior_deliveries = await _asyncio.to_thread(
                 self.trace.writer.store.review_report_summaries, [self.trace.job_id]
             )
             prior = prior_deliveries.get(self.trace.job_id)
-            current_sha_already_recorded = bool(
+            prior_delivery_exists = bool(
                 prior
                 and prior.get("base_sha") == pr_info.base_sha
                 and prior.get("head_sha") == pr_info.head_sha
             )
+            current_sha_already_recorded |= prior_delivery_exists
 
         placeholder_id: int | None = None
         if not self.dry_run:
@@ -1640,7 +1680,12 @@ class ReviewEngine:
             status = self._check_status_key(pr_info, result)
             # A check already opened by this attempt belongs to this immutable
             # SHA, even when a synchronize event archived it during analysis.
-            await self._finish_check(pr_info, run_id, status, result)
+            check_allowed = (
+                not self._version_delivery_guarded
+                or self._can_publish()
+                or self._historical_delivery_allowed()
+            )
+            await self._finish_check(pr_info, run_id if check_allowed else None, status, result)
             self._technical_check_recorded = True
 
         overlaps: list[OverlapFinding] = []
@@ -1661,11 +1706,16 @@ class ReviewEngine:
         # Finalize one high-signal report per SHA. Inline findings stay native
         # GitHub/GitLab comments; evolution and impact are compact sections in
         # this same immutable audit comment instead of two diff-like companions.
+        finalize_history = (
+            self._defer_narrative
+            and bool(marker_base_sha)
+            and self._historical_delivery_allowed()
+            and not prior_delivery_exists
+        )
         if (
             not self.dry_run
-            and self._can_publish()
             and compact_walkthrough is not None
-            and not current_sha_already_recorded
+            and (finalize_history or (self._can_publish() and not current_sha_already_recorded))
         ):
             decided_ids = {decision.thread_id for decision in thread_decisions}
             unverifiable_threads = [
@@ -1771,15 +1821,20 @@ class ReviewEngine:
                     marker_base_sha=marker_base_sha,
                 )
                 comment_id = placeholder_id
-                if comment_id is None:
+                if comment_id is None and (self._can_publish() or finalize_history):
                     comment_id = await self.provider.find_bot_comment(pr_info, walkthrough_marker)
-                if comment_id is not None:
-                    await self.provider.update_comment(pr_info, comment_id, markdown)
+                if self._can_publish() and not current_sha_already_recorded:
+                    if comment_id is not None:
+                        await self.provider.update_comment(pr_info, comment_id, markdown)
+                        self._published_walkthrough_id = comment_id
+                    else:
+                        posted_id = await self.provider.post_comment(pr_info, markdown)
+                        if isinstance(posted_id, int):
+                            self._published_walkthrough_id = posted_id
+                elif isinstance(comment_id, int) and await self._finalize_historical_comment(
+                    pr_info, comment_id, walkthrough_marker, markdown
+                ):
                     self._published_walkthrough_id = comment_id
-                else:
-                    posted_id = await self.provider.post_comment(pr_info, markdown)
-                    if isinstance(posted_id, int):
-                        self._published_walkthrough_id = posted_id
             except Exception as exc:
                 logger.warning("Failed to publish compact audit report: %s", exc)
                 if placeholder_id is not None:
@@ -1804,9 +1859,11 @@ class ReviewEngine:
                 )
             if (
                 self._deferred_walkthrough is not None
-                and self._published_walkthrough_id is not None
-                and self._can_publish()
-                and not current_sha_already_recorded
+                and not prior_delivery_exists
+                and (
+                    (self._can_publish() and not current_sha_already_recorded)
+                    or self._private_delivery_allowed()
+                )
             ):
                 from mira.core.review_reports import (
                     narrative_status_lines,
@@ -1834,6 +1891,7 @@ class ReviewEngine:
                             },
                             "installation_id": self._installation_id,
                             "comment_id": self._published_walkthrough_id,
+                            "bot_name": self.bot_name or "miracodeai",
                             "marker_base_sha": marker_base_sha,
                             "flows": narrative_flows,
                             "patch_archive": str(archive.path)
@@ -1851,25 +1909,30 @@ class ReviewEngine:
                 except Exception as exc:
                     logger.warning("Unable to schedule audit report: %s", type(exc).__name__)
                     edit = getattr(self.provider, "edit_audit_comment", None)
-                    if edit is not None:
+                    if edit is not None and self._published_walkthrough_id is not None:
                         with contextlib.suppress(Exception):
                             await edit(
                                 pr_info,
                                 self._published_walkthrough_id,
-                                lambda body: replace_narrative_section(
-                                    body,
-                                    pr_info.head_sha,
-                                    narrative_status_lines(
-                                        "",
-                                        None,
-                                        diagram_requested=self.config.review.walkthrough_sequence_diagram,
-                                        retrying=False,
-                                        failed=True,
-                                        flows=narrative_flows,
-                                        report_url=narrative_url,
-                                    ),
-                                    base_sha=marker_base_sha,
+                                lambda body: (
+                                    replace_narrative_section(
+                                        body,
+                                        pr_info.head_sha,
+                                        narrative_status_lines(
+                                            "",
+                                            None,
+                                            diagram_requested=self.config.review.walkthrough_sequence_diagram,
+                                            retrying=False,
+                                            failed=True,
+                                            flows=narrative_flows,
+                                            report_url=narrative_url,
+                                        ),
+                                        base_sha=marker_base_sha,
+                                    )
+                                    if self._can_publish() or self._historical_delivery_allowed()
+                                    else None
                                 ),
+                                expected_author=self.bot_name or "miracodeai",
                             )
 
         try:
@@ -2460,15 +2523,15 @@ class ReviewEngine:
             self._track_stage("indexing", _prepare_context()),
             self._track_stage("ingestion", _fetch_file_history()),
         )
-        scoped_context: dict[tuple[str, tuple[str, ...]], _asyncio.Task[str]] = {}
+        scoped_context: dict[str | int, _asyncio.Task[str]] = {}
         scope_by_domain: dict[str, list[FileDiff]] = {}
         if snapshot is not None:
             for file in filtered:
                 scope_by_domain.setdefault(inventory[file.path]["flow"], []).append(file)
 
-        async def context_for_group(group: str, chunk: ReviewChunk) -> str:
+        async def context_for_group(idx: int, group: str, chunk: ReviewChunk) -> str:
             scope = chunk.files if self.config.review.adaptive_audit else scope_by_domain[group]
-            key = (group, tuple(file.path for file in scope))
+            key = idx if self.config.review.adaptive_audit else group
             task = scoped_context.get(key)
             if task is None:
                 task = _asyncio.create_task(_build_context(scope))
@@ -2476,17 +2539,38 @@ class ReviewEngine:
                 scoped_context[key] = task
             context = await task
             group_symbols = set(exported_symbols(scope)) if contract_symbols else set()
-            notes = [
-                f"Verified dependency {related.repository}@{related.sha}: {related.path}\n"
-                f"{related.excerpt}"
-                for related in related_contexts
-                if related.kind != "pending"
+            references = [
+                r
+                for r in related_contexts
+                if r.kind != "pending"
                 and (
-                    related.symbol in group_symbols
-                    if related.symbol
-                    else domain_for_path(related.path) in {"shared", group}
+                    r.symbol in group_symbols
+                    if r.symbol
+                    else domain_for_path(r.path) in {"shared", group}
                 )
             ]
+            # Keep every inspected reference in the immutable manifest. Give scarce
+            # model context to actual call sites before package-level declarations.
+            if self.config.review.adaptive_audit:
+                references.sort(key=lambda item: {"consumer": 0, "test": 1}.get(item.kind, 2))
+            remaining = (
+                max(128, self.config.review.context_token_budget // 2)
+                if self.config.review.adaptive_audit
+                else None
+            )
+            notes = []
+            for ref in references:
+                note = (
+                    f"Verified {ref.kind} {ref.repository}@{ref.sha}: {ref.path}:{ref.line} {ref.symbol}\n{ref.excerpt}"
+                    if ref.line
+                    else f"Verified dependency {ref.repository}@{ref.sha}: {ref.path}\n{ref.excerpt}"
+                )
+                if remaining is not None:
+                    cost = self.llm.count_tokens(note)
+                    if cost > remaining:
+                        continue
+                    remaining -= cost
+                notes.append(note)
             if notes:
                 context += "\n\nRelated consumer context (private; do not quote externally):\n"
                 context += "\n\n".join(notes)
@@ -2613,7 +2697,7 @@ class ReviewEngine:
                             else base_existing
                         )
                         or None,
-                        code_context=await context_for_group(domains[idx], chunk)
+                        code_context=await context_for_group(idx, domains[idx], chunk)
                         if domains
                         else code_context_block,
                         learned_rules=learned_rules or None,

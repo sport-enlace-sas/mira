@@ -497,6 +497,26 @@ class AIStore:
             ),
         )
 
+    def review_report_delivery_allowed(self, job_id: int, report: dict) -> bool:
+        """Keep delivery tied to the admitted job and pair, including historical jobs."""
+        pr = report["pr"]
+        rows = self.rows(
+            "SELECT 1 FROM mira_review_jobs WHERE id=? AND platform='github' "
+            "AND owner=? AND repo=? AND pr_number=? AND installation_id=? AND head_sha=? "
+            "AND (base_sha=? OR (base_sha='' AND snapshot_data='')) "
+            "AND status IN ('pending','running','completed','failed') AND error<>'cancelled_by_user'",
+            (
+                job_id,
+                pr["owner"],
+                pr["repo"],
+                pr["number"],
+                report["installation_id"],
+                pr["head_sha"],
+                pr["base_sha"],
+            ),
+        )
+        return bool(rows)
+
     def recover_review_reports(self) -> None:
         self.execute(
             "UPDATE ai_review_reports SET status='pending' WHERE status='running'",
@@ -554,6 +574,8 @@ class AIStore:
             "duration_ms": info.get("duration_ms"),
             "summary_status": info.get("summary_status"),
             "diagram_status": info.get("diagram_status"),
+            "publication": info.get("publication")
+            or ("github" if info.get("comment_id") else "dashboard"),
             "history": info.get("history", []),
             "flows": [
                 {"id": flow["id"], "status": flow.get("status", "pending")}

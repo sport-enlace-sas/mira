@@ -121,14 +121,17 @@ async def _run_cancellable_review(
         raise ValueError("Queue snapshot identity mismatch")
 
     publication_verified = False
+    live_read_verified = False
 
     def reconcile_frozen(current: PRInfo, checked_at: float) -> None:
-        nonlocal publication_verified
+        nonlocal publication_verified, live_read_verified
+        live_read_verified = True
         assert captured is not None
         eligible = (
             not current.merged
             and current.state == "open"
             and not current.draft
+            and not current.from_fork
             and all(
                 re.fullmatch(r"[a-f0-9]{40}", sha) for sha in (current.head_sha, current.base_sha)
             )
@@ -174,13 +177,29 @@ async def _run_cancellable_review(
                 version_time=checked_at,
             )
 
+    async def read_live() -> PRInfo | None:
+        nonlocal publication_verified, live_read_verified
+        try:
+            return await asyncio.wait_for(provider.get_pr_info(job.pr_url), timeout=10)
+        except Exception as exc:
+            if captured is None:
+                raise
+            publication_verified = live_read_verified = False
+            logger.warning(
+                "Live PR unavailable for frozen review %s (%s); continuing privately",
+                job.id,
+                type(exc).__name__,
+            )
+            return None
+
     checked_at = time.time()
-    probe = asyncio.wait_for(provider.get_pr_info(job.pr_url), timeout=10)
+    probe = read_live()
     info = await trace.track("ingestion", probe) if trace else await probe
     if captured:
-        reconcile_frozen(info, checked_at)
+        if info is not None:
+            reconcile_frozen(info, checked_at)
         info = captured
-    elif not _review_job_can_continue(db, job, info, policy):
+    elif info is None or not _review_job_can_continue(db, job, info, policy):
         db.complete_review_job_cancellation(job.id)
         return True
 
@@ -202,8 +221,12 @@ async def _run_cancellable_review(
     async def snapshot_guard() -> bool:
         nonlocal snapshot_reconciled
         checked_at = time.time()
-        current = await asyncio.wait_for(provider.get_pr_info(job.pr_url), timeout=10)
-        snapshot_reconciled = not matches_snapshot(current, checked_at)
+        current = await read_live()
+        snapshot_reconciled = (
+            not matches_snapshot(current, checked_at)
+            if current is not None
+            else not db.is_review_job_current(job.id)
+        )
         return not snapshot_reconciled
 
     async def watch() -> None:
@@ -215,13 +238,13 @@ async def _run_cancellable_review(
             if asyncio.get_running_loop().time() >= next_pr_check:
                 try:
                     checked_at = time.time()
-                    current = await asyncio.wait_for(provider.get_pr_info(job.pr_url), timeout=10)
+                    current = await read_live()
                 except Exception as exc:
                     logger.warning(
                         "Unable to check PR lifecycle for job %s: %s", job.id, type(exc).__name__
                     )
                 else:
-                    if not matches_snapshot(current, checked_at):
+                    if current is not None and not matches_snapshot(current, checked_at):
                         return
                 next_pr_check = asyncio.get_running_loop().time() + _REVIEW_PR_POLL_SECONDS
 
@@ -249,6 +272,12 @@ async def _run_cancellable_review(
             force_full_review=getattr(job, "force_full_review", False),
             resume_checkpoints=getattr(job, "attempts", 1) > 1,
             installation_id=job.installation_id,
+            historical_delivery_guard=(
+                lambda: live_read_verified and db.review_historical_delivery_allowed(job.id)
+            )
+            if captured
+            else None,
+            private_delivery_guard=(lambda: db.is_review_job_current(job.id)) if captured else None,
         )
     )
     monitor = asyncio.create_task(watch())

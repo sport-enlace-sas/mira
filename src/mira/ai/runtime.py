@@ -438,7 +438,7 @@ class FlowProvider:
                                         historical = self.shared.get("is_historical")
                                         background = bool(
                                             self.shared.get("background")
-                                            or (historical and historical())
+                                            or (historical and await asyncio.to_thread(historical))
                                             or self.scenario
                                             in {"learning", "walkthrough", "summary", "overlap"}
                                         )

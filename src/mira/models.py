@@ -603,6 +603,7 @@ class PRInfo:
     state: str = "open"
     merged: bool = False
     draft: bool = False
+    from_fork: bool = False
 
 
 @dataclass

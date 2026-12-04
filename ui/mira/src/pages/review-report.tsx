@@ -27,6 +27,7 @@ const FLOW_STATUS: Record<string, string> = {
   completed: "Listo",
   not_applicable: "Sin flujo aplicable",
   failed: "Falló",
+  cancelled: "Cancelado",
   partial: "Parcial",
   disabled: "Desactivado",
 }
@@ -48,6 +49,7 @@ interface NarrativeReport {
   summary: string | null
   technical_diagram: string | null
   diagram_status: string | null
+  publication?: string | null
   flows: {
     id: string
     status: string
@@ -137,6 +139,7 @@ export function ReviewReportPage() {
               <dt>Base</dt><dd className="break-all font-mono">{report.base_sha}</dd>
               <dt>Head</dt><dd className="break-all font-mono">{report.head_sha}</dd>
               <dt>Estado</dt><dd>{reportFlowStatus(report.status)}</dd>
+              {report.publication === "dashboard" && <><dt>Entrega</dt><dd>Advisory Jobs</dd></>}
             </dl>
             {report.summary && <p className="pt-1 text-sm">{report.summary}</p>}
           </section>

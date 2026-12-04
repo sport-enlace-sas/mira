@@ -50,12 +50,13 @@ export interface ReviewJobModel {
   updated_at: number
   audit_summary?: ReviewAuditSummary | null
   report_delivery?: {
-    status: "pending" | "running" | "retrying" | "completed" | "partial" | "failed"
+    status: "pending" | "running" | "retrying" | "completed" | "partial" | "failed" | "cancelled"
     attempts: number
     technical_duration_ms: number | null
     duration_ms: number | null
     summary_status: string | null
     diagram_status: string | null
+    publication?: "github" | "dashboard" | "failed" | "cancelled" | null
     flows: { id: string; status: string }[]
     history: {
       attempt: number

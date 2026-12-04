@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Callable
 from copy import deepcopy
 from functools import partial
 from pathlib import Path
@@ -228,12 +229,37 @@ async def attempt_report_delivery(
     meter: ReportMeter | None = None,
     *,
     setup_error: str = "",
+    can_continue: Callable[[], bool] | None = None,
 ) -> None:
     pr = PRInfo(**report["pr"])
     diagram_requested = report["diagram_requested"]
     flows = report.get("flows") or []
     started = time.monotonic()
     reason = ""
+    allowed = can_continue or (lambda: True)
+
+    async def cancel_delivery() -> None:
+        report["publication"] = "cancelled"
+        if report.get("history"):
+            report["history"][-1]["duration_ms"] = max(0, int((time.monotonic() - started) * 1000))
+            report["duration_ms"] = sum(item["duration_ms"] for item in report["history"])
+        for field in ("messages", "patch_archive"):
+            report.pop(field, None)
+        report["summary_status"] = "cancelled"
+        if diagram_requested:
+            report["diagram_status"] = "cancelled"
+        for flow in flows:
+            if flow.get("status") != "blocked":
+                flow["status"] = "cancelled"
+            flow.pop("examples", None)
+        await asyncio.to_thread(
+            store.update_review_report, job_id, attempt, report, status="cancelled"
+        )
+
+    if not await asyncio.to_thread(allowed):
+        await cancel_delivery()
+        return
+
     requested_flows = _pending_flows(flows)
     needs_generation = (
         not report.get("summary")
@@ -292,36 +318,54 @@ async def attempt_report_delivery(
     body_ready = bool(report.get("summary"))
     diagram_ready = bool(report.get("diagram")) if diagram_requested else None
     retrying = bool(reason) and attempt < _MAX_ATTEMPTS
-    try:
-        delivered = await provider.edit_audit_comment(
-            pr,
-            report["comment_id"],
-            partial(
-                replace_narrative_section,
-                head_sha=pr.head_sha,
-                base_sha=report.get("marker_base_sha", ""),
-                lines=narrative_status_lines(
-                    report.get("summary", ""),
-                    report.get("diagram"),
-                    diagram_requested=diagram_requested,
-                    retrying=retrying,
-                    failed=bool(reason) and not retrying,
-                    flows=flows,
-                    report_url=narrative_report_url(job_id) if flows else "",
-                ),
-            ),
+    if not await asyncio.to_thread(allowed):
+        history.update(outcome="cancelled")
+        await cancel_delivery()
+        return
+
+    comment_id = report.get("comment_id")
+    delivered = True
+    report["publication"] = "dashboard"
+    if comment_id:
+        lines = narrative_status_lines(
+            report.get("summary", ""),
+            report.get("diagram"),
+            diagram_requested=diagram_requested,
+            retrying=retrying,
+            failed=bool(reason) and not retrying,
+            flows=flows,
+            report_url=narrative_report_url(job_id) if flows else "",
         )
-    except Exception as exc:
-        delivered = False
-        reason = type(exc).__name__
-        retrying = attempt < _MAX_ATTEMPTS
-    else:
-        if not delivered:
-            reason = "audit_comment_mismatch"
-            retrying = False
+
+        def rewrite(body: str) -> str | None:
+            if not allowed():
+                return None
+            return replace_narrative_section(
+                body, pr.head_sha, lines, base_sha=report.get("marker_base_sha", "")
+            )
+
+        options = {"expected_author": report["bot_name"]} if report.get("bot_name") else {}
+        try:
+            delivered = await provider.edit_audit_comment(pr, comment_id, rewrite, **options)
+        except Exception as exc:
+            delivered = False
+            reason = type(exc).__name__
+            retrying = attempt < _MAX_ATTEMPTS
+        else:
+            if not delivered:
+                if not await asyncio.to_thread(allowed):
+                    history.update(outcome="cancelled")
+                    await cancel_delivery()
+                    return
+                reason = "audit_comment_mismatch"
+                retrying = False
+        report["publication"] = "github" if delivered else "failed"
 
     duration = max(0, int((time.monotonic() - started) * 1000))
-    history.update(duration_ms=duration, outcome=reason or "delivered")
+    history.update(
+        duration_ms=duration,
+        outcome=reason or ("delivered" if comment_id else "saved_to_dashboard"),
+    )
     report["duration_ms"] = sum(item["duration_ms"] for item in report["history"])
     missing_status = "retrying" if retrying else "failed"
     report["summary_status"] = "completed" if body_ready and delivered else missing_status
@@ -398,7 +442,15 @@ async def _consume_reports(store: AIStore, app_auth: GitHubAppAuth) -> None:
                     audit_trace=meter,
                 )
             await attempt_report_delivery(
-                store, job_id, attempt, report, provider, llm, meter, setup_error=setup_error
+                store,
+                job_id,
+                attempt,
+                report,
+                provider,
+                llm,
+                meter,
+                setup_error=setup_error,
+                can_continue=partial(store.review_report_delivery_allowed, job_id, report),
             )
 
 

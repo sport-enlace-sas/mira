@@ -379,3 +379,26 @@ def test_register_review_repositories_marks_root_and_consumers_private(tmp_path,
     for repo in ("library", "consumer"):
         entry = database.get_repo("org", repo)
         assert entry.private is True and entry.status == "ready"
+
+
+def test_incomplete_verifier_cannot_count_as_a_fast_technical_result():
+    from types import SimpleNamespace
+
+    from scripts.run_review_pilot import technical_result
+
+    provider = SimpleNamespace(
+        snapshot=None, check_time=10, check_conclusion="neutral", filed=[], digest="test"
+    )
+    result = SimpleNamespace(
+        coverage_manifest={"complete": True, "inventory_complete": True, "files": []},
+        all_chunks_failed=False,
+        failed_chunks=[],
+        dependency_failures=[],
+        security_failures=[],
+        verification_pending=True,
+    )
+    pending = technical_result(provider, result, 100)
+    assert pending["technical_check_at"] is None and not pending["checkpointable"]
+    result.verification_pending = False
+    ready = technical_result(provider, result, 100)
+    assert ready["checkpointable"] and ready["technical_check_at"] == 100.01
