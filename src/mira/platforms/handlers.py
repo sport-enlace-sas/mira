@@ -123,6 +123,7 @@ async def run_pr_review(
     installation_id: int | None = None,
     historical_delivery_guard: Callable[[], bool] | None = None,
     private_delivery_guard: Callable[[], bool] | None = None,
+    adaptive_override: bool | None = None,
 ) -> bool:
     """Platform-neutral review core: review a PR/MR and post the result.
 
@@ -134,6 +135,8 @@ async def run_pr_review(
 
     review_started_at = time.monotonic()
     config = load_config()
+    if adaptive_override is not None:
+        config.review.adaptive_audit = adaptive_override
     if force_full_review:
         config.review.full_revalidation_on_synchronize = True
     from mira.ai.runtime import FlowProvider
@@ -145,6 +148,8 @@ async def run_pr_review(
         llm.shared["worker"] = worker
         llm.shared["audit_trace"] = trace
         llm.shared["adaptive_audit"] = config.review.adaptive_audit
+        if adaptive_override is not None:
+            llm.shared["live_trial"] = "v2" if adaptive_override else "v1"
         if config.review.adaptive_audit and publish_guard:
             llm.shared["is_historical"] = lambda: not publish_guard()
         indexing_llm = llm.for_scenario("indexing")

@@ -82,3 +82,11 @@ El evaluador copia `adjudication.template.json` a `adjudicated.json`, confirma l
 ## Reversión después de la activación
 
 La opción de despliegue `MIRA_ADAPTIVE_AUDIT` arranca desactivada. Al admitir la primera versión adaptativa, la cola pasa a identificar una revisión por repositorio, PR, base y head. Para pausar el piloto después de ese punto, usa esta versión compatible con la opción desactivada y conserva las filas históricas. Antes de volver a desplegar un binario anterior a esta migración, hay que reconciliar la clave de unicidad que ese binario usa al encolar.
+
+## Piloto con PR entrantes
+
+El despliegue lee `MIRA_LIVE_TRIAL_ID` y la lista explícita `MIRA_LIVE_TRIAL_REPOS`, separada por comas. En producción se mantiene `MIRA_ADAPTIVE_AUDIT=false` como política general. La primera instancia sana con el ID registra la apertura y el cierre de admisión 48 horas después en la base compartida. Reiniciar con el mismo ID conserva el plazo. Los PR con revisiones anteriores a la apertura continúan con su política original.
+
+Cada nuevo PR elegible se asigna bajo un bloqueo transaccional. El número de PR de ambos grupos difiere como máximo en uno. Si están empatados se equilibra el repositorio y se sortea en caso de otro empate. Todos los pushes y reintentos del PR usan la misma variante. Los dos workers pueden atender ambas variantes. V1 ejecuta el flujo clásico y V2 el adaptativo en la misma imagen. El piloto congelado compara adicionalmente las dos revisiones de código exactas.
+
+Al cumplirse el plazo cesa la incorporación de PR nuevos. Los ya inscritos conservan su variante. Advisory Jobs muestra el brazo en cada card y el desplegable **Comparación V1 y V2**. La exportación administrativa `/api/review-trial?trial_id=<id>` incluye los PR y SHA admitidos en la ventana, fallos y cancelaciones, tiempos de espera, worker, revisión del despliegue y tokens incluidos los informes. Los resultados sin medición quedan identificados. Los umbrales de adopción y la adjudicación humana siguen el protocolo de la cohorte congelada.

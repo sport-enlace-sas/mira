@@ -21,6 +21,9 @@ from dataclasses import dataclass
 from datetime import UTC
 from typing import Any
 
+from mira.core.live_trial import SCHEMA as LIVE_TRIAL_SCHEMA
+from mira.core.live_trial import Assignment
+
 logger = logging.getLogger(__name__)
 
 _SQLITE_SCHEMA = """
@@ -581,6 +584,8 @@ CREATE TABLE IF NOT EXISTS mira_review_pr_observations (
     PRIMARY KEY (platform, owner, repo, pr_number)
 );
 """
+_SQLITE_SCHEMA += LIVE_TRIAL_SCHEMA
+_PG_SCHEMA += LIVE_TRIAL_SCHEMA
 _SQLITE_SCHEMA += _REVIEW_OBSERVATION_SCHEMA
 _PG_SCHEMA += _REVIEW_OBSERVATION_SCHEMA
 _REVIEW_VERSION_INDEX_SQL = (
@@ -1687,8 +1692,12 @@ class AppDatabase:
         version_time: float = 0.0,
         previous_sha: str = "",
         base_sha: str = "",
+        trial_assignment: Assignment | None = None,
+        trial_base: str = "",
     ) -> bool:
         """Queue each immutable pair once. Legacy jobs keep their head-only identity."""
+        if trial_assignment and not re.fullmatch(r"[0-9a-f]{40}", trial_base):
+            raise ValueError("A live trial job requires the base SHA from its event")
         if snapshot_data:
             payload = json.loads(snapshot_data)
             base_sha = base_sha or payload.get("base_sha", "")
@@ -1792,6 +1801,24 @@ class AppDatabase:
             )
             if not cur.rowcount:
                 return False  # A duplicate or old delivery must not supersede the current SHA.
+            if trial_assignment:
+                execute(
+                    "INSERT INTO mira_live_trial_jobs(job_id,trial_id,arm,event_base,event_head,received_at,app_revision,deployment_id) "
+                    "SELECT id,?,?,?,?,?,?,? FROM mira_review_jobs WHERE platform=? AND owner=? AND repo=? "
+                    "AND pr_number=? AND head_sha=? AND base_sha=? ON CONFLICT(job_id) DO NOTHING",
+                    (
+                        trial_assignment.trial_id,
+                        trial_assignment.arm,
+                        trial_base,
+                        head_sha,
+                        trial_assignment.received_at,
+                        os.getenv("RAILWAY_GIT_COMMIT_SHA", ""),
+                        os.getenv("RAILWAY_DEPLOYMENT_ID", ""),
+                        *key,
+                        head_sha,
+                        base_sha,
+                    ),
+                )
             if snapshot_data and not historical:
                 execute(
                     "UPDATE mira_review_jobs SET historical=1 WHERE platform=? AND owner=? AND repo=? "

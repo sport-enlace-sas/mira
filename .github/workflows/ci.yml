@@ -74,6 +74,7 @@ jobs:
           MIRA_THREAD_LEARNING_TEST_POSTGRES_URL: postgresql://mira_test:ci-test-only@localhost:5432/mira_test
         run: >-
           uv run pytest -v
+          tests/test_live_trial.py::test_concurrent_postgres_admission_remains_even_and_idempotent
           tests/test_review_admission.py::test_postgres_pair_migration_keeps_old_key_until_activation_and_preserves_ids
           tests/test_report_delivery.py::test_postgres_report_preserves_exact_base_head_pair
           tests/test_thread_learning.py::test_postgres_thread_feedback_queue_claim_is_atomic_and_idempotent

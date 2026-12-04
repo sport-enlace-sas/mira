@@ -973,6 +973,26 @@ class ReviewEngine:
                 if result is not None and result.total_paths
                 else None,
                 "findings_count": len(result.comments) if result is not None else None,
+                **(
+                    {
+                        "published_check_at": time.time(),
+                        "trial_verified": bool(
+                            result
+                            and not (
+                                result.all_chunks_failed
+                                or result.failed_chunks
+                                or result.security_failures
+                                or result.dependency_failures
+                                or result.verification_pending
+                                or (result.coverage_manifest or {}).get("related_pending")
+                            )
+                            and (result.coverage_manifest or {}).get("complete") is True
+                        ),
+                    }
+                    if check_finished
+                    and (getattr(self.llm, "shared", None) or {}).get("live_trial") in ("v1", "v2")
+                    else {}
+                ),
                 "report_url": report_url,
                 "report_kind": report_kind,
                 **(

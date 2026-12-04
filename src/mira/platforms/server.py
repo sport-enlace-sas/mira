@@ -28,6 +28,7 @@ from fastapi.staticfiles import StaticFiles
 
 from mira.ai.audit import ReviewTrace
 from mira.config import MiraConfig, ReviewConfig, load_config
+from mira.core.live_trial import Assignment, configured_trial, job_arms, start_trial
 from mira.exceptions import ReviewSnapshotChanged
 from mira.models import PRInfo
 from mira.platforms.github.auth import GitHubAppAuth
@@ -59,7 +60,9 @@ async def _supervise_review_worker(app_auth: GitHubAppAuth, bot_name: str) -> No
         await asyncio.sleep(_REVIEW_WORKER_RESTART_SECONDS)
 
 
-def _review_job_can_continue(db: Any, job: Any, info: Any, policy: ReviewConfig) -> bool:
+def _review_job_can_continue(
+    db: Any, job: Any, info: Any, policy: ReviewConfig, trial_assignment: Assignment | None = None
+) -> bool:
     if not db.is_review_job_current(job.id):
         return False
     if info.merged or info.state != "open" or (policy.skip_draft_prs and info.draft):
@@ -88,6 +91,11 @@ def _review_job_can_continue(db: Any, job: Any, info: Any, policy: ReviewConfig)
                 platform=job.platform,
                 defer_seconds=policy.synchronize_debounce_seconds,
                 authoritative=True,
+                **(
+                    {"trial_assignment": trial_assignment, "trial_base": info.base_sha}
+                    if trial_assignment
+                    else {}
+                ),
             )
         db.supersede_review_job(job.id)
         return False
@@ -103,6 +111,7 @@ async def _run_cancellable_review(
     policy: ReviewConfig | None = None,
     worker: int | None = None,
     trace: ReviewTrace | None = None,
+    trial_assignment: Assignment | None = None,
 ) -> bool:
     from mira.platforms.handlers import run_pr_review
 
@@ -175,6 +184,11 @@ async def _run_cancellable_review(
                 platform=job.platform,
                 snapshot_data=json.dumps(asdict(current)),
                 version_time=checked_at,
+                **(
+                    {"trial_assignment": trial_assignment, "trial_base": current.base_sha}
+                    if trial_assignment
+                    else {}
+                ),
             )
 
     async def read_live() -> PRInfo | None:
@@ -199,7 +213,7 @@ async def _run_cancellable_review(
         if info is not None:
             reconcile_frozen(info, checked_at)
         info = captured
-    elif info is None or not _review_job_can_continue(db, job, info, policy):
+    elif info is None or not _review_job_can_continue(db, job, info, policy, trial_assignment):
         db.complete_review_job_cancellation(job.id)
         return True
 
@@ -209,7 +223,7 @@ async def _run_cancellable_review(
         if captured:
             reconcile_frozen(current, checked_at)
             return db.is_review_job_current(job.id)
-        if not _review_job_can_continue(db, job, current, policy):
+        if not _review_job_can_continue(db, job, current, policy, trial_assignment):
             return False
         if policy.exact_coverage and info.base_sha != current.base_sha:
             db.finish_review_job(
@@ -272,6 +286,7 @@ async def _run_cancellable_review(
             force_full_review=getattr(job, "force_full_review", False),
             resume_checkpoints=getattr(job, "attempts", 1) > 1,
             installation_id=job.installation_id,
+            **({"adaptive_override": trial_assignment.arm == "v2"} if trial_assignment else {}),
             historical_delivery_guard=(
                 lambda: live_read_verified and db.review_historical_delivery_allowed(job.id)
             )
@@ -310,7 +325,7 @@ async def _run_review_worker(app_auth: GitHubAppAuth, bot_name: str) -> None:
 
     async with get_store(_app_db).session_lock("github-review-queue-supervisor"):
         config = load_config()
-        if config.review.adaptive_audit and config.review.exact_coverage:
+        if (config.review.adaptive_audit or configured_trial()) and config.review.exact_coverage:
             _app_db._enable_review_version_keys()
         recovered = _app_db.recover_interrupted_review_jobs()
         if recovered:
@@ -335,6 +350,7 @@ async def _consume_review_jobs(
 
     waiting_for_capacity = False
     claimed = 0
+    trial = configured_trial()
     while True:
         if worker > 1 and _app_db.has_claimable_review_jobs():
             runtime = current()
@@ -356,7 +372,7 @@ async def _consume_review_jobs(
             waiting_for_capacity = False
         job = (
             _app_db.claim_next_review_job(prefer_history=(claimed + 1) % 5 == 0)
-            if config.review.adaptive_audit
+            if config.review.adaptive_audit or trial
             else _app_db.claim_next_review_job()
         )
         if job is None:
@@ -374,14 +390,21 @@ async def _consume_review_jobs(
                 "github", partial(app_auth.get_installation_token, job.installation_id)
             )
             logger.info("Review worker %s claimed job %s", worker, job.id)
+            arm = job_arms(_app_db, [job.id]).get(job.id) if trial else None
+            policy = config.review
+            trial_args = {}
+            if arm:
+                policy = policy.model_copy(update={"adaptive_audit": arm == "v2"})
+                trial_args["trial_assignment"] = Assignment(trial.id, arm, time.time())
             reviewed = await _run_cancellable_review(
                 _app_db,
                 job,
                 provider,
                 bot_name,
-                policy=config.review,
+                policy=policy,
                 worker=worker,
                 trace=trace,
+                **trial_args,
             )
             if not reviewed:
                 # Another SHA may still be completing. Return this job to the
@@ -455,6 +478,16 @@ def create_app(
         from mira.core.report_delivery import supervise_report_delivery
         from mira.dashboard.api import _app_db
 
+        trial = configured_trial() if app_auth is not None else None
+        if trial:
+            start, end = start_trial(_app_db, trial)
+            logger.info(
+                "Live review trial %s enrollment timestamps %.0f to %.0f UTC", trial.id, start, end
+            )
+        deliver_adaptive = app_auth is not None and (
+            load_config().review.adaptive_audit or trial is not None
+        )
+
         # Backfill is a GitHub-installation concept; skip it on GitLab-only.
         backfill_task = (
             asyncio.create_task(backfill_missing_indexes(app_auth))
@@ -475,13 +508,13 @@ def create_app(
         )
         thread_feedback_task = (
             asyncio.create_task(supervise_thread_feedback(_app_db, app_auth, bot_name))
-            if app_auth is not None and load_config().review.adaptive_audit
+            if deliver_adaptive
             else None
         )
 
         report_delivery_task = (
             asyncio.create_task(supervise_report_delivery(get_store(_app_db), app_auth))
-            if app_auth is not None and load_config().review.adaptive_audit
+            if deliver_adaptive
             else None
         )
 

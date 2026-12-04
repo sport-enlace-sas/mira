@@ -291,6 +291,7 @@ function JobCard({
                     <span title={job.owner + "/" + job.repo + " #" + job.pr_number} className="truncate text-sky-800 dark:text-sky-300">
                       {job.repo} #{job.pr_number}
                     </span>
+                    {job.trial_arm && <span className="shrink-0 rounded border px-1.5" title="Versión asignada en el piloto de 48 horas">{job.trial_arm.toUpperCase()}</span>}
                     <code title={job.head_sha} className="hidden shrink-0 font-mono @sm:inline">{job.head_sha.slice(0, 8)}</code>
                     {job.status !== "pending" && summary?.worker != null && (
                       <span className="hidden shrink-0 @md:inline">Worker {summary.worker}</span>
@@ -497,6 +498,30 @@ function JobCard({
   )
 }
 
+function LiveTrialResults() {
+  const [reload, setReload] = useState(0)
+  const { data, loading, error } = useAsync(api.liveReviewTrial, [reload])
+  if (error) return <p role="alert" className="mt-3 text-sm">{error} <Button variant="outline" size="sm" onClick={() => setReload(reload + 1)}>Reintentar</Button></p>
+  if (!data) return <p className="mt-3 text-sm">Cargando las mediciones…</p>
+  if (!data.trial) return <p className="mt-3 text-sm">Sin piloto configurado.</p>
+  return <div className="mt-3 space-y-3 text-sm">
+    <p>{data.enrollment_open ? "Admisión abierta" : "Admisión cerrada"} · {new Date(data.starts_at * 1000).toLocaleString()} – {new Date(data.ends_at * 1000).toLocaleString()}</p>
+    <div className="grid gap-3 sm:grid-cols-2">{(["v1", "v2"] as const).map((version) => {
+      const arm = data.arms[version]
+      const time = arm.time_to_verified_check_ms
+      const tokens = arm.total_tokens_per_version
+      return <section key={version} className="space-y-1 rounded-lg border p-3">
+        <h3 className="font-semibold">{version.toUpperCase()} · {arm.assigned_prs} PR · {arm.versions} versiones</h3>
+        <p>Tiempo mediano al check verificado · {time.median == null ? "Pendiente" : formatDuration(time.median)} ({time.measured} medidos)</p>
+        <p>Tokens medianos totales · {tokens.median == null ? "Pendiente" : TOKEN_FORMATTER.format(tokens.median)} ({tokens.measured} medidos)</p>
+        <p>Fallidas · {arm.states.failed ?? 0} · Canceladas · {arm.states.cancelled ?? 0} · Reemplazadas · {arm.states.superseded ?? 0}</p>
+      </section>
+    })}</div>
+    <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" disabled={loading} onClick={() => setReload(reload + 1)}>Actualizar mediciones</Button>
+      <Button variant="outline" size="sm" asChild><a href="/api/review-trial" target="_blank" rel="noreferrer">Datos por SHA</a></Button></div>
+  </div>
+}
+
 export function ReviewJobsPage() {
   useDocumentTitle("Revisiones de PR")
   const { user } = useAuth()
@@ -507,6 +532,7 @@ export function ReviewJobsPage() {
   const [query, setQuery] = useState("")
   const [filter, setFilter] = useState<Filter>("all")
   const [page, setPage] = useState(0)
+  const [trialOpen, setTrialOpen] = useState(false)
   const searchInput = useRef<HTMLInputElement>(null)
   const resultsHeader = useRef<HTMLDivElement>(null)
   const pendingRequest = useRef<Promise<ReviewJobModel[]> | null>(null)
@@ -612,6 +638,10 @@ export function ReviewJobsPage() {
       </header>
 
       {isAdmin && <ReviewContingency refresh={refresh} onChange={refreshJobs} />}
+      {isAdmin && <details className="rounded-xl border bg-card p-3.5 sm:p-4" onToggle={(event) => setTrialOpen(event.currentTarget.open)}>
+        <summary className="cursor-pointer font-medium">Comparación V1 y V2</summary>
+        {trialOpen && <LiveTrialResults />}
+      </details>}
 
       <section aria-label="Filtros de revisiones" className="space-y-3 rounded-xl border bg-card p-3.5 sm:p-4">
         <div role="group" aria-label="Estado rápido" className="flex flex-wrap gap-2">

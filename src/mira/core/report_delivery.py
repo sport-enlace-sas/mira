@@ -363,6 +363,7 @@ async def attempt_report_delivery(
 
     duration = max(0, int((time.monotonic() - started) * 1000))
     history.update(
+        finished_at=time.time(),
         duration_ms=duration,
         outcome=reason or ("delivered" if comment_id else "saved_to_dashboard"),
     )

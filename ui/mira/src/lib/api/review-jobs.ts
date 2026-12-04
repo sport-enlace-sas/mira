@@ -14,7 +14,25 @@ export interface InternalTestRun {
   logs_url: string
 }
 
+interface TrialMetric {
+  measured: number
+  median: number | null
+  p90: number | null
+}
+
+interface LiveArm {
+  assigned_prs: number
+  versions: number
+  states: Record<string, number>
+  time_to_verified_check_ms: TrialMetric
+  total_tokens_per_version: TrialMetric
+}
+
 export const reviewJobsApi = {
+  liveReviewTrial: () => fetchJson<{
+    trial: string | null, enrollment_open: boolean, starts_at: number, ends_at: number,
+    arms: Record<"v1" | "v2", LiveArm>,
+  }>("/api/review-trial?summary_only=true"),
   queueManualReview: (url: string, reaudit: boolean) =>
     postJson<{ url: string, head_sha: string }>("/api/review-jobs/manual", { url, reaudit }),
   listTestRuns: () =>

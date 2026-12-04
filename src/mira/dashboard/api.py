@@ -295,6 +295,7 @@ class ReviewReportDelivery(BaseModel):
 
 class ReviewJobModel(BaseModel):
     id: int
+    trial_arm: str | None = None
     platform: str
     owner: str
     repo: str

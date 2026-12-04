@@ -19,6 +19,7 @@ from typing import Any
 from fastapi import BackgroundTasks
 
 from mira.config import load_config
+from mira.core.live_trial import Assignment, admit_pr, assigned_pr, configured_trial
 from mira.index.indexer import _should_index
 from mira.index.store import IndexStore
 from mira.models import PRInfo
@@ -454,7 +455,14 @@ async def dispatch_github_event(
     """
     action = payload.get("action", "")
     cfg = load_config()
-    freeze = cfg.review.adaptive_audit and cfg.review.exact_coverage
+    received_at = time.time()
+    trial = configured_trial()
+    repository = (payload.get("repository") or {}).get("full_name", "").casefold()
+    number = (payload.get("pull_request") or {}).get("number", 0)
+    eligible_trial = trial and repository in trial.repositories and number > 0
+    prior_arm = assigned_pr(_get_app_db(), trial, repository, number) if eligible_trial else ""
+    adaptive = prior_arm == "v2" if prior_arm else cfg.review.adaptive_audit
+    freeze = adaptive and cfg.review.exact_coverage
     retargeted = freeze and action == "edited" and bool((payload.get("changes") or {}).get("base"))
 
     # Track PR review lifecycle for every pull_request event (open/close/
@@ -558,10 +566,24 @@ async def dispatch_github_event(
             logger.info("PR paused via %s label", PAUSE_LABEL)
             return "paused"
         delay = cfg.review.synchronize_debounce_seconds if action == "synchronize" else 0
-        if freeze:
+        assignment = None
+        if eligible_trial:
+            base_sha = (payload["pull_request"].get("base") or {}).get("sha", "")
+            head_sha = (payload["pull_request"].get("head") or {}).get("sha", "")
+            if not all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base_sha, head_sha)):
+                raise ValueError("Missing immutable GitHub live trial revision")
+            assignment = admit_pr(_get_app_db(), trial, repository, number, received_at=received_at)
+            if assignment:
+                freeze = assignment.arm == "v2" and cfg.review.exact_coverage
+        if freeze or assignment:
             # Admission must survive a crash immediately after GitHub receives its ACK.
             snapshot = await handle_pull_request(
-                payload, app_auth, bot_name, defer_seconds=delay, freeze=True
+                payload,
+                app_auth,
+                bot_name,
+                defer_seconds=delay,
+                freeze=freeze,
+                **({"trial_assignment": assignment} if assignment else {}),
             )
             if snapshot:
                 background_tasks.add_task(
@@ -607,7 +629,7 @@ async def dispatch_github_event(
 
             if has_mention(rc_body, names):
                 background_tasks.add_task(handle_thread_reject, payload, app_auth, bot_name)
-            if cfg.review.adaptive_audit:
+            if adaptive:
                 enqueue_github_thread_feedback(payload, _get_app_db())
             else:
                 background_tasks.add_task(
@@ -721,6 +743,7 @@ async def handle_pull_request(
     *,
     defer_seconds: int = 0,
     freeze: bool = False,
+    trial_assignment: Assignment | None = None,
 ) -> PRInfo | None:
     """Persist a PR review request for the native in-process worker."""
     try:
@@ -749,6 +772,8 @@ async def handle_pull_request(
             "defer_seconds": defer_seconds,
             "allow_reopen": payload.get("action") in {"ready_for_review", "reopened"},
         }
+        if trial_assignment:
+            request.update(trial_assignment=trial_assignment, trial_base=pr["base"]["sha"])
         info = None
         if freeze:
             if pr.get("draft") or not installation_id:
@@ -803,7 +828,7 @@ async def handle_pull_request(
         return info
     except Exception as exc:
         logger.exception("Error queueing pull_request event: %s", type(exc).__name__)
-        if freeze:
+        if freeze or trial_assignment:
             raise
         return None
 
@@ -833,6 +858,35 @@ async def handle_comment(
             await _request_internal_tests(
                 payload, app_auth, provider, owner, repo, number, installation_id, comment_user
             )
+            return
+        trial = configured_trial()
+        if (
+            trial
+            and f"{owner}/{repo}".casefold() in trial.repositories
+            and question.strip().casefold() == "review"
+        ):
+            from fastapi import HTTPException
+
+            from mira.dashboard.routers.contingency import enqueue_resolved_review
+            from mira.platforms.github.pr_target import resolve_pull
+
+            if not await is_command_allowed(
+                load_config(),
+                "review",
+                comment_user,
+                provider=provider,
+                owner=owner,
+                repo=repo,
+                user_id=payload["comment"]["user"].get("id"),
+            ):
+                return
+            received_at = time.time()
+            target = await resolve_pull(app_auth, owner, repo, number, installation_id)
+            try:
+                enqueue_resolved_review(target, received_at, reaudit=True)
+            except HTTPException as exc:
+                if exc.status_code != 409:
+                    raise
             return
         await run_pr_command(
             provider,
