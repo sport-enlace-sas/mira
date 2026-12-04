@@ -282,6 +282,8 @@ def live_review_trial(
                 t["result"]["published_check_at"]
                 for t, _ in audit
                 if (t.get("result") or {}).get("trial_verified")
+                and t["result"].get("reviewed_base_sha") == base
+                and t["result"].get("reviewed_head_sha") == head
                 and t["result"].get("published_check_at")
             ]
             terminal = status in {"completed", "failed", "cancelled", "superseded"}

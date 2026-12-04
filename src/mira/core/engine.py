@@ -976,6 +976,8 @@ class ReviewEngine:
                 **(
                     {
                         "published_check_at": time.time(),
+                        "reviewed_base_sha": pr_info.base_sha,
+                        "reviewed_head_sha": pr_info.head_sha,
                         "trial_verified": bool(
                             result
                             and not (

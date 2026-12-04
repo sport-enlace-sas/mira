@@ -168,6 +168,34 @@ def test_report_keeps_cancellations_and_background_costs_separate(tmp_path, monk
     cancelled = next(v for v in results["versions"] if v["state"] == "cancelled")
     assert cancelled["tokens_observed"] is None and not cancelled["tokens_complete"]
     assert sum(arm["assigned_prs"] for arm in results["arms"].values()) == 2
+    trace = {
+        "attempt": 1,
+        "status": "completed",
+        "stages": [],
+        "created_at": 111,
+        "updated_at": 119,
+        "finished_at": 119,
+        "worker": 1,
+        "result": {
+            "conclusion": "findings",
+            "published_check_at": 118,
+            "trial_verified": True,
+            "reviewed_head_sha": "a" * 40,
+            "reviewed_base_sha": "b" * 40,
+        },
+    }
+    store.review_traces = lambda ids: {rows[1].id: [(trace, True)]}
+
+    def verified_time():
+        return next(
+            row["verified_check_ms"]
+            for row in core.live_review_trial(None)["versions"]
+            if row["job"] == rows[1].id
+        )
+
+    assert verified_time() is None
+    trace["result"]["reviewed_base_sha"] = "c" * 40
+    assert verified_time() == 8000
 
 
 @pytest.mark.asyncio
