@@ -25,6 +25,11 @@ class ReviewTurns:
         self._clock = clock
         self._queued: dict[asyncio.Future, float] = {}
         self._ranks: dict[asyncio.Future, int] = {}
+        # One admitted request per PR and phase on this credential. Remaining
+        # chunks wait locally, outside the broker. FIFO between the two phases
+        # alternates security and review whenever both have work.
+        self._admission: dict[tuple[str, bool, str], asyncio.Lock] = {}
+        self._users: dict[tuple[str, bool, str], int] = {}
         self._credit = 0.0
         self._started = 0.0
         self._last_background = False
@@ -75,7 +80,26 @@ class ReviewTurns:
         self._credit = 0.0
 
     @asynccontextmanager
-    async def acquire(self, pr: str, *, background: bool, rank: int = 0) -> AsyncIterator[None]:
+    async def acquire(
+        self, pr: str, *, background: bool, rank: int = 0, phase: str = ""
+    ) -> AsyncIterator[None]:
+        if phase not in {"security", "review"}:
+            async with self._ticket(pr, background, rank):
+                yield
+            return
+        key = (pr, background, phase)
+        gate = self._admission.setdefault(key, asyncio.Lock())
+        self._users[key] = self._users.get(key, 0) + 1
+        try:
+            async with gate, self._ticket(pr, background, rank):
+                yield
+        finally:
+            self._users[key] -= 1
+            if not self._users[key]:
+                del self._users[key], self._admission[key]
+
+    @asynccontextmanager
+    async def _ticket(self, pr: str, background: bool, rank: int) -> AsyncIterator[None]:
         lane = self.background if background else self.foreground
         ticket = asyncio.get_running_loop().create_future()
         self._queued[ticket] = self._clock()

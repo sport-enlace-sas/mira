@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
-import json
 import logging
 import re
 import time
@@ -993,7 +991,7 @@ class ReviewEngine:
                         )
                         if result
                         else 0,
-                        "strategy_revision": "v4" if self.trial_arm == "v3" else "bounded",
+                        "strategy_revision": "v5" if self.trial_arm == "v3" else "bounded",
                         "reviewed_base_sha": pr_info.base_sha,
                         "reviewed_head_sha": pr_info.head_sha,
                         "trial_verified": bool(
@@ -2724,7 +2722,12 @@ class ReviewEngine:
 
         valid_paths = {f.path for f in filtered}
         base_existing = list(existing_comments) if existing_comments else []
-        semaphore = _asyncio.Semaphore(self.config.review.max_concurrent_chunks)
+        from mira.ai.runtime import batch_limit
+
+        semaphore = _asyncio.Semaphore(
+            batch_limit(self.llm, self.config.review.max_concurrent_chunks)
+        )
+        admission_ms: dict[int, int] = {}
         audit: list[dict] = []
         held_back: list[ReviewComment] = []
 
@@ -2755,9 +2758,11 @@ class ReviewEngine:
             )
             return failure
 
-        checkpoint_store = None
-        checkpoint_prefix = ""
-        checkpoints = {}
+        from mira.core.batch_checkpoints import BatchCheckpoints
+
+        cache = None
+        batch_keys: dict[int, str] = {}
+        reused: set[int] = set()
         if snapshot is not None and not self.dry_run and self.trace:
             try:
                 from mira.ai.api import get_store
@@ -2769,10 +2774,19 @@ class ReviewEngine:
                     f"{pr_info.base_sha}:{pr_info.head_sha}:"
                 )
                 checkpoint_store = get_store(_app_db)
+                checkpoints = {}
                 if self._resume_checkpoints or only_paths is not None:
                     checkpoints = await _asyncio.to_thread(
                         checkpoint_store.load_review_checkpoints, checkpoint_prefix
                     )
+                cache = BatchCheckpoints(
+                    checkpoint_store,
+                    checkpoint_prefix,
+                    snapshot.policy_digest,
+                    self.config.llm.model,
+                    getattr(self.llm, "snapshot", {}),
+                    checkpoints,
+                )
             except Exception:
                 logger.debug("Review checkpoints unavailable", exc_info=True)
 
@@ -2782,7 +2796,9 @@ class ReviewEngine:
         ) -> _ChunkOutcome:
             raw_response = ""
             hops: int | None = None
+            admitted = time.monotonic()
             async with semaphore:
+                admission_ms[idx] = round((time.monotonic() - admitted) * 1000)
                 logger.info(
                     "Reviewing chunk %d/%d (%d files)",
                     idx + 1,
@@ -2790,6 +2806,25 @@ class ReviewEngine:
                     len(chunk.files),
                 )
                 try:
+                    if cache:
+                        key = batch_keys[idx] = cache.key("review", chunk.files)
+                        previous = cache.previous.get(key, {})
+                        saved = cache.comments(key)
+                        if saved is not None:
+                            try:
+                                outcome = _ChunkOutcome(
+                                    comments=saved,
+                                    key_issues=[
+                                        KeyIssue(**issue) for issue in previous["key_issues"]
+                                    ],
+                                    summary=previous["summary"],
+                                    behavior=previous.get("behavior", ""),
+                                )
+                            except (TypeError, KeyError, ValueError):
+                                logger.warning("Invalid review checkpoint, reviewing again")
+                            else:
+                                reused.add(idx)
+                                return outcome
                     chunk_valid_paths = {f.path for f in chunk.files}
                     chunk_history = {
                         f.path: file_history[f.path] for f in chunk.files if f.path in file_history
@@ -2881,39 +2916,6 @@ class ReviewEngine:
                             parsed.summary or "",
                             " ".join((parsed.behavior_delta or "").split())[:300],
                         )
-
-                    checkpoint_key = ""
-                    if checkpoint_store is not None:
-                        flow = getattr(self.llm, "snapshot", {})
-                        review_version = (
-                            flow.get("review", {}).get("version", 0)
-                            if isinstance(flow, dict)
-                            else 0
-                        )
-                        fingerprint = hashlib.sha256(
-                            json.dumps(
-                                [self.config.llm.model, review_version, messages], ensure_ascii=True
-                            ).encode()
-                        ).hexdigest()
-                        checkpoint_key = checkpoint_prefix + fingerprint
-                        previous = checkpoints.get(checkpoint_key)
-                        if previous:
-                            try:
-                                return _ChunkOutcome(
-                                    comments=[
-                                        ReviewComment(
-                                            **{**comment, "severity": Severity(comment["severity"])}
-                                        )
-                                        for comment in previous["comments"]
-                                    ],
-                                    key_issues=[
-                                        KeyIssue(**issue) for issue in previous["key_issues"]
-                                    ],
-                                    summary=previous["summary"],
-                                    behavior=previous.get("behavior", ""),
-                                )
-                            except (KeyError, TypeError, ValueError):
-                                logger.warning("Invalid cached review chunk; reviewing again")
 
                     use_agentic = (
                         self.config.review.agentic_tools
@@ -3046,20 +3048,16 @@ class ReviewEngine:
                                 len(comments),
                             )
 
-                    if checkpoint_key and checkpoint_store is not None:
-                        try:
-                            await _asyncio.to_thread(
-                                checkpoint_store.save_review_checkpoint,
-                                checkpoint_key,
-                                {
-                                    "comments": [asdict(comment) for comment in comments],
-                                    "key_issues": [asdict(issue) for issue in key_issues],
-                                    "summary": summary_text,
-                                    "behavior": behavior,
-                                },
-                            )
-                        except Exception:
-                            logger.warning("Could not save a successful review checkpoint")
+                    if cache:
+                        await cache.save(
+                            batch_keys[idx],
+                            {
+                                "comments": [asdict(comment) for comment in comments],
+                                "key_issues": [asdict(issue) for issue in key_issues],
+                                "summary": summary_text,
+                                "behavior": behavior,
+                            },
+                        )
                     return _ChunkOutcome(
                         comments=comments,
                         key_issues=key_issues,
@@ -3136,6 +3134,9 @@ class ReviewEngine:
                         "duration_ms": round((time.monotonic() - started) * 1000),
                         "estimated_input_tokens": chunk.token_estimate,
                         "context_estimates": context_sizes.get(idx, {}),
+                        "admission_wait_ms": admission_ms.get(idx, 0),
+                        "reused": idx in reused,
+                        "batch_digest": batch_keys.get(idx, "").rsplit(":", 1)[-1],
                         "blocks": [
                             {
                                 "path": f.path,
@@ -3163,8 +3164,38 @@ class ReviewEngine:
             leaves: list[tuple[int, _ChunkOutcome]] = []
             # Two bounded recovery waves. Successful siblings are never re-run.
             for depth in range(3):
-                wave = await _asyncio.gather(*(review_group(i, chunks[i]) for i in pending))
+                # A prior attempt may have successfully reviewed children of
+                # a failed large batch. Restore that partition before dispatch.
                 next_wave = []
+                to_review = []
+                for i in pending:
+                    if cache and depth < 2 and cache.previous:
+                        key = cache.key("review", chunks[i].files)
+                        saved_split = cache.previous.get(key + ":split", {})
+                        if key not in cache.previous and saved_split:
+                            children = split_failed_batch(chunks[i], self.llm.count_tokens)
+                            if len(children) > 1 and saved_split.get("children") == [
+                                cache.key("review", child.files) for child in children
+                            ]:
+                                ids = list(range(len(chunks), len(chunks) + len(children)))
+                                recoveries.append(
+                                    {
+                                        "id": i,
+                                        "flow": domains[i],
+                                        "children": ids,
+                                        "paths": sorted({f.path for f in chunks[i].files}),
+                                        "status": "partitioned",
+                                        "reused": True,
+                                        "reason": "Reanudación de sublotes",
+                                    }
+                                )
+                                chunks.extend(children)
+                                domains.extend([domains[i]] * len(ids))
+                                next_wave.extend(ids)
+                                continue
+                    to_review.append(i)
+                pending = to_review
+                wave = await _asyncio.gather(*(review_group(i, chunks[i]) for i in pending))
                 for i, outcome in zip(pending, wave, strict=True):
                     failure = outcome.failure
                     if (
@@ -3200,6 +3231,11 @@ class ReviewEngine:
                     parent = next(g for g in groups if g["id"] == i)
                     groups.remove(parent)
                     recoveries.append({**parent, "children": ids})
+                    if cache and len(children) > 1:
+                        await cache.save(
+                            batch_keys[i] + ":split",
+                            {"children": [cache.key("review", child.files) for child in children]},
+                        )
                     chunks.extend(children)
                     domains.extend([domains[i]] * len(ids))
                     next_wave.extend(ids)
@@ -3246,6 +3282,7 @@ class ReviewEngine:
                     pr_title,
                     security_llm=self.security_llm,
                     agentic_executor_factory=_security_executor_factory,
+                    **({"checkpoints": cache} if cache else {}),
                     max_hops=self.config.review.agentic_max_hops,
                 ),
             )
@@ -3283,17 +3320,30 @@ class ReviewEngine:
                     pr_source_fetcher = ProviderSourceFetcher(
                         self.provider, pr_info, _source_ref(pr_info)
                     )
-        dependency_task = _asyncio.create_task(
-            dependency_review_pass(
-                self.llm,
-                manifest_files,
-                existing_packages,
-                pr_title,
-                indexing_llm=self.indexing_llm,
+
+        async def run_dependencies() -> PassResult:
+            if not manifest_files:
+                return PassResult()
+            key = cache.key("dependencies", manifest_files) if cache else ""
+            saved = cache.comments(key) if cache else None
+            outcome = (
+                PassResult(saved)
+                if saved is not None
+                else await dependency_review_pass(
+                    self.llm,
+                    manifest_files,
+                    existing_packages,
+                    pr_title,
+                    indexing_llm=self.indexing_llm,
+                )
             )
-            if manifest_files
-            else _asyncio.sleep(0, result=[])
-        )
+            if cache:
+                await cache.record_pass(
+                    key, outcome, failed=bool(outcome.failures), reused=saved is not None
+                )
+            return outcome
+
+        dependency_task = _asyncio.create_task(run_dependencies())
 
         from mira.security.pr_scan import scan_manifest_changes
 
@@ -3582,7 +3632,12 @@ class ReviewEngine:
                 {
                     "files": list(inventory.values()),
                     "groups": sorted(groups, key=lambda group: group["id"]),
-                    "strategy_revision": "v4" if v3 else "bounded",
+                    "strategy_revision": "v5" if v3 else "bounded",
+                    "pass_batches": sorted(
+                        cache.passes, key=lambda item: (item["stage"], item["batch_digest"])
+                    )
+                    if cache
+                    else [],
                     "recoveries": recoveries,
                     **({"review_version": "v3"} if v3 else {}),
                     "estimate": estimate,

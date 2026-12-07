@@ -283,7 +283,12 @@ class ReviewTrace:
                     item["output_tokens"] += usage.get("completion_tokens", 0)
                     item["usage_reported"] |= bool(usage)
                     item["calls_with_usage"] += int(bool(usage))
-                    for timing in ("session_wait_ms", "inference_ms"):
+                    for timing in (
+                        "session_wait_ms",
+                        "turn_wait_ms",
+                        "credential_wait_ms",
+                        "inference_ms",
+                    ):
                         if timing in step:
                             item[timing] = item.get(timing, 0) + step[timing]
             phases = {

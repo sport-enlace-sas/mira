@@ -54,6 +54,13 @@ def for_scenario(provider: Any, scenario: str) -> Any:
     return provider.for_scenario(scenario) if isinstance(provider, FlowProvider) else provider
 
 
+def batch_limit(provider: Any, configured: int) -> int:
+    """Do not build eight competing prompts for a single active credential."""
+    if isinstance(provider, FlowProvider) and provider.shared.get("job_id"):
+        return min(configured, provider.batch_capacity)
+    return configured
+
+
 def quota_key(provider: str, model: str) -> str:
     if provider == "claude-cli" and "fable" in model.lower():
         return "claude-fable"
@@ -263,6 +270,16 @@ class FlowProvider:
         self.runtime, self.scenario, self.snapshot = runtime, scenario, snapshot
         nodes = self._nodes(snapshot[scenario]) if scenario in snapshot else []
         node_connections = [runtime.store.connection(node.connection_id) for node in nodes]
+        self.batch_capacity = max(
+            1,
+            len(
+                {
+                    c["active_credential"]
+                    for c in node_connections
+                    if c.get("enabled") and c.get("active_credential")
+                }
+            ),
+        )
         api_only = bool(node_connections) and all(
             c["provider"] not in {"claude-cli", "codex-cli"} for c in node_connections
         )
@@ -425,51 +442,54 @@ class FlowProvider:
                     step["phase"] = "waiting_for_session"
                     self._publish_run(run)
                     async with AsyncExitStack() as session:
+                        # Waiting for MIRA's own turn is cancellable queue time,
+                        # not a failed OAuth acquisition or an inference attempt.
+                        wait_started = time.monotonic()
+                        if renewal == 0:
+                            deferred = self.scenario in {
+                                "learning",
+                                "walkthrough",
+                                "summary",
+                                "overlap",
+                            }
+                            if (
+                                deferred
+                                or self.shared.get("job_id")
+                                or self.shared.get("adaptive_audit")
+                                or self.shared.get("fair_turns")
+                            ):
+                                session_turns = self.runtime._review_turns.setdefault(
+                                    active_id, ReviewTurns()
+                                )
+                                historical = self.shared.get("is_historical")
+                                background = bool(
+                                    self.shared.get("background")
+                                    or (historical and await asyncio.to_thread(historical))
+                                    or deferred
+                                )
+                                rank = 2 if self.scenario == "learning" else int(deferred)
+                                step["turn_rank"] = rank
+                                step["priority"] = "background" if background else "technical"
+                                pr = (
+                                    self.shared.get("pr_key")
+                                    or self.shared.get("job_id")
+                                    or run["id"]
+                                )
+                                await reservation.enter_async_context(
+                                    session_turns.acquire(
+                                        str(pr),
+                                        background=background,
+                                        rank=rank,
+                                        phase=self.scenario,
+                                    )
+                                )
+                                step["turn_wait_ms"] = int((time.monotonic() - wait_started) * 1000)
                         wait_started = time.monotonic()
                         try:
                             if session_remaining <= 0:
                                 raise TimeoutError()
                             async with asyncio.timeout(session_remaining):
                                 if renewal == 0:
-                                    deferred = self.scenario in {
-                                        "learning",
-                                        "walkthrough",
-                                        "summary",
-                                        "overlap",
-                                    }
-                                    if (
-                                        deferred
-                                        or self.shared.get("job_id")
-                                        or self.shared.get("adaptive_audit")
-                                        or self.shared.get("fair_turns")
-                                    ):
-                                        session_turns = self.runtime._review_turns.setdefault(
-                                            active_id, ReviewTurns()
-                                        )
-                                        historical = self.shared.get("is_historical")
-                                        background = bool(
-                                            self.shared.get("background")
-                                            or (historical and await asyncio.to_thread(historical))
-                                            or deferred
-                                        )
-                                        rank = 2 if self.scenario == "learning" else int(deferred)
-                                        step["turn_rank"] = rank
-                                        step["priority"] = (
-                                            "background" if background else "technical"
-                                        )
-                                        pr = (
-                                            self.shared.get("pr_key")
-                                            or self.shared.get("job_id")
-                                            or run["id"]
-                                        )
-                                        await reservation.enter_async_context(
-                                            session_turns.acquire(
-                                                str(pr), background=background, rank=rank
-                                            )
-                                        )
-                                        step["turn_wait_ms"] = int(
-                                            (time.monotonic() - wait_started) * 1000
-                                        )
                                     await reservation.enter_async_context(
                                         self.runtime.worker_connection(node.connection_id, worker)
                                     )
@@ -480,7 +500,12 @@ class FlowProvider:
                             raise _SessionTimeoutError() from error
                         finally:
                             session_remaining -= time.monotonic() - wait_started
-                            step["session_wait_ms"] = int((node.timeout - session_remaining) * 1000)
+                            step["credential_wait_ms"] = int(
+                                (node.timeout - session_remaining) * 1000
+                            )
+                            step["session_wait_ms"] = (
+                                step.get("turn_wait_ms", 0) + step["credential_wait_ms"]
+                            )
 
                         step["session_acquired_at"] = time.time()
                         step["phase"] = "requesting"

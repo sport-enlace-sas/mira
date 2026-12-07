@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import itertools
+import json
 import logging
 import os
 import re
@@ -12,6 +14,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
+from weakref import WeakValueDictionary
 
 import httpx
 from github import Github, GithubException
@@ -210,6 +213,30 @@ def _normalize_permission(permission: str | None) -> str | None:
     if value == "none":
         return "none"
     return None
+
+
+# Two workers can share a process. Serialize only the final read/submit window,
+# and let GitHub be the durable record after a restart.
+_publication_locks: WeakValueDictionary[tuple, asyncio.Lock] = WeakValueDictionary()
+_FINDING_MARKER = re.compile(r"<!-- mira-finding:([a-f0-9]{64}) -->\s*$")
+
+
+def _normalized_title(title: str) -> str:
+    return " ".join(title.casefold().split())
+
+
+def _finding_id(pr: PRInfo, comment: ReviewComment) -> str:
+    identity = [
+        pr.owner,
+        pr.repo,
+        pr.number,
+        pr.head_sha,
+        comment.path,
+        comment.line,
+        comment.end_line or comment.line,
+        _normalized_title(comment.title) or _normalized_title(comment.body),
+    ]
+    return hashlib.sha256(json.dumps(identity, ensure_ascii=True).encode()).hexdigest()
 
 
 class GitHubProvider(BaseProvider):
@@ -540,18 +567,18 @@ class GitHubProvider(BaseProvider):
             return c.end_line if (c.end_line and c.end_line > c.line) else c.line
 
         review_comments: list[dict[str, str | int]] = []
+        markers: list[str] = []
         for comment in result.comments:
+            marker = _finding_id(pr_info, comment)
+            markers.append(marker)
             body = _format_comment_body(comment, bot_name=bot_name)
             rc: dict[str, str | int] = {
                 "path": comment.path,
-                "body": body,
+                "body": f"{body}\n\n<!-- mira-finding:{marker} -->",
+                "line": _anchor(comment),
             }
-            if comment.end_line and comment.end_line > comment.line:
+            if _anchor(comment) > comment.line:
                 rc["start_line"] = comment.line
-                rc["line"] = comment.end_line
-            else:
-                rc["line"] = comment.line
-
             review_comments.append(rc)
 
         review_body = ""
@@ -561,107 +588,123 @@ class GitHubProvider(BaseProvider):
             review_body += _format_key_issues(result.key_issues)
 
         token = await self._resolve_token()
-        gh = self._make_client(token)
+        # PyGithub's normal retry policy can replay a POST after GitHub already
+        # committed it. Retry reads only, including the read after an ambiguous write.
+        gh = Github(token, base_url=_GITHUB_API_URL, retry=0, timeout=90)
 
         @_retry_transient
-        def _post() -> list[int]:
+        def _target():
             gh_repo = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}")
             pr = gh_repo.get_pull(pr_info.number)
-
+            if pr_info.head_sha:
+                if pr.head.sha != pr_info.head_sha or (
+                    pr_info.base_sha and pr.base.sha != pr_info.base_sha
+                ):
+                    raise ProviderError("PR revision changed before publishing findings")
+                return pr, gh_repo.get_commit(pr_info.head_sha)
             commits = list(pr.get_commits())
             if not commits:
                 raise ProviderError("PR has no commits")
-            latest_commit = commits[-1]
+            return pr, commits[-1]
 
-            # GitHub comment IDs aligned to result.comments (0 = unknown).
-            ids = [0] * len(result.comments)
+        def _post() -> list[int]:
+            pr, latest_commit = _target()
+            known: dict[str, int] = {}
+            unique = {marker: i for i, marker in reversed(list(enumerate(markers)))}
 
+            def _ids() -> list[int]:
+                return [known.get(marker, 0) for marker in markers]
+
+            def _observe(comments, *, own_review: bool = False) -> None:
+                for posted in comments:
+                    if not own_review and (
+                        getattr(posted, "in_reply_to_id", None)
+                        or not posted.user
+                        or _normalize_login(posted.user.login) != _normalize_login(bot_name)
+                    ):
+                        continue
+                    body = posted.body or ""
+                    match = _FINDING_MARKER.search(body)
+                    if match and match[1] in unique:
+                        known[match[1]] = posted.id
+                        continue
+                    # Support pre-marker reviews and unchanged anchors after
+                    # another push. Never match a stale line from another SHA.
+                    line = posted.line
+                    if not line and (own_review or posted.original_commit_id == pr_info.head_sha):
+                        line = posted.original_line
+                    title = _normalized_title(parse_bot_comment_metadata(body).get("title", ""))
+                    for marker, i in unique.items():
+                        c = result.comments[i]
+                        if (
+                            c.path == posted.path
+                            and _anchor(c) == line
+                            and (own_review or (title and _normalized_title(c.title) == title))
+                        ):
+                            known.setdefault(marker, posted.id)
+                            break
+
+            @_retry_transient
+            def _reconcile() -> None:
+                _observe(pr.get_review_comments())
+
+            _reconcile()
+            pending = [i for key, i in unique.items() if key not in known]
+            if not pending:
+                return _ids()
             try:
                 review = pr.create_review(
                     commit=latest_commit,
                     body=review_body,
                     event="COMMENT",
-                    comments=review_comments,  # type: ignore[arg-type]
+                    comments=[review_comments[i] for i in pending],
                 )
-                # Map the posted comments back to ours by (path, anchored line)
-                # so human replies can later link to the exact comment.
+            except Exception as exc:
+                _reconcile()
+                if all(key in known for key in unique):
+                    return _ids()
+                if not isinstance(exc, GithubException) or exc.status != 422:
+                    # No second blind POST, even if the read is eventually consistent.
+                    raise
+                logger.warning("Batch review rejected (422), posting only missing findings")
+            else:
                 try:
-                    by_loc: dict[tuple[str, int], int] = {}
-                    for posted_c in review.get_comments():
-                        ln = posted_c.line
-                        if ln is None:
-                            ln = getattr(posted_c, "original_line", 0) or 0
-                        by_loc[(posted_c.path, ln)] = posted_c.id
-                    for i, c in enumerate(result.comments):
-                        ids[i] = by_loc.get((c.path, _anchor(c)), 0)
+                    _observe(review.get_comments(), own_review=True)
                 except Exception:
                     logger.debug("Could not map review comment IDs", exc_info=True)
-                return ids
-            except GithubException as exc:
-                if exc.status != 422:
-                    raise
-                logger.warning(
-                    "Batch review failed (422: %s), falling back to individual comments",
-                    exc.data,
-                )
+                return _ids()
 
-            # Per-comment fallback via /comments — looser 422 validation
-            # than /reviews. Inlines aren't grouped under a review object,
-            # but they still show up on the PR.
-            posted = 0
-            for i, rc in enumerate(review_comments):
+            # GitHub accepted no batch or a partial batch. Avoid resubmitting
+            # already-visible inlines when falling back to individual requests.
+            for i in pending:
+                marker = markers[i]
+                if marker in known:
+                    continue
+                rc = review_comments[i]
                 try:
-                    kwargs: dict = {
-                        "body": rc["body"],
-                        "commit": latest_commit,
-                        "path": rc["path"],
-                    }
-                    if "line" in rc:
-                        kwargs["line"] = rc["line"]
-                    if "start_line" in rc:
-                        kwargs["start_line"] = rc["start_line"]
-                    logger.info(
-                        "POST /comments commit=%s path=%s line=%s body_len=%d",
-                        getattr(latest_commit, "sha", "?")[:8],
-                        kwargs.get("path"),
-                        kwargs.get("line"),
-                        len(kwargs.get("body", "")),
-                    )
-                    created = pr.create_review_comment(**kwargs)
-                    ids[i] = getattr(created, "id", 0) or 0
-                    posted += 1
-                except GithubException as exc:
-                    if exc.status == 422:
-                        logger.warning(
-                            "Skipping comment on %s:%s — 422 from GitHub: %s",
-                            rc.get("path"),
-                            rc.get("line"),
-                            exc.data,
-                        )
-                    else:
+                    created = pr.create_review_comment(commit=latest_commit, **rc)
+                    known[marker] = getattr(created, "id", 0) or 0
+                except Exception as exc:
+                    if isinstance(exc, GithubException) and exc.status == 422:
+                        logger.warning("Invalid inline anchor %s:%s", rc["path"], rc["line"])
+                        continue
+                    _reconcile()
+                    if marker not in known:
                         raise
-
-            # If every inline failed, post the summary alone so the review still shows up.
-            if posted == 0 and review_body:
+            if not known and review_body:
                 try:
                     pr.create_review(
-                        commit=latest_commit,
-                        body=review_body,
-                        event="COMMENT",
-                        comments=[],
+                        commit=latest_commit, body=review_body, event="COMMENT", comments=[]
                     )
                 except GithubException as exc:
-                    logger.warning(
-                        "Summary-only fallback also failed (%s): %s",
-                        exc.status,
-                        exc.data,
-                    )
+                    logger.warning("Summary fallback rejected (%s)", exc.status)
+            return _ids()
 
-            logger.info("Individual fallback: posted %d/%d comments", posted, len(review_comments))
-            return ids
-
+        lock_key = (asyncio.get_running_loop(), pr_info.owner, pr_info.repo, pr_info.number)
+        lock = _publication_locks.setdefault(lock_key, asyncio.Lock())
         try:
-            return await asyncio.to_thread(_post)
+            async with lock:
+                return await asyncio.to_thread(_post)
         except ProviderError:
             raise
         except Exception as e:

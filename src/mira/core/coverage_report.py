@@ -108,6 +108,7 @@ def build_coverage_manifest(pr: PRInfo, payload: dict, *, job_id: int | None = N
         "counts": counts,
         "files": sorted(files, key=lambda row: row["path"]),
         "groups": payload.get("groups") or [],
+        "pass_batches": payload.get("pass_batches") or [],
         **(
             {"review_version": "v3", "recoveries": payload.get("recoveries") or []}
             if payload.get("review_version") == "v3"
