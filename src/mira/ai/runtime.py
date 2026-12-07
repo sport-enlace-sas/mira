@@ -431,7 +431,9 @@ class FlowProvider:
                                 raise TimeoutError()
                             async with asyncio.timeout(session_remaining):
                                 if renewal == 0:
-                                    if self.shared.get("adaptive_audit"):
+                                    if self.shared.get("adaptive_audit") or self.shared.get(
+                                        "fair_turns"
+                                    ):
                                         session_turns = self.runtime._review_turns.setdefault(
                                             active_id, ReviewTurns()
                                         )
@@ -531,6 +533,8 @@ class FlowProvider:
         )
         worker = self.shared.get("worker") if mode == "real" else None
         node_order = list(enumerate(nodes))
+        timed_out_sessions: set[str] = set()
+        v3 = self.shared.get("live_trial") == "v3"
         try:
             for position, (index, node) in enumerate(node_order):
                 connection = self.runtime.store.connection(node.connection_id)
@@ -541,6 +545,13 @@ class FlowProvider:
                     (m for m in catalog.get("models", []) if m["id"] == node.model), {}
                 )
                 incompatible = ""
+                if v3 and method == "review" and connection["provider"] == "codex-cli":
+                    from mira.llm.codex_cli import CodexCLIProvider
+
+                    if CodexCLIProvider.review_input_too_large(messages):
+                        incompatible = "input_too_large"
+                if active_id in timed_out_sessions:
+                    incompatible = "session_timeout"
                 output_budget = kwargs.get("max_tokens") or self.config.max_tokens
                 context_limit = min(
                     node.context_window, info.get("context_window") or node.context_window
@@ -596,6 +607,10 @@ class FlowProvider:
                                 f"La solicitud requiere aproximadamente {request_size + output_budget} "
                                 f"tokens y el nodo admite {context_limit}. Ajusta el contexto o elige otro modelo"
                                 if incompatible == "context_incompatible"
+                                else "Dividir el lote antes de enviarlo a Codex"
+                                if incompatible == "input_too_large"
+                                else "Esperar un turno de la sesión ocupada"
+                                if incompatible == "session_timeout"
                                 else "Editar el nodo o habilitar la conexión"
                             ),
                         )
@@ -723,6 +738,9 @@ class FlowProvider:
                                         "cause": "quota",
                                     },
                                 )
+                        if v3 and cause == "session_timeout":
+                            timed_out_sessions.add(active_id)
+                            break
                         if cause in {"auth", "quota", "access"}:
                             break
                     finally:

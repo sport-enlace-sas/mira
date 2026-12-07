@@ -1304,13 +1304,19 @@ class GitHubProvider(BaseProvider):
                 return None
 
     async def get_all_bot_threads(
-        self, pr_info: PRInfo, bot_login: str | None = None
+        self, pr_info: PRInfo, bot_login: str | None = None, *, discussion: bool = False
     ) -> list[BotThreadRecord]:
         """Fetch all bot-authored review threads on a PR (resolved and unresolved)."""
         threads: list[BotThreadRecord] = []
         viewer_login: str | None = None
         cursor: str | None = None
 
+        query = _REVIEW_THREADS_QUERY
+        if discussion:
+            query = query.replace(
+                "comments(first: 1)",
+                "replies: comments(last: 4) { nodes { id author { login } body } } comments(first: 1)",
+            )
         while True:
             variables: dict[str, Any] = {
                 "owner": pr_info.owner,
@@ -1319,7 +1325,7 @@ class GitHubProvider(BaseProvider):
                 "cursor": cursor,
             }
             try:
-                data = await self._graphql_request(_REVIEW_THREADS_QUERY, variables)
+                data = await self._graphql_request(query, variables)
             except ProviderError:
                 raise
             except Exception as e:
@@ -1348,6 +1354,17 @@ class GitHubProvider(BaseProvider):
                         is_resolved=bool(node["isResolved"]),
                         is_outdated=bool(node["isOutdated"]),
                         root_comment_node_id=first.get("id") or "",
+                        reply=next(
+                            (
+                                str(item.get("body") or "")[:480]
+                                for item in reversed((node.get("replies") or {}).get("nodes") or [])
+                                if item.get("id") != first.get("id")
+                                and item.get("author")
+                                and _normalize_login(item["author"]["login"])
+                                != _normalize_login(effective_login)
+                            ),
+                            "",
+                        ),
                     )
                 )
 

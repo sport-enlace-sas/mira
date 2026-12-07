@@ -706,6 +706,7 @@ class AppDatabase:
         self._sqlite_conn.execute("PRAGMA journal_mode=WAL")
         self._sqlite_conn.execute("PRAGMA foreign_keys=ON")
         self._sqlite_conn.executescript(_SQLITE_SCHEMA)
+        self._migrate_trial_sqlite()
         # Lightweight migrations for columns added after the original schema.
         # SQLite has no "IF NOT EXISTS" on ALTER, so we probe pragma_table_info.
         user_cols = {r[1] for r in self._sqlite_conn.execute("PRAGMA table_info(users)").fetchall()}
@@ -845,6 +846,34 @@ class AppDatabase:
         self._sqlite_conn.commit()
         logger.info("App database: SQLite at %s", db_path)
 
+    def _migrate_trial_sqlite(self) -> None:
+        conn = self._sqlite_conn
+        assert conn is not None
+        # SQLite cannot widen a CHECK in place. Rebuild only the two assignment
+        # tables atomically, preserving job identities and the original window.
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if "candidate" not in {
+                r[1] for r in conn.execute("PRAGMA table_info(mira_live_trials)")
+            }:
+                conn.execute(
+                    "ALTER TABLE mira_live_trials ADD COLUMN candidate TEXT NOT NULL DEFAULT 'v2'"
+                )
+            for table in ("mira_live_trial_prs", "mira_live_trial_jobs"):
+                ddl = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE name=?", (table,)
+                ).fetchone()[0]
+                if "'v3'" in ddl:
+                    continue
+                conn.execute(f"ALTER TABLE {table} RENAME TO {table}_legacy")
+                definition = next(
+                    sql for sql in LIVE_TRIAL_SCHEMA.split(";") if f"EXISTS {table} (" in sql
+                )
+                conn.execute(definition)
+                conn.execute(f"INSERT INTO {table} SELECT * FROM {table}_legacy")
+                conn.execute(f"DROP TABLE {table}_legacy")
+            conn.execute(next(sql for sql in LIVE_TRIAL_SCHEMA.split(";") if "CREATE INDEX" in sql))
+
     def _init_postgres(self, url: str) -> None:
         self._backend = "postgres"
         try:
@@ -854,6 +883,20 @@ class AppDatabase:
             self._pg_conn = conn
             with conn.cursor() as cur:
                 cur.execute(_PG_SCHEMA)
+                cur.execute(
+                    "ALTER TABLE mira_live_trials ADD COLUMN IF NOT EXISTS candidate TEXT NOT NULL DEFAULT 'v2'"
+                )
+                for table in ("mira_live_trial_prs", "mira_live_trial_jobs"):
+                    check = table + "_arm_check"
+                    cur.execute(
+                        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=%s::regclass AND conname=%s",
+                        (table, check),
+                    )
+                    row = cur.fetchone()
+                    if row and "'v3'" not in row[0]:
+                        cur.execute(
+                            f"ALTER TABLE {table} DROP CONSTRAINT {check}, ADD CONSTRAINT {check} CHECK (arm IN ('v1','v2','v3'))"
+                        )
                 # Lightweight migration for columns added after launch.
                 cur.execute(
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS "
@@ -1688,6 +1731,7 @@ class AppDatabase:
         authoritative: bool = False,
         manual_since: float | None = None,
         reaudit: bool = False,
+        resume: bool = False,
         snapshot_data: str = "",
         version_time: float = 0.0,
         previous_sha: str = "",
@@ -1787,7 +1831,7 @@ class AppDatabase:
                     pr_title,
                     installation_id,
                     int(is_private) if sqlite else is_private,
-                    manual_since is not None,
+                    manual_since is not None and not resume,
                     now + defer_seconds,
                     now,
                     now,
@@ -2039,6 +2083,16 @@ class AppDatabase:
             count = len(cur.fetchall())
         self._pg_commit()
         return count
+
+    def defer_busy_review_job(self, job_id: int) -> None:
+        """A lease collision consumes no AI attempt. Keep its UUID trace for timing."""
+        now = time.time()
+        self._exec(
+            "UPDATE mira_review_jobs SET status='pending', error='review already running', "
+            "attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END, next_attempt_at=?, updated_at=? "
+            "WHERE id=? AND status='running'",
+            (now + 15, now, job_id),
+        )
 
     def finish_review_job(self, job_id: int, *, error: str = "", retry: bool = False) -> None:
         """Complete a job, or schedule a bounded exponential retry.

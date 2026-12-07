@@ -966,6 +966,7 @@ async def self_critique(
     held_back: list[ReviewComment] | None = None,
     strict: bool = False,
     supporting_evidence: str = "",
+    audit_verdicts: bool = False,
 ) -> list[ReviewComment]:
     """Grade each draft comment's evidence and drop the unsupported ones.
 
@@ -1113,6 +1114,17 @@ async def self_critique(
         raise ValueError("A finding lacks verification")
     for i, c in enumerate(comments):
         if i in keep_indices:
+            if audit_verdicts and audit is not None:
+                verdict = verdict_by_idx[i]
+                audit.append(
+                    {
+                        "stage": "self_critique_verified",
+                        "path": c.path,
+                        "line": c.line,
+                        "evidence": verdict["evidence"],
+                        "reason": str(verdict["reason"])[:500],
+                    }
+                )
             continue
         v = verdict_by_idx.get(i)
         evidence = v.get("evidence", "keep=false") if v else "no-verdict"

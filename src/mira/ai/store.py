@@ -486,6 +486,27 @@ class AIStore:
         return json.loads(rows[0][0]) if rows else None
 
     def enqueue_review_report(self, job_id: int, report: dict) -> None:
+        if report.get("trial_arm") == "v3" and "repair_attempt" in report:
+            prior = self.review_report_summaries([job_id]).get(job_id)
+            if (
+                not prior
+                or prior["status"] not in {"partial", "failed"}
+                or any(prior[k] != report["pr"][k] for k in ("head_sha", "base_sha"))
+            ):
+                return
+            report = {**report, "history": prior["history"], "duration_ms": prior["duration_ms"]}
+            self.execute(
+                "UPDATE ai_review_reports SET status='pending',next_attempt_at=?,data=?,summary_data=? "
+                "WHERE job_id=? AND attempts=? AND status IN ('partial','failed')",
+                (
+                    time.time(),
+                    json.dumps(report),
+                    json.dumps(self._review_report_projection(report)),
+                    job_id,
+                    report["repair_attempt"],
+                ),
+            )
+            return
         self.execute(
             "INSERT INTO ai_review_reports(job_id,status,next_attempt_at,data,summary_data) "
             "VALUES(?,'pending',?,?,?) ON CONFLICT(job_id) DO NOTHING",

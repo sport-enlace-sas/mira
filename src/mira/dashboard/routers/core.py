@@ -17,6 +17,7 @@ from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 
 from mira.core.live_trial import configured_trial, job_arms
+from mira.core.trial_metrics import assessment_rows, attribute_feedback, quality
 from mira.dashboard import api as _api
 from mira.dashboard.api import (
     ActivityEventModel,
@@ -222,11 +223,12 @@ def live_review_trial(
         current = configured_trial()
         trial_id = current.id if current else None
     windows = db._rows(
-        "SELECT starts_at,ends_at,repositories FROM mira_live_trials WHERE id=?", (trial_id,)
+        "SELECT starts_at,ends_at,repositories,candidate FROM mira_live_trials WHERE id=?",
+        (trial_id,),
     )
     if not windows:
         return {"trial": None, "arms": {}, "versions": []}
-    start, end, repositories = windows[0]
+    start, end, repositories, candidate = windows[0]
     assigned = dict(
         db._rows(
             "SELECT arm,count(*) FROM mira_live_trial_prs WHERE trial_id=? GROUP BY arm",
@@ -303,6 +305,12 @@ def live_review_trial(
             for attempt in (report or {}).get("history", []):
                 if attempt.get("finished_at"):
                     finished_at = max(finished_at or 0, attempt["finished_at"])
+            result = (latest or {}).get("result") or {}
+            delivered = (
+                report_status == "completed" and report.get("publication") == "github"
+                if report
+                else (result.get("inline_narrative") or result.get("narrative_expected") is False)
+            )
             versions.append(
                 {
                     "job": job_id,
@@ -332,18 +340,51 @@ def live_review_trial(
                     "tokens_complete": finished
                     and tokens is not None
                     and not totals.tokens_partial,
-                    "report_state": report_status,
+                    "report_state": report_status
+                    or ("inline" if result.get("inline_narrative") else None),
+                    "report_complete": bool(checks and finished and delivered),
+                    "recovered_batches": result.get("recovered_batches", 0),
+                    "report_attempts": len((report or {}).get("history", [])),
                     "outcome": (latest or {}).get("result") or None,
                     "error": error or None,
                 }
             )
+    ambiguous = attribute_feedback(versions, assessment_rows(db, start) if versions else [])
     arms = {}
-    for arm in ("v1", "v2"):
+    for arm in ("v1", candidate):
         sample = [v for v in versions if v["arm"] == arm]
         arms[arm] = {
             "assigned_prs": assigned.get(arm, 0),
             "versions": len(sample),
             "states": dict(Counter(v["state"] for v in sample)),
+            "quality": quality(sample),
+            "outcomes": dict(
+                Counter((v["outcome"] or {}).get("conclusion", "unknown") for v in sample)
+            ),
+            "reports": dict(Counter(v["report_state"] or "unrecorded" for v in sample)),
+            "recovered_batches": sum(v["recovered_batches"] for v in sample),
+            "tokens_observed": sum(
+                (v["tokens_observed"] or 0) + v["feedback_tokens_observed"] for v in sample
+            ),
+            "tokens_partial": sum(
+                not v["tokens_complete"] or bool(v["feedback_missing_usage"]) for v in sample
+            ),
+            "time_to_report_ms": _percentiles(
+                [
+                    v["total_elapsed_ms"]
+                    for v in sample
+                    if v["report_complete"] and v["total_elapsed_ms"] is not None
+                ]
+            ),
+            "verified_tokens_per_version": _percentiles(
+                [
+                    v["tokens_observed"] + v["feedback_tokens_observed"]
+                    for v in sample
+                    if v["verified_check_ms"] is not None
+                    and v["tokens_complete"]
+                    and not v["feedback_missing_usage"]
+                ]
+            ),
             "time_to_verified_check_ms": _percentiles(
                 [v["verified_check_ms"] for v in sample if v["verified_check_ms"] is not None]
             ),
@@ -366,6 +407,7 @@ def live_review_trial(
         "enrollment_open": start <= time.time() < end,
         "repositories": json.loads(repositories),
         "assignment_unit": "pull_request",
+        "ambiguous_feedback_threads": ambiguous,
         "arms": arms,
         **({} if summary_only else {"versions": versions}),
     }

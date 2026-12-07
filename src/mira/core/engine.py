@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 from mira.ai.audit import ReviewTrace
 from mira.analysis.severity import classify_severity
 from mira.config import MiraConfig
+from mira.core import review_evidence
 from mira.core.chunker import chunk_files
 from mira.core.context import expand_context
 from mira.core.diff_parser import parse_diff
@@ -28,6 +29,7 @@ from mira.core.flow_orchestrator import (
     assign_flow_domains,
     domain_for_path,
     plan_flow_chunks,
+    split_failed_batch,
 )
 from mira.core.noise_filter import drop_already_posted, filter_noise
 from mira.core.passes import (
@@ -672,6 +674,8 @@ class ReviewEngine:
         self._private_delivery_allowed = private_delivery_guard or (lambda: False)
         self._version_delivery_guarded = private_delivery_guard is not None
         self._defer_narrative = False
+        self.trial_arm = ""
+        self._prior_threads: list[BotThreadRecord] = []
         self._deferred_walkthrough: Callable[[], list[dict[str, str]]] | None = None
         self._technical_check_recorded = False
         self._technical_duration_ms: int | None = None
@@ -976,6 +980,18 @@ class ReviewEngine:
                 **(
                     {
                         "published_check_at": time.time(),
+                        "narrative_expected": self.config.review.walkthrough,
+                        "inline_narrative": bool(
+                            result
+                            and result.walkthrough
+                            and result.walkthrough.summary
+                            and self._published_walkthrough_id
+                        ),
+                        "recovered_batches": len(
+                            (result.coverage_manifest or {}).get("recoveries") or []
+                        )
+                        if result
+                        else 0,
                         "reviewed_base_sha": pr_info.base_sha,
                         "reviewed_head_sha": pr_info.head_sha,
                         "trial_verified": bool(
@@ -993,7 +1009,8 @@ class ReviewEngine:
                         ),
                     }
                     if check_finished
-                    and (getattr(self.llm, "shared", None) or {}).get("live_trial") in ("v1", "v2")
+                    and (getattr(self.llm, "shared", None) or {}).get("live_trial")
+                    in ("v1", "v2", "v3")
                     else {}
                 ),
                 "report_url": report_url,
@@ -1226,6 +1243,7 @@ class ReviewEngine:
         else:
             previous_reviewed_sha, current_sha_already_recorded = _load_review_lineage(pr_info)
         prior_delivery_exists = False
+        prior = None
         if self._defer_narrative and self.trace is not None:
             prior_deliveries = await _asyncio.to_thread(
                 self.trace.writer.store.review_report_summaries, [self.trace.job_id]
@@ -1345,14 +1363,18 @@ class ReviewEngine:
                 all_bot_threads = await self.provider.get_all_bot_threads(
                     pr_info,
                     self.bot_name,
+                    **({"discussion": True} if self.trial_arm == "v3" else {}),
                 )
+                self._prior_threads = all_bot_threads
                 if all_bot_threads and not is_review_rest:
                     review_round = 2
                 resolved_thread_dicts = [
                     {
                         "path": t.path,
                         "line": t.line,
-                        "description": short_thread_description(t.body),
+                        "description": review_evidence.claim_title(t.body)[:180]
+                        if self.trial_arm == "v3"
+                        else short_thread_description(t.body),
                     }
                     for t in all_bot_threads
                     if t.is_resolved
@@ -1726,6 +1748,23 @@ class ReviewEngine:
             )
             narrative_url = narrative_report_url(self.trace.job_id)
 
+        # A successful V3 re-audit may repair a terminal, incomplete report
+        # in place. Keep the old text until the replacement has been verified.
+        repair_report = bool(
+            self.trial_arm == "v3"
+            and prior_delivery_exists
+            and prior
+            and prior.get("status") in {"partial", "failed"}
+            and placeholder_id is not None
+            and self._can_publish()
+            and self._deferred_walkthrough
+            and self.trace
+            and self.trace.result
+            and self.trace.result.get("trial_verified")
+        )
+        if repair_report:
+            current_sha_already_recorded = prior_delivery_exists = False
+
         # Finalize one high-signal report per SHA. Inline findings stay native
         # GitHub/GitLab comments; evolution and impact are compact sections in
         # this same immutable audit comment instead of two diff-like companions.
@@ -1916,6 +1955,17 @@ class ReviewEngine:
                             "comment_id": self._published_walkthrough_id,
                             "bot_name": self.bot_name or "miracodeai",
                             "marker_base_sha": marker_base_sha,
+                            "trial_arm": self.trial_arm,
+                            **(
+                                {"repair_attempt": prior["attempts"]}
+                                if repair_report and prior
+                                else {}
+                            ),
+                            "technical_counts": {
+                                "files": result.reviewed_files,
+                                "findings": len(result.comments),
+                                "failed_batches": len(result.failed_chunks),
+                            },
                             "flows": narrative_flows,
                             "patch_archive": str(archive.path)
                             if isinstance(archive, ArchivedPatch)
@@ -2040,6 +2090,8 @@ class ReviewEngine:
                     pr_info.number,
                     platform=pr_info.platform,
                 )
+                if self.trial_arm == "v3" and self._review_snapshot is not None:
+                    prior = None  # Exact coverage for this SHA supersedes all PR-level progress.
                 prior_reviewed = set(prior.reviewed_paths) if prior else set()
                 prior_skipped = set(prior.skipped_paths) if prior else set()
                 failed_paths = set(result.failed_paths)
@@ -2143,6 +2195,8 @@ class ReviewEngine:
         snapshot = self._review_snapshot
         inventory: dict[str, dict] = {}
         groups: list[dict] = []
+        recoveries: list[dict] = []
+        v3 = self.trial_arm == "v3" and snapshot is not None
         estimate: dict = {}
         only_paths = getattr(self, "_review_only_paths", None)
         if snapshot is not None:
@@ -2460,6 +2514,14 @@ class ReviewEngine:
                 f
                 for f in filtered
                 if domain_for_path(f.path) in {"payments", "authorization", "identity"}
+                or (
+                    v3
+                    and (
+                        domain_for_path(f.path) == "shared"
+                        or set(f.path.lower().split("/"))
+                        & {"common", "shared", "libs", "contracts"}
+                    )
+                )
                 or "/migrations/" in ("/" + f.path)
             ]
             symbols = exported_symbols(definitions)
@@ -2680,7 +2742,7 @@ class ReviewEngine:
 
                 pr_info = self._pr_info
                 checkpoint_prefix = (
-                    f"v1:{pr_info.owner}/{pr_info.repo}:{pr_info.number}:"
+                    f"{'v3' if v3 else 'v1'}:{pr_info.owner}/{pr_info.repo}:{pr_info.number}:"
                     f"{pr_info.base_sha}:{pr_info.head_sha}:"
                 )
                 checkpoint_store = get_store(_app_db)
@@ -2720,17 +2782,29 @@ class ReviewEngine:
                             else base_existing
                         )
                         or None,
-                        code_context=await context_for_group(idx, domains[idx], chunk)
+                        code_context=(
+                            await context_for_group(idx, domains[idx], chunk)
+                            + (
+                                review_evidence.discussion(self._prior_threads, chunk_valid_paths)
+                                if v3
+                                else ""
+                            )
+                        )
                         if domains
                         else code_context_block,
                         learned_rules=learned_rules or None,
                         custom_rules=custom_rules or None,
                         file_history=chunk_history or None,
                         review_round=review_round,
-                        resolved_threads=resolved_threads,
+                        resolved_threads=[
+                            t for t in (resolved_threads or []) if t["path"] in chunk_valid_paths
+                        ]
+                        if v3
+                        else resolved_threads,
                         team_conventions=(
                             team_conventions
                             + f"\nReview the assigned {domains[idx]} flow and its contracts."
+                            + ("\n" + review_evidence.REVIEW_POLICY if v3 else "")
                             + (
                                 " For every significant finding identify the trigger, observable consequence, and evidence at the cited lines."
                                 if self.config.review.adaptive_audit
@@ -2959,11 +3033,26 @@ class ReviewEngine:
                         len(chunks),
                         exc,
                     )
+                    reason = f"review failed ({type(exc).__name__})"
+                    if v3:
+                        causes = {item["cause"] for item in getattr(exc, "causes", [])}
+                        if causes:
+                            reason = "review failed (" + ", ".join(sorted(causes)) + ")"
+                        if causes.intersection(
+                            {
+                                "input_too_large",
+                                "context_incompatible",
+                                "invalid",
+                                "timeout",
+                                "provider",
+                            }
+                        ) or isinstance(exc, TimeoutError):
+                            reason = "retryable batch: " + reason
                     return _ChunkOutcome(
                         failure=_chunk_failure(
                             idx,
                             chunk,
-                            f"review failed ({type(exc).__name__})",
+                            reason,
                             hops=hops,
                             excerpt=raw_response or str(exc),
                         )
@@ -3007,11 +3096,53 @@ class ReviewEngine:
             finally:
                 active_review_group.reset(context)
 
-        async def run_chunks() -> list[_ChunkOutcome]:
-            outcomes = await self._track_stage(
-                "review", _asyncio.gather(*(review_group(i, c) for i, c in enumerate(chunks)))
-            )
-            if self.trace and any(outcome.failure for outcome in outcomes):
+        async def run_batches() -> list[tuple[int, _ChunkOutcome]]:
+            pending = list(range(len(chunks)))
+            leaves: list[tuple[int, _ChunkOutcome]] = []
+            # Two bounded recovery waves. Successful siblings are never re-run.
+            for depth in range(3):
+                wave = await _asyncio.gather(*(review_group(i, chunks[i]) for i in pending))
+                next_wave = []
+                for i, outcome in zip(pending, wave, strict=True):
+                    failure = outcome.failure
+                    if (
+                        not v3
+                        or not failure
+                        or depth == 2
+                        or not (
+                            failure.reason.startswith("retryable batch:")
+                            or failure.reason
+                            in {"structured output failed", "response parse error"}
+                        )
+                    ):
+                        leaves.append((i, outcome))
+                        continue
+                    children = split_failed_batch(chunks[i], self.llm.count_tokens)
+                    # One retry for a tiny, indivisible malformed response.
+                    if (
+                        not children
+                        and depth == 0
+                        and failure.reason in {"structured output failed", "response parse error"}
+                    ):
+                        children = [chunks[i]]
+                    if not children:
+                        leaves.append((i, outcome))
+                        continue
+                    ids = list(range(len(chunks), len(chunks) + len(children)))
+                    parent = next(g for g in groups if g["id"] == i)
+                    groups.remove(parent)
+                    recoveries.append({**parent, "children": ids})
+                    chunks.extend(children)
+                    domains.extend([domains[i]] * len(ids))
+                    next_wave.extend(ids)
+                pending = next_wave
+                if not pending:
+                    break
+            return leaves
+
+        async def run_chunks() -> list[tuple[int, _ChunkOutcome]]:
+            outcomes = await self._track_stage("review", run_batches())
+            if self.trace and any(outcome.failure for _, outcome in outcomes):
                 self.trace.stage_failed("review")
             return outcomes
 
@@ -3125,7 +3256,7 @@ class ReviewEngine:
         all_key_issues: list[KeyIssue] = []
         summaries: list[str] = []
         chunk_failures: list[ChunkFailure] = []
-        for i, outcome in enumerate(chunk_results):
+        for i, outcome in chunk_results:
             if outcome.failure:
                 chunk_failures.append(outcome.failure)
                 logger.warning(
@@ -3205,7 +3336,11 @@ class ReviewEngine:
 
         # Dedupe against still-open threads before self-critique, so we don't
         # spend critique calls on comments we'd discard anyway.
-        if existing_comments:
+        if v3:
+            final_comments = review_evidence.drop_repeated_claims(
+                final_comments, self._prior_threads, audit
+            )
+        if existing_comments and not v3:
             before_drop = final_comments
             final_comments = drop_already_posted(final_comments, existing_comments)
             _audit_stage(audit, "already_posted", before_drop, final_comments)
@@ -3240,7 +3375,8 @@ class ReviewEngine:
                     c
                     for c in candidates
                     if (
-                        c.severity >= Severity.WARNING
+                        v3
+                        or c.severity >= Severity.WARNING
                         or c.source_pass != "main"
                         or locations[(c.path, c.line)] > 1
                         or domain_for_path(c.path) in risk_groups
@@ -3270,6 +3406,14 @@ class ReviewEngine:
                         if r.kind in {"consumer", "test"}
                     )[:8000]
                 )
+                if v3:
+                    context_evidence += review_evidence.comparison(
+                        critique_files,
+                        candidates,
+                        self._prior_threads,
+                        snapshot.merge_base,
+                        getattr(getattr(self, "_pr_info", None), "head_sha", ""),
+                    )
             try:
                 final_comments = await self_critique(
                     self.llm,
@@ -3281,6 +3425,7 @@ class ReviewEngine:
                     audit=audit,
                     held_back=held_back,
                     **({"strict": True, "supporting_evidence": context_evidence} if strict else {}),
+                    **({"audit_verdicts": True} if v3 else {}),
                 )
             except Exception as exc:
                 if strict:
@@ -3300,7 +3445,7 @@ class ReviewEngine:
                 # of the diff was never reviewed.
                 summary = _incomplete_summary(
                     chunk_failures,
-                    len(chunks),
+                    len(chunk_results),
                     original_summary,
                     self._mention(),
                 )
@@ -3369,6 +3514,7 @@ class ReviewEngine:
                 {
                     "files": list(inventory.values()),
                     "groups": sorted(groups, key=lambda group: group["id"]),
+                    **({"recoveries": recoveries, "review_version": "v3"} if v3 else {}),
                     "estimate": estimate,
                     "inventory_complete": True,
                     "merge_base_sha": snapshot.merge_base,
@@ -3395,7 +3541,7 @@ class ReviewEngine:
             ),
             failed_chunks=chunk_failures,
             failed_paths=failed_paths,
-            total_chunks=len(chunks),
+            total_chunks=len(chunk_results),
             security_failures=security_failures,
             dependency_failures=dependency_failures,
             verification_pending=verification_pending,

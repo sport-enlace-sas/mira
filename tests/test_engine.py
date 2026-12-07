@@ -3709,3 +3709,64 @@ async def test_exact_coverage_reviews_separate_flows_and_accounts_for_generated_
     assert result.coverage_manifest["merge_base_sha"] == "c" * 40
     mock_provider.get_pr_diff.assert_not_awaited()
     mock_provider.post_review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arm", ["v1", "v3"])
+async def test_v3_split_retries_preserve_full_coverage_and_v1_control(mock_provider, mock_llm, arm):
+    from mira.core.review_snapshot import ChangedPath, ReviewSnapshot
+
+    paths = ("src/payments/a.ts", "src/payments/b.ts")
+    diff = "".join(
+        f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1 @@\n-old\n+new\n" for p in paths
+    )
+    mock_provider.get_review_snapshot.return_value = ReviewSnapshot(
+        diff, tuple(ChangedPath(p) for p in paths), (), "c" * 40
+    )
+    config = MiraConfig()
+    config.review.exact_coverage = True
+    config.review.adaptive_audit = arm == "v3"
+    config.review.walkthrough = config.review.self_critique = config.review.agentic_tools = False
+    clean = '{"comments":[],"key_issues":[],"summary":"OK","metadata":{"reviewed_files":1}}'
+    mock_llm.review.side_effect = ["", clean, clean]
+    engine = ReviewEngine(config, mock_llm, provider=mock_provider, dry_run=True)
+    engine.trial_arm = arm
+    result = await engine.review_pr("https://github.com/test/repo/pull/1")
+    if arm == "v1":
+        assert result.all_chunks_failed and mock_llm.review.await_count == 1
+        return
+    assert set(result.reviewed_paths) == set(paths) and not result.failed_chunks
+    assert mock_llm.review.await_count == 3
+    manifest = result.coverage_manifest
+    assert manifest["recoveries"][0]["children"] == [1, 2]
+    assert [g["id"] for g in manifest["groups"]] == [1, 2]
+    assert all("regression" in str(call) for call in mock_llm.review.await_args_list)
+
+
+def test_v3_critic_rechecks_resolved_claims_on_current_source():
+    from mira.core.review_evidence import comparison, drop_repeated_claims
+
+    file = parse_diff(
+        "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old()\n+new()\n"
+    ).files[0]
+    finding = ReviewComment(
+        "a.ts", 1, None, Severity.WARNING, "bug", "Broken contract", "Effect", 0.9
+    )
+    thread = BotThreadRecord(
+        "t",
+        "a.ts",
+        1,
+        "**Bug**  \n🛑 Blocker — must fix before merge\n\n**Broken contract**\n\nEffect",
+        True,
+        reply="Expected by RFC 1",
+    )
+    evidence = comparison([file], [finding], [thread], "b" * 40, "a" * 40)
+    assert all(
+        value in evidence
+        for value in ("old()", "new()", "Broken contract", "Expected by RFC 1", "b" * 40, "a" * 40)
+    )
+    assert drop_repeated_claims([finding], [thread], []) == [finding]
+    assert drop_repeated_claims([finding], [replace(thread, is_resolved=False)], []) == []
+    assert drop_repeated_claims(
+        [finding], [replace(thread, is_resolved=False, is_outdated=True)], []
+    ) == [finding]

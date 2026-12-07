@@ -32,6 +32,7 @@ from mira.platforms.handlers import (
     _RESUME_KEYWORDS,
     PAUSE_LABEL,
     _open_store,
+    classify_command,
     run_pr_command,
     run_pr_merged_learning,
     run_thread_reply,
@@ -461,7 +462,7 @@ async def dispatch_github_event(
     number = (payload.get("pull_request") or {}).get("number", 0)
     eligible_trial = trial and repository in trial.repositories and number > 0
     prior_arm = assigned_pr(_get_app_db(), trial, repository, number) if eligible_trial else ""
-    adaptive = prior_arm == "v2" if prior_arm else cfg.review.adaptive_audit
+    adaptive = prior_arm in {"v2", "v3"} if prior_arm else cfg.review.adaptive_audit
     freeze = adaptive and cfg.review.exact_coverage
     retargeted = freeze and action == "edited" and bool((payload.get("changes") or {}).get("base"))
 
@@ -574,7 +575,7 @@ async def dispatch_github_event(
                 raise ValueError("Missing immutable GitHub live trial revision")
             assignment = admit_pr(_get_app_db(), trial, repository, number, received_at=received_at)
             if assignment:
-                freeze = assignment.arm == "v2" and cfg.review.exact_coverage
+                freeze = assignment.arm in {"v2", "v3"} and cfg.review.exact_coverage
         if freeze or assignment:
             # Admission must survive a crash immediately after GitHub receives its ACK.
             snapshot = await handle_pull_request(
@@ -629,7 +630,7 @@ async def dispatch_github_event(
 
             if has_mention(rc_body, names):
                 background_tasks.add_task(handle_thread_reject, payload, app_auth, bot_name)
-            if adaptive:
+            if adaptive or (prior_arm and trial and trial.candidate == "v3"):
                 enqueue_github_thread_feedback(payload, _get_app_db())
             else:
                 background_tasks.add_task(
@@ -860,10 +861,11 @@ async def handle_comment(
             )
             return
         trial = configured_trial()
+        command = classify_command(comment_body, names)
         if (
             trial
             and f"{owner}/{repo}".casefold() in trial.repositories
-            and question.strip().casefold() == "review"
+            and command in {"review", "review_rest"}
         ):
             from fastapi import HTTPException
 
@@ -872,7 +874,7 @@ async def handle_comment(
 
             if not await is_command_allowed(
                 load_config(),
-                "review",
+                command,
                 comment_user,
                 provider=provider,
                 owner=owner,
@@ -883,7 +885,28 @@ async def handle_comment(
             received_at = time.time()
             target = await resolve_pull(app_auth, owner, repo, number, installation_id)
             try:
-                enqueue_resolved_review(target, received_at, reaudit=True)
+                if command == "review_rest":
+                    db = _get_app_db()
+                    progress = db.get_pr_review_progress(owner, repo, number, platform="github")
+                    # Only suppress a resume when this exact version is complete.
+                    rows = db._rows(
+                        "SELECT j.status FROM mira_review_jobs j LEFT JOIN mira_live_trial_jobs t ON j.id=t.job_id "
+                        "WHERE j.platform='github' AND j.owner=? AND j.repo=? AND j.pr_number=? "
+                        "AND j.head_sha=? AND (j.base_sha=? OR (j.base_sha='' AND t.event_base=?))",
+                        (owner, repo, number, target.head, target.base, target.base),
+                    )
+                    if (
+                        rows
+                        and rows[0][0] == "completed"
+                        and progress
+                        and db.get_last_reviewed_sha(owner, repo, number, platform="github")
+                        == target.head
+                        and not progress.skipped_paths
+                    ):
+                        return
+                    enqueue_resolved_review(target, received_at, reaudit=True, resume=True)
+                else:
+                    enqueue_resolved_review(target, received_at, reaudit=True)
             except HTTPException as exc:
                 if exc.status_code != 409:
                     raise

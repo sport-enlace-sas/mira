@@ -54,7 +54,9 @@ def test_balanced_new_prs_are_sticky_and_window_does_not_restart(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_webhook_assigns_one_visible_engine_per_pr_and_sha(tmp_path, monkeypatch):
+@pytest.mark.parametrize("candidate", ["v2", "v3"])
+async def test_webhook_assigns_one_visible_engine_per_pr_and_sha(tmp_path, monkeypatch, candidate):
+    monkeypatch.setenv("MIRA_LIVE_TRIAL_CANDIDATE", candidate)
     monkeypatch.setenv("MIRA_LIVE_TRIAL_ID", "canary")
     monkeypatch.setenv("MIRA_LIVE_TRIAL_REPOS", "org/api")
     db = AppDatabase(str(tmp_path / "db"))
@@ -89,21 +91,22 @@ async def test_webhook_assigns_one_visible_engine_per_pr_and_sha(tmp_path, monke
     rows = db.list_review_jobs()
     assert len(rows) == 4
     arms = job_arms(db, [j.id for j in rows])
-    assert set(arms.values()) == {"v1", "v2"}
+    assert set(arms.values()) == {"v1", candidate}
     for job in rows:
         assert assigned_pr(db, trial, "org/api", job.pr_number) == arms[job.id]
-        assert bool(job.base_sha) == (arms[job.id] == "v2")
+        assert bool(job.base_sha) == (arms[job.id] == candidate)
     assert db._rows("SELECT COUNT(DISTINCT event_base) FROM mira_live_trial_jobs") == [(1,)]
 
 
-def test_concurrent_postgres_admission_remains_even_and_idempotent():
+@pytest.mark.parametrize("candidate", ["v2", "v3"])
+def test_concurrent_postgres_admission_remains_even_and_idempotent(candidate):
     url = os.getenv("MIRA_ADMISSION_TEST_POSTGRES_URL")
     if not url:
         pytest.skip("CI PostgreSQL")
     from concurrent.futures import ThreadPoolExecutor
 
     db = AppDatabase(url)
-    trial = LiveTrial("test-" + uuid4().hex, frozenset({"trial/repository"}))
+    trial = LiveTrial("test-" + uuid4().hex, frozenset({"trial/repository"}), candidate)
     start_trial(db, trial)
     numbers = [1, 2, 7, 11, 4, 9, 6, 3, 5, 8] * 2
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -111,7 +114,7 @@ def test_concurrent_postgres_admission_remains_even_and_idempotent():
     assert db._rows(
         "SELECT arm,count(*) FROM mira_live_trial_prs WHERE trial_id=? GROUP BY arm ORDER BY arm",
         (trial.id,),
-    ) == [("v1", 5), ("v2", 5)]
+    ) == [("v1", 5), (candidate, 5)]
 
 
 def test_report_keeps_cancellations_and_background_costs_separate(tmp_path, monkeypatch):
@@ -199,7 +202,8 @@ def test_report_keeps_cancellations_and_background_costs_separate(tmp_path, monk
 
 
 @pytest.mark.asyncio
-async def test_workers_apply_the_persisted_arm_to_the_engine(tmp_path, monkeypatch):
+@pytest.mark.parametrize("candidate", ["v2", "v3"])
+async def test_workers_apply_the_persisted_arm_to_the_engine(tmp_path, monkeypatch, candidate):
     import asyncio
     import json
     from dataclasses import asdict
@@ -212,6 +216,7 @@ async def test_workers_apply_the_persisted_arm_to_the_engine(tmp_path, monkeypat
 
     db = AppDatabase(str(tmp_path / "workers.db"))
     monkeypatch.setenv("MIRA_LIVE_TRIAL_ID", "worker-test")
+    monkeypatch.setenv("MIRA_LIVE_TRIAL_CANDIDATE", candidate)
     monkeypatch.setenv("MIRA_LIVE_TRIAL_REPOS", "org/api")
     trial = configured_trial()
     start_trial(db, trial)
@@ -226,7 +231,7 @@ async def test_workers_apply_the_persisted_arm_to_the_engine(tmp_path, monkeypat
             "t", "", "main", "topic", url, pr, "org", "api", head_sha="a" * 40, base_sha="b" * 40
         )
         info_by_url[url] = info
-        expected[pr] = arm.arm == "v2"
+        expected[pr] = arm.arm == candidate
         db.enqueue_review_job(
             owner="org",
             repo="api",
@@ -251,6 +256,7 @@ async def test_workers_apply_the_persisted_arm_to_the_engine(tmp_path, monkeypat
     finished = asyncio.Event()
 
     async def review(_provider, owner, repo, number, *args, **kwargs):
+        assert kwargs["trial_arm"] == (candidate if expected[number] else "v1")
         observed[number] = kwargs["adaptive_override"]
         if len(observed) == len(expected):
             finished.set()
@@ -268,3 +274,104 @@ async def test_workers_apply_the_persisted_arm_to_the_engine(tmp_path, monkeypat
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
     assert observed == expected and set(observed.values()) == {True, False}
+
+
+def test_v3_legacy_schema_history_and_restart(tmp_path, monkeypatch):
+    import sqlite3
+
+    from mira.core.live_trial import SCHEMA
+    from mira.dashboard.routers import core
+
+    file = tmp_path / "legacy.db"
+    with sqlite3.connect(file) as conn:
+        conn.executescript(
+            SCHEMA.replace(",'v3'", "").replace(", candidate TEXT NOT NULL DEFAULT 'v2'", "")
+        )
+        conn.execute("""INSERT INTO mira_live_trials VALUES ('old',1,2,'["org/api"]')""")
+        conn.execute("INSERT INTO mira_live_trial_prs VALUES ('old','org/api',7,'v2',1)")
+        conn.execute(
+            "INSERT INTO mira_live_trial_jobs VALUES (90,'old','v2','base','head',1,'rev','dep')"
+        )
+    db = AppDatabase(str(file))
+    assert job_arms(db, [90]) == {90: "v2"}
+    trial = LiveTrial("new", frozenset({"org/api"}), "v3")
+    start_trial(db, trial, now=100)
+    with pytest.raises(ValueError, match="candidate"):
+        start_trial(db, replace(trial, candidate="v2"), now=101)
+    seen = [admit_pr(db, trial, "org/api", number, received_at=110).arm for number in range(15, 25)]
+    assert seen.count("v1") == seen.count("v3") == 5
+    assert start_trial(db, trial, now=200000) == (100, 100 + WINDOW_SECONDS)
+    assert admit_pr(db, trial, "org/api", 17, received_at=200000).arm == seen[2]
+    assert admit_pr(db, trial, "org/api", 30, received_at=200000) is None
+    monkeypatch.setattr(core._api, "_app_db", db)
+    monkeypatch.setattr(core._api, "_require_admin", lambda _: None)
+    monkeypatch.setattr("mira.ai.api.get_store", lambda _: None)
+    assert set(core.live_review_trial(None, "old")["arms"]) == {"v1", "v2"}
+    assert set(core.live_review_trial(None, "new")["arms"]) == {"v1", "v3"}
+
+
+def test_v3_feedback_exact_sha_one_vote_and_separate_human_confirmation():
+    from mira.core.trial_metrics import attribute_feedback, quality
+
+    versions = [
+        {"repository": "Org/api", "pr": 2, "head": head, "received_at": 1} for head in "abcc"
+    ]
+
+    def row(rule, head, root, verdict, status="pending"):
+        return {
+            "owner": "org",
+            "repo": "api",
+            "status": status,
+            "id": rule,
+            "created_at": 3,
+            "decided_by": "reviewer" if status == "approved" else "",
+            "evidence": {
+                "sha": head,
+                "pr": 2,
+                "finding_comment_id": root,
+                "reply_comment_id": rule,
+                "verdict": verdict,
+                "usage": {"prompt_tokens": 12, "completion_tokens": 3},
+            },
+        }
+
+    rows = [
+        row(1, "a", 10, "correct"),
+        row(2, "a", 10, "incorrect", "approved"),
+        row(3, "a", 10, "correct"),
+        row(4, "a", 11, "correct"),
+        row(5, "a", 12, "inconclusive"),
+        row(6, "b", 12, "incorrect", "rejected"),
+        row(7, "c", 13, "correct"),
+        row(8, "d", 14, "correct"),
+    ]
+    assert attribute_feedback(versions, rows) == 1
+    scores = quality(versions[:1])
+    assert scores["threads"] == 3 and scores["pending"] == 2
+    assert scores["approved"]["precision"] == 0
+    assert scores["provisional"]["precision"] == 0.5
+    assert scores["provisional"]["precision_per_pr"] == 0.5
+    assert scores["approved"]["prs"] == 1
+    assert scores["provisional"]["inconclusive"] == 1
+    assert versions[0]["feedback_tokens_observed"] == 75
+    assert quality(versions[1:])["provisional"]["precision"] is None
+
+
+def test_busy_lease_defers_without_consuming_an_attempt(tmp_path):
+    db = AppDatabase(str(tmp_path / "queue.db"))
+    db.enqueue_review_job(
+        owner="a",
+        repo="b",
+        pr_number=1,
+        head_sha="f" * 40,
+        pr_url="url",
+        pr_title="PR",
+        installation_id=1,
+        is_private=True,
+    )
+    job = db.claim_next_review_job()
+    db.defer_busy_review_job(job.id)
+    assert db.claim_next_review_job() is None
+    db._exec("UPDATE mira_review_jobs SET next_attempt_at=0")
+    retried = db.claim_next_review_job()
+    assert retried.id == job.id and retried.attempts == 1

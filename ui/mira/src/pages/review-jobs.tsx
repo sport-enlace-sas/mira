@@ -506,17 +506,31 @@ function LiveTrialResults() {
   if (!data.trial) return <p className="mt-3 text-sm">Sin piloto configurado.</p>
   return <div className="mt-3 space-y-3 text-sm">
     <p>{data.enrollment_open ? "Admisión abierta" : "Admisión cerrada"} · {new Date(data.starts_at * 1000).toLocaleString()} – {new Date(data.ends_at * 1000).toLocaleString()}</p>
-    <div className="grid gap-3 sm:grid-cols-2">{(["v1", "v2"] as const).map((version) => {
-      const arm = data.arms[version]
+    <div className="grid gap-3 sm:grid-cols-2">{Object.entries(data.arms).map(([version, arm]) => {
       const time = arm.time_to_verified_check_ms
-      const tokens = arm.total_tokens_per_version
+      const tokens = arm.verified_tokens_per_version
+      const report = arm.time_to_report_ms
+      const { approved, provisional } = arm.quality
+      const precision = (value: number | null) => value == null ? "Sin veredicto" : value.toLocaleString("es", { style: "percent", maximumFractionDigits: 1 })
       return <section key={version} className="space-y-1 rounded-lg border p-3">
         <h3 className="font-semibold">{version.toUpperCase()} · {arm.assigned_prs} PR · {arm.versions} versiones</h3>
         <p>Tiempo mediano al check verificado · {time.median == null ? "Pendiente" : formatDuration(time.median)} ({time.measured} medidos)</p>
-        <p>Tokens medianos totales · {tokens.median == null ? "Pendiente" : TOKEN_FORMATTER.format(tokens.median)} ({tokens.measured} medidos)</p>
+        <p>P90 del check · {time.p90 == null ? "Pendiente" : formatDuration(time.p90)}</p>
+        <p>Informe completo · {report.median == null ? "Pendiente" : formatDuration(report.median)} ({report.measured} entregados)</p>
+        <p>Tokens por versión verificada · {tokens.median == null ? "Pendiente" : TOKEN_FORMATTER.format(tokens.median)} ({tokens.measured} medidos)</p>
+        <p>Consumo observado · {TOKEN_FORMATTER.format(arm.tokens_observed)} tokens · {arm.tokens_partial} sin medición completa</p>
+        <p>Incompletas · {arm.outcomes.incomplete ?? 0} · Informes parciales o fallidos · {(arm.reports.partial ?? 0) + (arm.reports.failed ?? 0)}</p>
         <p>Fallidas · {arm.states.failed ?? 0} · Canceladas · {arm.states.cancelled ?? 0} · Reemplazadas · {arm.states.superseded ?? 0}</p>
+        <div className="mt-3 space-y-1 border-t pt-3">
+          <h4 className="font-medium">Aciertos en hilos evaluados</h4>
+          <p>Con aprobación humana · {precision(approved.precision)} ({approved.correct} de {approved.decided})</p>
+          <p>Estimación de IA · {precision(provisional.precision)} ({provisional.correct} aciertos, {provisional.incorrect} errores)</p>
+          <p>Estimación con igual peso por PR · {precision(provisional.precision_per_pr)} ({provisional.prs} PR)</p>
+          <p>{provisional.inconclusive} inconclusos · {arm.quality.pending} pendientes de aprobación · {provisional.fixed} correcciones verificadas</p>
+        </div>
       </section>
     })}</div>
+    <p className="text-muted-foreground">Medianas desde la recepción del evento. El consumo incluye reintentos, informes y evaluaciones registradas. Cada hallazgo cuenta una vez por SHA. Los hilos sin veredicto quedan fuera del porcentaje. {data.ambiguous_feedback_threads > 0 && `${data.ambiguous_feedback_threads} hilos con varias bases quedaron sin atribuir.`}</p>
     <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" disabled={loading} onClick={() => setReload(reload + 1)}>Actualizar mediciones</Button>
       <Button variant="outline" size="sm" asChild><a href="/api/review-trial" target="_blank" rel="noreferrer">Datos por SHA</a></Button></div>
   </div>
@@ -639,7 +653,7 @@ export function ReviewJobsPage() {
 
       {isAdmin && <ReviewContingency refresh={refresh} onChange={refreshJobs} />}
       {isAdmin && <details className="rounded-xl border bg-card p-3.5 sm:p-4" onToggle={(event) => setTrialOpen(event.currentTarget.open)}>
-        <summary className="cursor-pointer font-medium">Comparación V1 y V2</summary>
+        <summary className="cursor-pointer font-medium">Comparación del piloto · tiempo, tokens y aciertos</summary>
         {trialOpen && <LiveTrialResults />}
       </details>}
 

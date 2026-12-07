@@ -216,6 +216,8 @@ class ReportMeter:
             if usage
             else None,
             "tokens_partial": len(steps) > len(usage),
+            "session_wait_ms": sum(step.get("session_wait_ms", 0) for step in steps),
+            "inference_ms": sum(step.get("inference_ms", 0) for step in steps),
         }
 
 
@@ -260,7 +262,10 @@ async def attempt_report_delivery(
         await cancel_delivery()
         return
 
+    v3 = report.get("trial_arm") == "v3"
     requested_flows = _pending_flows(flows)
+    if v3:
+        requested_flows = requested_flows[:4]
     needs_generation = (
         not report.get("summary")
         or diagram_requested
@@ -271,18 +276,27 @@ async def attempt_report_delivery(
         reason = setup_error or "provider_unavailable"
     if needs_generation and llm is not None:
         try:
-            raw = await asyncio.wait_for(
-                _generate_report(llm, report, requested_flows), _REPORT_TIMEOUT_SECONDS
-            )
+            generation = _generate_report(llm, report, requested_flows)
+            # Managed nodes already have independent session and inference
+            # deadlines. A five-minute outer timer used to cancel both in queue.
+            if v3 and isinstance(llm, FlowProvider):
+                raw = await generation
+            else:
+                raw = await asyncio.wait_for(generation, _REPORT_TIMEOUT_SECONDS)
             narrative = parse_walkthrough_response(raw)
             summary = " ".join(narrative.summary.split())[:700]
-            report["summary"] = summary or report.get("summary", "")
-            if diagram_requested and narrative.sequence_diagram:
+            if not v3 or not report.get("summary"):
+                report["summary"] = summary or report.get("summary", "")
+            if (
+                diagram_requested
+                and narrative.sequence_diagram
+                and not (v3 and report.get("diagram"))
+            ):
                 diagram = harden_mermaid(narrative.sequence_diagram)
                 # Keep room for the summary and the audited comment scaffolding.
                 if diagram and len(diagram.encode("utf-8")) <= 2_400:
                     report["diagram"] = diagram
-            _record_flows(flows, narrative.flow_diagrams)
+            _record_flows(requested_flows, narrative.flow_diagrams)
             if not report.get("summary"):
                 reason = "missing_summary"
             elif _pending_flows(flows):
@@ -300,6 +314,24 @@ async def attempt_report_delivery(
         except Exception as exc:
             reason = exc.code if isinstance(exc, LLMError) else type(exc).__name__
 
+    # Page large narratives and reset the retry budget only when the entire
+    # requested page succeeded. A single faulty flow cannot loop indefinitely.
+    page_done = (
+        v3
+        and reason == "missing_flow_diagrams"
+        and bool(requested_flows)
+        and not _pending_flows(requested_flows)
+    )
+    failures = int(report.get("failures", 0)) + 1 if v3 else attempt
+    if v3 and reason and not page_done and failures >= _MAX_ATTEMPTS and not report.get("summary"):
+        counts = report.get("technical_counts") or {}
+        if counts:
+            report["summary"] = (
+                f"Resumen automático del registro técnico. Archivos revisados {counts['files']}. "
+                f"Hallazgos {counts['findings']}. Lotes fallidos {counts['failed_batches']}. "
+                "La explicación de IA quedó incompleta."
+            )
+            report["technical_fallback"] = True
     history = {
         "attempt": attempt,
         "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
@@ -317,7 +349,7 @@ async def attempt_report_delivery(
 
     body_ready = bool(report.get("summary"))
     diagram_ready = bool(report.get("diagram")) if diagram_requested else None
-    retrying = bool(reason) and attempt < _MAX_ATTEMPTS
+    retrying = page_done or (bool(reason) and failures < _MAX_ATTEMPTS)
     if not await asyncio.to_thread(allowed):
         history.update(outcome="cancelled")
         await cancel_delivery()
@@ -350,7 +382,8 @@ async def attempt_report_delivery(
         except Exception as exc:
             delivered = False
             reason = type(exc).__name__
-            retrying = attempt < _MAX_ATTEMPTS
+            page_done = False
+            retrying = failures < _MAX_ATTEMPTS
         else:
             if not delivered:
                 if not await asyncio.to_thread(allowed):
@@ -361,6 +394,10 @@ async def attempt_report_delivery(
                 retrying = False
         report["publication"] = "github" if delivered else "failed"
 
+    if v3:
+        report["failures"] = 0 if page_done else failures
+        if page_done:
+            reason = "next_flow_page"
     duration = max(0, int((time.monotonic() - started) * 1000))
     history.update(
         finished_at=time.time(),
@@ -408,7 +445,7 @@ async def attempt_report_delivery(
         attempt,
         report,
         status=status,
-        delay=_RETRY_SECONDS[attempt - 1] if retrying else 0,
+        delay=_RETRY_SECONDS[failures - 1] if retrying and not page_done else 0,
     )
 
 
@@ -438,6 +475,7 @@ async def _consume_reports(store: AIStore, app_auth: GitHubAppAuth) -> None:
             if isinstance(llm, FlowProvider):
                 llm.shared.update(
                     job_id=str(job_id),
+                    live_trial=report.get("trial_arm"),
                     adaptive_audit=True,
                     background=True,
                     audit_trace=meter,

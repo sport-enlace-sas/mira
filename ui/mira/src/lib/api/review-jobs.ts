@@ -20,18 +20,37 @@ interface TrialMetric {
   p90: number | null
 }
 
+interface TrialScore {
+  correct: number
+  incorrect: number
+  inconclusive: number
+  decided: number
+  precision: number | null
+  prs: number
+  precision_per_pr: number | null
+  fixed: number
+}
+
 interface LiveArm {
   assigned_prs: number
   versions: number
   states: Record<string, number>
   time_to_verified_check_ms: TrialMetric
   total_tokens_per_version: TrialMetric
+  verified_tokens_per_version: TrialMetric
+  time_to_report_ms: TrialMetric
+  outcomes: Record<string, number>
+  reports: Record<string, number>
+  tokens_observed: number
+  tokens_partial: number
+  recovered_batches: number
+  quality: { threads: number, pending: number, rejected_assessments: number, provisional: TrialScore, approved: TrialScore }
 }
 
 export const reviewJobsApi = {
   liveReviewTrial: () => fetchJson<{
     trial: string | null, enrollment_open: boolean, starts_at: number, ends_at: number,
-    arms: Record<"v1" | "v2", LiveArm>,
+    arms: Record<string, LiveArm>, ambiguous_feedback_threads: number,
   }>("/api/review-trial?summary_only=true"),
   queueManualReview: (url: string, reaudit: boolean) =>
     postJson<{ url: string, head_sha: string }>("/api/review-jobs/manual", { url, reaudit }),

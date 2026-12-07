@@ -429,3 +429,86 @@ async def test_private_historical_delivery_uses_job_pair_and_honors_manual_cance
         assert not store.review_report_delivery_allowed(
             parent.id, {**payload, "pr": {**payload["pr"], "base_sha": "d" * 40}}
         )
+
+
+@pytest.mark.asyncio
+async def test_v3_report_pages_resume_without_replacing_the_summary(tmp_path):
+    store, _, payload, _ = _setup(tmp_path)
+    payload.update(
+        trial_arm="v3",
+        comment_id=None,
+        flows=[{"id": str(i), "status": "pending", "examples": []} for i in range(6)],
+    )
+    store.enqueue_review_report(42, payload)
+    llm = SimpleNamespace(
+        complete_with_tools=AsyncMock(
+            side_effect=[
+                json.dumps(
+                    {
+                        "summary": str(page),
+                        "sequence_diagram": "graph LR\nA --> B\n",
+                        "flow_diagrams": [
+                            {"id": str(i), "cases": [], "reason": "Only metadata"} for i in ids
+                        ],
+                    }
+                )
+                for page, ids in [(1, range(4)), (2, range(4, 6))]
+            ]
+        )
+    )
+    await attempt_report_delivery(store, *store.claim_review_report(), None, llm)
+    second = store.claim_review_report()
+    assert second[2]["history"][0]["outcome"] == "next_flow_page"
+    assert second[2]["failures"] == 0
+    await attempt_report_delivery(store, *second, None, llm)
+    detail = store.review_report_detail(42)
+    assert detail["summary"] == "1"
+    report = store.review_report_summaries([42])[42]
+    assert report["status"] == "completed"
+    assert report["history"][-1]["flows_requested"] == ["4", "5"]
+
+
+@pytest.mark.asyncio
+async def test_v3_unavailable_report_stays_partial_and_labels_technical_fallback(
+    tmp_path, monkeypatch
+):
+    store, _, payload, _ = _setup(tmp_path)
+    monkeypatch.setattr(report_delivery, "_RETRY_SECONDS", (0, 0))
+    payload.update(
+        trial_arm="v3",
+        comment_id=None,
+        technical_counts={"files": 12, "findings": 3, "failed_batches": 1},
+    )
+    store.enqueue_review_report(42, payload)
+    for _ in range(3):
+        await attempt_report_delivery(store, *store.claim_review_report(), None, None)
+    assert store.claim_review_report() is None
+    report = store.review_report_summaries([42])[42]
+    assert report["status"] == "partial" and report["diagram_status"] == "failed"
+    assert "Archivos revisados 12" in store.review_report_detail(42)["summary"]
+    assert len(report["history"]) == 3
+
+
+@pytest.mark.asyncio
+async def test_v3_reaudit_repairs_only_same_terminal_pair_and_keeps_attempt_costs(
+    tmp_path, monkeypatch
+):
+    store, _, payload, _ = _setup(tmp_path)
+    monkeypatch.setattr(report_delivery, "_RETRY_SECONDS", (0, 0))
+    payload.update(trial_arm="v3", comment_id=None, diagram_requested=False)
+    store.enqueue_review_report(42, payload)
+    for _ in range(3):
+        await attempt_report_delivery(store, *store.claim_review_report(), None, None)
+    assert store.review_report_detail(42)["status"] == "failed"
+    payload["repair_attempt"] = 3
+    store.enqueue_review_report(42, {**payload, "pr": {**payload["pr"], "base_sha": "c" * 40}})
+    assert store.claim_review_report() is None
+    store.enqueue_review_report(42, payload)
+    llm = SimpleNamespace(
+        walkthrough=AsyncMock(return_value='{"summary":"Repaired","change_groups":[]}')
+    )
+    await attempt_report_delivery(store, *store.claim_review_report(), None, llm)
+    result = store.review_report_summaries([42])[42]
+    assert result["status"] == "completed" and len(result["history"]) == 4
+    store.enqueue_review_report(42, payload)
+    assert store.claim_review_report() is None
