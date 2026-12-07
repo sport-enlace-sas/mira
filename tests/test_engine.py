@@ -3778,3 +3778,58 @@ def test_v3_critic_rechecks_resolved_claims_on_current_source():
     assert drop_repeated_claims(
         [finding], [replace(thread, is_resolved=False, is_outdated=True)], []
     ) == [finding]
+
+
+@pytest.mark.asyncio
+async def test_resume_uses_only_pending_batches_despite_new_threads_and_preserves_split(
+    mock_provider,
+    mock_llm,
+    tmp_path,
+    monkeypatch,
+):
+    from mira.ai.store import AIStore
+    from mira.core.review_snapshot import ChangedPath, ReviewSnapshot
+    from mira.dashboard.db import AppDatabase
+
+    store = AIStore(AppDatabase(str(tmp_path / "mira.db")))
+    monkeypatch.setattr("mira.ai.api.get_store", lambda _: store)
+    paths = ("src/payments/a.ts", "src/payments/b.ts")
+    diff = "".join(
+        f"diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1 +1 @@\n-old\n+new\n" for p in paths
+    )
+    snapshot = ReviewSnapshot(diff, tuple(ChangedPath(p) for p in paths), (), "c" * 40)
+    config = MiraConfig()
+    config.review.exact_coverage = config.review.adaptive_audit = True
+    config.review.walkthrough = config.review.self_critique = config.review.agentic_tools = False
+    config.review.security_pass = True
+    clean = '{"comments":[],"key_issues":[],"summary":"OK","metadata":{"reviewed_files":1}}'
+    mock_llm.review.side_effect = ["", clean, RuntimeError("unavailable"), clean, clean, clean]
+
+    async def run(head, title):
+        trace = ReviewTrace(SimpleNamespace(submit=MagicMock()), 1355, 1, 1)
+        engine = ReviewEngine(
+            config, mock_llm, provider=mock_provider, trace=trace, resume_checkpoints=True
+        )
+        engine.trial_arm = "v3"
+        engine._review_snapshot = snapshot
+        engine._pr_info = replace(mock_provider.get_pr_info.return_value, head_sha=head * 40)
+        if title:
+            engine._prior_threads = [BotThreadRecord("t", paths[0], 1, title, False)]
+        return await engine._review_diff_internal(diff, pr_title=title)
+
+    first = await run("a", "")
+    assert mock_llm.review.await_count == 3 and len(first.failed_chunks) == 1
+    assert len(first.reviewed_paths) == 1
+    second = await run("a", "New discussion")
+    assert mock_llm.review.await_count == 4
+    assert sorted(second.reviewed_paths) == sorted(paths)
+    assert [g["reused"] for g in second.coverage_manifest["groups"]] == [True, False]
+    assert second.coverage_manifest["pass_batches"][0]["reused"]
+    assert second.coverage_manifest["recoveries"][0]["reused"]
+    third = await run("a", "Another comment")
+    assert mock_llm.review.await_count == 4
+    assert all(g["reused"] for g in third.coverage_manifest["groups"])
+    fresh = await run("d", "Another commit")
+    assert mock_llm.review.await_count == 5
+    assert not fresh.coverage_manifest["pass_batches"][0]["reused"]
+    assert not any(g["reused"] for g in fresh.coverage_manifest["groups"])

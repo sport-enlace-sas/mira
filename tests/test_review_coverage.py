@@ -234,3 +234,72 @@ def test_consumer_pending_remains_auditable_without_disclosing_its_name_in_the_p
     markdown = _render(manifest)
     assert "Dependent coverage pending" in markdown
     assert repository not in markdown
+
+
+def test_batch_identity_includes_policy_phase_flow_and_exact_ranges(tmp_path):
+    from dataclasses import replace
+
+    from mira.core.batch_checkpoints import BatchCheckpoints
+    from mira.models import FileChangeType, FileDiff, HunkInfo
+
+    store = AIStore(AppDatabase(str(tmp_path / "mira.db")))
+    batch = FileDiff("src/code.py", FileChangeType.MODIFIED, [HunkInfo(1, 1, 1, 1, "-a\\n+b")])
+    cache = BatchCheckpoints(
+        store,
+        "v3:org/repo:1355:base:head:",
+        "policy1",
+        "model",
+        {"review": {"id": "a", "version": 1}},
+        {},
+    )
+    key = cache.key("review", [batch])
+    assert key == cache.key("review", [batch])
+    assert key != cache.key("security", [batch])
+    assert key != cache.key(
+        "review", [replace(batch, hunks=[replace(batch.hunks[0], target_start=3)])]
+    )
+    assert key != cache.key(
+        "review", [replace(batch, hunks=[replace(batch.hunks[0], content="other")])]
+    )
+    cache.flows["review"]["id"] = "b"
+    assert key != cache.key("review", [batch])
+    cache.flows["review"]["id"] = "a"
+    cache.policy = "policy2"
+    assert key != cache.key("review", [batch])
+
+
+@pytest.mark.asyncio
+async def test_security_resume_only_retries_failed_batches(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from mira.core import passes
+    from mira.core.batch_checkpoints import BatchCheckpoints
+    from mira.models import FileChangeType, FileDiff, ReviewChunk
+
+    store = AIStore(AppDatabase(str(tmp_path / "mira.db")))
+    files = [FileDiff("a.py", FileChangeType.ADDED), FileDiff("b.py", FileChangeType.MODIFIED)]
+    chunks = [ReviewChunk(files=[f], token_estimate=10) for f in files]
+    monkeypatch.setattr("mira.core.chunker.chunk_files", lambda *a, **k: chunks)
+    scan = AsyncMock(
+        side_effect=[
+            passes._SecurityScanOutcome(),
+            passes._SecurityScanOutcome(failure=passes._chunk_failure(files[1:], "timeout")),
+            passes._SecurityScanOutcome(),
+        ]
+    )
+    monkeypatch.setattr(passes, "_security_scan_once", scan)
+    prefix = "v3:org/repo:1355:base:head:"
+    for pending in (1, 0, 0):
+        cache = BatchCheckpoints(
+            store, prefix, "policy", "model", {}, store.load_review_checkpoints(prefix)
+        )
+        result = await passes.security_review_pass(
+            object(),
+            files,
+            files,
+            security_llm=object(),
+            checkpoints=cache,
+        )
+        assert len(result.failures) == pending
+    assert [call.args[2][0].path for call in scan.await_args_list] == ["a.py", "b.py", "b.py"]
+    assert all(item["reused"] for item in cache.passes)

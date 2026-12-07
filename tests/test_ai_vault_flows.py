@@ -1867,3 +1867,39 @@ async def test_compact_sol_uses_medium_and_keeps_shared_flow_unmodified(store):
     llm.shared["compact_report"] = False
     await llm.complete([])
     assert seen == ["medium", "max"]
+
+
+async def test_internal_queue_can_outlast_the_node_without_starting_fallback(store):
+    from mira.ai.review_turns import ReviewTurns
+
+    cid, credential = connection(store)
+    chain(store, cid, ("primary", "fallback"), timeout=1)
+    runtime = AIRuntime(store)
+    turns = runtime._review_turns[credential] = ReviewTurns()
+    review = runtime.provider(LLMConfig())
+    from mira.ai.runtime import batch_limit
+
+    assert batch_limit(review, 8) == 8
+    review.shared.update(worker=2, job_id="1355")
+    assert batch_limit(review, 8) == 1
+    assert batch_limit(review.for_scenario("security"), 8) == 1
+    models = []
+
+    async def infer(config):
+        models.append(config.model)
+        return '{"ok":true}'
+
+    mock_broker(runtime, infer)
+    async with turns.acquire("other", background=False):
+        task = asyncio.create_task(review.complete([]))
+        async with asyncio.timeout(5):
+            while not turns.foreground:
+                await asyncio.sleep(0.01)
+        await asyncio.sleep(1.1)
+        assert not task.done() and not models
+    assert await asyncio.wait_for(task, 2) == '{"ok":true}'
+    assert models == ["primary"]
+    (step,) = store.runs()[0]["steps"]
+    assert step["turn_wait_ms"] >= 1000
+    assert step["session_wait_ms"] == step["turn_wait_ms"] + step["credential_wait_ms"]
+    assert not turns._admission

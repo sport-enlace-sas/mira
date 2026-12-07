@@ -1941,3 +1941,105 @@ class TestPRDescription:
             pytest.raises(ProviderError, match="Failed to fetch PR description"),
         ):
             await provider.get_pr_description(_make_pr_info())
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_review_write_is_reconciled_once_and_unchanged_anchor_is_not_reposted():
+    from types import SimpleNamespace
+
+    provider = GitHubProvider("fake")
+    pr_info = replace(_make_pr_info(), head_sha="a" * 40, base_sha="b" * 40)
+    pr = MagicMock()
+    pr.head.sha, pr.base.sha = pr_info.head_sha, pr_info.base_sha
+    published = []
+    pr.get_review_comments.side_effect = lambda: list(published)
+    finding = ReviewComment("a.py", 1, None, Severity.WARNING, "bug", "Issue", "Evidence", 0.95)
+    result = ReviewResult(comments=[finding, finding], summary="Two identical findings")
+
+    def accepted_but_lost(**kwargs):
+        [item] = kwargs["comments"]
+        published.append(
+            SimpleNamespace(
+                user=SimpleNamespace(login="mira[bot]"),
+                path=item["path"],
+                line=item["line"],
+                body=item["body"],
+                id=234,
+                original_commit_id=pr.head.sha,
+            )
+        )
+        raise GithubException(502, {"message": "response lost"})
+
+    pr.create_review.side_effect = accepted_but_lost
+    with patch("mira.providers.github.Github") as client:
+        client.return_value.get_repo.return_value.get_pull.return_value = pr
+        assert await provider.post_review(pr_info, result, bot_name="mira") == [234, 234]
+        assert client.call_args.kwargs["retry"] == 0
+        assert "<!-- mira-finding:" in published[0].body
+        finding.body = "New wording, same finding"
+        assert await provider.post_review(pr_info, result, bot_name="mira") == [234, 234]
+        pr.head.sha = "d" * 40
+        with pytest.raises(ProviderError, match="revision changed"):
+            await provider.post_review(pr_info, result, bot_name="mira")
+        assert await provider.post_review(
+            replace(pr_info, head_sha=pr.head.sha), result, bot_name="mira"
+        ) == [234, 234]
+        pr.create_review.assert_called_once()
+        pr.create_review_comment.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_github_post_never_blindly_retries_ambiguous_write_or_trusts_copied_marker():
+    from types import SimpleNamespace
+
+    provider = GitHubProvider("fake")
+    pr_info = replace(_make_pr_info(), head_sha="a" * 40)
+    pr = MagicMock()
+    pr.head.sha = pr_info.head_sha
+    finding = ReviewComment("a.py", 1, None, Severity.WARNING, "bug", "Issue", "Evidence", 0.95)
+    result = ReviewResult(comments=[finding])
+    marker = gh_provider._finding_id(pr_info, finding)
+    pr.get_review_comments.return_value = [
+        SimpleNamespace(
+            user=SimpleNamespace(login="other"), body=f"<!-- mira-finding:{marker} -->", id=87
+        ),
+    ]
+    pr.create_review.side_effect = TimeoutError("lost")
+    with patch("mira.providers.github.Github") as client:
+        client.return_value.get_repo.return_value.get_pull.return_value = pr
+        with pytest.raises(ProviderError, match="lost"):
+            await provider.post_review(pr_info, result, bot_name="mira")
+        pr.create_review.assert_called_once()
+        assert pr.get_review_comments.call_count == 2
+        pr.create_review_comment.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_github_partial_422_fallback_only_submits_missing_anchor():
+    from types import SimpleNamespace
+
+    provider = GitHubProvider("fake")
+    pr_info = replace(_make_pr_info(), head_sha="a" * 40)
+    pr = MagicMock()
+    pr.head.sha = pr_info.head_sha
+    finding = ReviewComment("a.py", 1, None, Severity.WARNING, "bug", "Issue", "Evidence", 0.95)
+    result = ReviewResult(comments=[finding, replace(finding, line=2)])
+    pr.create_review.side_effect = GithubException(422, {"message": "invalid"})
+    pr.get_review_comments.side_effect = [
+        [],
+        [
+            SimpleNamespace(
+                user=SimpleNamespace(login="mira[bot]"),
+                line=1,
+                path=finding.path,
+                body=_format_comment_body(finding, bot_name="mira"),
+                id=123,
+            )
+        ],
+    ]
+    pr.create_review_comment.return_value.id = 456
+    with patch("mira.providers.github.Github") as client:
+        client.return_value.get_repo.return_value.get_pull.return_value = pr
+        assert await provider.post_review(pr_info, result, bot_name="mira") == [123, 456]
+        pr.create_review_comment.assert_called_once()
+        assert pr.create_review_comment.call_args.kwargs["line"] == 2

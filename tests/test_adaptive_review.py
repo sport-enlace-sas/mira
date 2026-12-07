@@ -503,3 +503,24 @@ async def test_security_packs_independent_flows_without_extra_calls_or_truncatio
     assert len(seen) == 2
     assert sorted(f.path for group in seen for f in group) == sorted(f.path for f in files)
     assert all(sum(len(f.hunks[0].content) for f in group) <= 88000 for group in seen)
+
+
+@pytest.mark.asyncio
+async def test_one_ready_request_per_pr_phase_alternates_even_after_cancellation():
+    turns = ReviewTurns()
+    order = []
+
+    async def run(phase):
+        async with turns.acquire("1355", background=False, phase=phase):
+            order.append(phase)
+            await asyncio.sleep(0)
+
+    async with turns.acquire("busy", background=False):
+        tasks = [asyncio.create_task(run(p)) for p in ["security"] * 4 + ["review"] * 3]
+        await asyncio.sleep(0)
+        assert len(turns.foreground["1355"]) == 2
+        tasks[2].cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert order == ["security", "review"] * 3
+    assert not turns._admission and not turns._users and not turns.foreground
+    assert turns.owner is None

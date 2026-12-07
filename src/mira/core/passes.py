@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 from mira.analysis.severity import mentions_security
 from mira.config import load_config
+from mira.core.batch_checkpoints import BatchCheckpoints
 from mira.dashboard.models_config import llm_config_for
 from mira.exceptions import ResponseParseError, StructuredOutputError
 from mira.llm import create_llm
@@ -558,6 +559,7 @@ async def security_review_pass(
     security_llm: LLMProviderProtocol | None = None,
     agentic_executor_factory: Callable[[], object] | None = None,
     max_hops: int = DEFAULT_AGENTIC_MAX_HOPS,
+    checkpoints: BatchCheckpoints | None = None,
 ) -> PassResult:
     """Dedicated security review on the security tier (``security_model`` → review model).
 
@@ -594,38 +596,34 @@ async def security_review_pass(
         provider=sec_llm if hasattr(sec_llm, "count_tokens") else None,
         preserve_all=True,
     )
-    if len(chunks) <= 1:
-        outcome = await _security_scan_once(
-            sec_llm,
-            llm,
-            target_files,
-            pr_title,
-            executor=agentic_executor_factory() if agentic_executor_factory else None,
-            max_hops=max_hops,
-        )
-        single_failures = [outcome.failure] if outcome.failure else []
-        return PassResult(outcome.comments, single_failures)
+    from mira.ai.runtime import batch_limit
 
-    logger.info(
-        "Security pass: splitting %d files into %d chunks (single-call budget %d tokens)",
-        len(target_files),
-        len(chunks),
-        budget,
-    )
-    sem = asyncio.Semaphore(load_config().review.max_concurrent_chunks)
+    sem = asyncio.Semaphore(batch_limit(sec_llm, load_config().review.max_concurrent_chunks))
 
-    async def _bounded(chunk_files_list: list) -> _SecurityScanOutcome:
+    async def _bounded(batch: list) -> _SecurityScanOutcome:
         async with sem:
-            return await _security_scan_once(
-                sec_llm,
-                llm,
-                chunk_files_list,
-                pr_title,
-                executor=agentic_executor_factory() if agentic_executor_factory else None,
-                max_hops=max_hops,
+            key = checkpoints.key("security", batch) if checkpoints else ""
+            saved = checkpoints.comments(key) if checkpoints else None
+            outcome = (
+                _SecurityScanOutcome(saved)
+                if saved is not None
+                else await _security_scan_once(
+                    sec_llm,
+                    llm,
+                    batch,
+                    pr_title,
+                    executor=agentic_executor_factory() if agentic_executor_factory else None,
+                    max_hops=max_hops,
+                )
             )
+            if checkpoints:
+                await checkpoints.record_pass(
+                    key, outcome.comments, failed=bool(outcome.failure), reused=saved is not None
+                )
+            return outcome
 
-    results = await asyncio.gather(*[_bounded(c.files) for c in chunks])
+    batches = [target_files] if len(chunks) <= 1 else [chunk.files for chunk in chunks]
+    results = await asyncio.gather(*[_bounded(batch) for batch in batches])
     comments: list[ReviewComment] = []
     failures: list[ChunkFailure] = []
     for index, outcome in enumerate(results):
