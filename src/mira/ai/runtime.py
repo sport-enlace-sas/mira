@@ -578,7 +578,9 @@ class FlowProvider:
                 ):
                     node = node.model_copy(update={"reasoning_effort": "medium"})
                 incompatible = ""
-                if method == "review" and connection["provider"] == "codex-cli":
+                if connection["provider"] == "codex-cli" and (
+                    method == "review" or kwargs.get("force_tool") == "submit_review"
+                ):
                     from mira.llm.codex_cli import CodexCLIProvider
 
                     if CodexCLIProvider.review_input_too_large(messages):

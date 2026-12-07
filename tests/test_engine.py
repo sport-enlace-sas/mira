@@ -34,6 +34,7 @@ from mira.models import (
     ChunkFailure,
     FileChangeType,
     FileDiff,
+    HunkInfo,
     KeyIssue,
     PRInfo,
     ReviewChunk,
@@ -2857,7 +2858,7 @@ class TestSecurityReviewPass:
         # Create enough files to trigger chunking with a tiny budget
         files = []
         for i in range(5):
-            hunk_content = f"+{'x' * 500}\n" * 10  # ~125 tokens per file
+            hunk_content = "".join(f"+guard_{i}_{j} = '{'x' * 500}'\n" for j in range(10))
             files.append(
                 FileDiff(
                     path=f"src/file{i}.py",
@@ -2865,7 +2866,7 @@ class TestSecurityReviewPass:
                     language="python",
                     added_lines=10,
                     deleted_lines=0,
-                    hunks=[SimpleNamespace(target_start=1, content=hunk_content)],
+                    hunks=[HunkInfo(0, 0, 1, 10, hunk_content)],
                 )
             )
 
@@ -2873,17 +2874,24 @@ class TestSecurityReviewPass:
 
         llm = MagicMock(spec=LLMProvider)
         llm.complete_with_tools = AsyncMock(return_value=canned)
-        llm.count_tokens = MagicMock(return_value=100)
+        llm.count_tokens = lambda text: len(text) // 4
 
         with patch("mira.core.passes.load_config") as mock_cfg:
             cfg = MiraConfig()
-            cfg.llm.max_context_tokens = 500  # tiny budget forces chunking
+            cfg.llm.max_context_tokens = 4200  # each 1.3k-token file must split
             mock_cfg.return_value = cfg
 
-            out = await security_review_pass(llm, files, files, "title")
+            out = await security_review_pass(llm, files, files, "title", security_llm=llm)
             assert out == []
             # Should have been called more than once (multiple chunks)
             assert llm.complete_with_tools.call_count >= 2
+            prompts = "\n".join(
+                call.kwargs["messages"][-1]["content"]
+                for call in llm.complete_with_tools.await_args_list
+            )
+            for i in range(5):
+                for j in range(10):
+                    assert prompts.count(f"+guard_{i}_{j} = ") == 1
 
 
 class TestDependencyReviewPass:

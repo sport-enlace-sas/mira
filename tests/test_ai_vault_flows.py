@@ -1818,9 +1818,15 @@ async def test_legacy_review_rejects_oversized_cli_input_before_reserving_sessio
     llm.shared["live_trial"] = arm
     llm.count_tokens = lambda _: 100
     runtime.broker.provider = MagicMock(side_effect=AssertionError("reserved"))
+    from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL
+
+    messages = [{"role": "user", "content": "-" * 1_048_576}]
     with pytest.raises(FlowExhaustedError) as exc:
-        await llm.review([{"role": "user", "content": "-" * 1_048_576}])
+        await llm.review(messages)
     assert {e["cause"] for e in exc.value.causes} == {"input_too_large"}
+    with pytest.raises(FlowExhaustedError) as security:
+        await llm.complete_with_tools(messages, [SUBMIT_REVIEW_TOOL], force_tool="submit_review")
+    assert {e["cause"] for e in security.value.causes} == {"input_too_large"}
     runtime.broker.provider.assert_not_called()
 
 
