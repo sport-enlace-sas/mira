@@ -213,15 +213,16 @@ async def test_native_refreshes_are_serialized_and_persisted(store, monkeypatch)
 
     monkeypatch.setattr(ManagedCodex, "_run_codex_once", execute)
 
-    async def invoke():
-        async with runtime.broker.provider(
+    async def invoke(worker):
+        async with worker.broker.provider(
             store.connection(cid), LLMConfig(), credential
         ) as provider:
             return await provider.complete([])
 
-    first = asyncio.create_task(invoke())
+    first = asyncio.create_task(invoke(runtime))
     await started.wait()
-    second = asyncio.create_task(invoke())
+    # Distinct schedulers must also observe the persisted refresh in order.
+    second = asyncio.create_task(invoke(AIRuntime(store)))
     await asyncio.sleep(0.01)
     assert snapshots == ["old"]
     release.set()
@@ -423,13 +424,16 @@ async def test_shared_connection_queues_review_attempts_in_order(store, cancel):
     broker_entries = []
     inferred = []
     tasks = []
-    reserve = runtime.worker_connection
+    from mira.ai.review_turns import ReviewTurns
 
-    @asynccontextmanager
-    async def watched_reservation(connection_id, worker):
-        arrival.put_nowait((connection_id, worker))
-        async with reserve(connection_id, worker):
-            yield
+    # Admission now happens one layer before the worker lock. Observe that
+    # queue directly and still verify exclusive access to the real broker.
+    class WatchedTurns(ReviewTurns):
+        @asynccontextmanager
+        async def acquire(self, pr, **kwargs):
+            arrival.put_nowait(pr)
+            async with super().acquire(pr, **kwargs):
+                yield
 
     async def infer(messages, **kwargs):
         label = messages[0]["content"]
@@ -445,13 +449,13 @@ async def test_shared_connection_queues_review_attempts_in_order(store, cancel):
         async with store.session_lock(credential_id):
             yield FakeProvider(infer)
 
-    runtime.worker_connection = watched_reservation
+    runtime._review_turns[credential] = WatchedTurns()
     runtime.broker.provider = broker
 
     async def launch(review, label):
         task = asyncio.create_task(review.complete([{"role": "user", "content": label}]))
         tasks.append(task)
-        assert await asyncio.wait_for(arrival.get(), 2) == (cid, review.shared["worker"])
+        assert await asyncio.wait_for(arrival.get(), 2) == review.shared["job_id"]
         return task
 
     try:

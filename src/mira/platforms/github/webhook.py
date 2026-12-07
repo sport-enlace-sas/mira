@@ -630,7 +630,8 @@ async def dispatch_github_event(
 
             if has_mention(rc_body, names):
                 background_tasks.add_task(handle_thread_reject, payload, app_auth, bot_name)
-            if adaptive or (prior_arm and trial and trial.candidate == "v3"):
+            # Match the supervisor's activation, including pre-pilot PRs.
+            if adaptive or trial is not None:
                 enqueue_github_thread_feedback(payload, _get_app_db())
             else:
                 background_tasks.add_task(

@@ -584,22 +584,26 @@ async def security_review_pass(
     sec_llm = security_llm or _security_llm(llm)
 
     budget = int(load_config().llm.max_context_tokens * 0.75)
-    from mira.core.chunker import chunk_files
+    from mira.core.chunker import _file_token_estimate, chunk_files
 
     # The legacy generic chunker discards a large file's tail. Never present
     # that as a complete security scan. Split full ranges when needed.
-    count = getattr(sec_llm, "count_tokens", None) or (lambda text: len(text) // 4)
-    if any(count("\n".join(h.content for h in f.hunks)) > budget - 2000 for f in target_files):
+    counter = getattr(sec_llm, "count_tokens", None)
+    count = counter or (lambda text: len(text) // 4)
+    available = max(1, budget - min(2000, budget // 2))
+    if any(
+        (count("\n".join(h.content for h in f.hunks)) if counter else _file_token_estimate(f))
+        > available
+        for f in target_files
+    ):
         from mira.core.flow_orchestrator import plan_flow_chunks
 
-        chunks = [
-            chunk for _, chunk in plan_flow_chunks(target_files, max(1, budget - 2000), count)
-        ]
+        chunks = [chunk for _, chunk in plan_flow_chunks(target_files, available, count)]
     else:
         chunks = chunk_files(
             target_files,
-            budget,
-            provider=sec_llm if hasattr(sec_llm, "count_tokens") else None,
+            available + 2000,  # chunk_files reserves a fixed 2k for the prompt
+            provider=sec_llm if counter else None,
         )
     if len(chunks) <= 1:
         outcome = await _security_scan_once(

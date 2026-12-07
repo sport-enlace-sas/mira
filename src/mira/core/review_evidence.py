@@ -2,12 +2,40 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from mira.index.store import LearnedRuleRow
 
 from mira.core.threads import short_thread_description
 from mira.models import BotThreadRecord, FileDiff, ReviewComment
 from mira.providers.formatting import parse_bot_comment_metadata
+
+
+def rules_for_files(rules: list[LearnedRuleRow], files: list[FileDiff]) -> list[str]:
+    """Filter approved rules before applying the existing top-ten budget."""
+    paths = {path for f in files for path in (f.path, f.old_path) if path}
+    result: list[str] = []
+    for rule in rules:
+        pattern = rule.path_pattern
+        # The feedback synthesizer stores a deduplication key for global rules.
+        global_rule = not pattern or re.fullmatch(r"__llm_pattern_\d+__", pattern)
+        if not global_rule and not any(
+            path.startswith(pattern)
+            if pattern.endswith("/")
+            else fnmatch.fnmatchcase(path, pattern)
+            for path in paths
+        ):
+            continue
+        if rule.rule_text not in result:
+            result.append(rule.rule_text)
+        if len(result) == 10:
+            break
+    return result
+
 
 REVIEW_POLICY = (
     "Compare the removed and added behavior in the frozen patch. Identify the concrete "

@@ -423,3 +423,47 @@ async def test_security_oversized_deletion_reaches_last_line(monkeypatch):
     llm = SimpleNamespace(count_tokens=len)
     await passes.security_review_pass(llm, [file], [file], "cleanup", security_llm=llm)
     assert seen == [f"-lostGuard({i})" for i in range(700)]
+
+
+@pytest.mark.asyncio
+async def test_old_feedback_gets_a_turn_before_new_historical_or_report_work():
+    now = [0.0]
+    turns = ReviewTurns(lambda: now[0])
+    seen = []
+
+    async def work(name, rank):
+        async with turns.acquire(name, background=True, rank=rank):
+            seen.append(name)
+
+    async with turns.acquire("live", background=False):
+        tasks = [asyncio.create_task(work("old", 2))]
+        await asyncio.sleep(0)
+        now[0] += 601
+        tasks.extend(
+            asyncio.create_task(work(k, r))
+            for k, r in [("learn", 2), ("report", 1), ("history", 0)]
+        )
+        await asyncio.sleep(0)
+    await asyncio.gather(*tasks)
+    assert seen == ["old", "history", "report", "learn"]
+    assert not turns._queued and not turns._ranks
+
+
+def test_scoped_rules_keep_global_rules_and_both_sides_of_renames():
+    from types import SimpleNamespace
+
+    from mira.core.review_evidence import rules_for_files
+
+    def rule(path, text):
+        return SimpleNamespace(rule_text=text, path_pattern=path)
+
+    rules = [rule("registration/**", f"unrelated {n}") for n in range(15)]
+    rules += [
+        rule("", "global"),
+        rule("wallet/", "before"),
+        rule("payments/**", "after"),
+        rule("payments/", "global"),
+        rule("__llm_pattern_12__", "synthesized"),
+    ]
+    file = FileDiff("payments/test.ts", FileChangeType.RENAMED, old_path="wallet/test.ts")
+    assert rules_for_files(rules, [file]) == ["global", "before", "after", "synthesized"]

@@ -431,8 +431,15 @@ class FlowProvider:
                                 raise TimeoutError()
                             async with asyncio.timeout(session_remaining):
                                 if renewal == 0:
+                                    deferred = self.scenario in {
+                                        "learning",
+                                        "walkthrough",
+                                        "summary",
+                                        "overlap",
+                                    }
                                     if (
-                                        self.shared.get("job_id")
+                                        deferred
+                                        or self.shared.get("job_id")
                                         or self.shared.get("adaptive_audit")
                                         or self.shared.get("fair_turns")
                                     ):
@@ -443,9 +450,10 @@ class FlowProvider:
                                         background = bool(
                                             self.shared.get("background")
                                             or (historical and await asyncio.to_thread(historical))
-                                            or self.scenario
-                                            in {"learning", "walkthrough", "summary", "overlap"}
+                                            or deferred
                                         )
+                                        rank = 2 if self.scenario == "learning" else int(deferred)
+                                        step["turn_rank"] = rank
                                         step["priority"] = (
                                             "background" if background else "technical"
                                         )
@@ -455,7 +463,9 @@ class FlowProvider:
                                             or run["id"]
                                         )
                                         await reservation.enter_async_context(
-                                            session_turns.acquire(str(pr), background=background)
+                                            session_turns.acquire(
+                                                str(pr), background=background, rank=rank
+                                            )
                                         )
                                         step["turn_wait_ms"] = int(
                                             (time.monotonic() - wait_started) * 1000

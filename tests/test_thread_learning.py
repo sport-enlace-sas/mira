@@ -697,3 +697,34 @@ async def test_ambiguous_batch_answer_is_retried_without_reassigning_other_votes
     )
     assert isinstance(first, thread_learning.ThreadAssessmentError) and first.retry
     assert json.loads(second[1])["verdict"] == "inconclusive"
+
+
+async def test_pre_pilot_pr_reply_uses_durable_queue_when_supervisor_is_enabled(index, monkeypatch):
+    from mira.core.live_trial import LiveTrial
+    from mira.platforms.github import webhook
+
+    trial = LiveTrial("live", frozenset({"acme/gannar"}), "v3")
+    monkeypatch.setattr(webhook, "configured_trial", lambda: trial)
+    monkeypatch.setattr(webhook, "load_config", MiraConfig)
+    auth = SimpleNamespace(get_bot_identity=AsyncMock(return_value="mira"))
+    payload = {
+        "action": "created",
+        "repository": {"owner": {"login": "acme"}, "name": "gannar", "full_name": "acme/gannar"},
+        "installation": {"id": 10},
+        "pull_request": {"number": 8},
+        "comment": {
+            "id": 52,
+            "in_reply_to_id": 51,
+            "body": "Correcto",
+            "user": {"login": "engineer", "type": "User", "id": 10},
+        },
+    }
+    tasks = BackgroundTasks()
+    for _ in range(2):
+        assert (
+            await dispatch_github_event("pull_request_review_comment", payload, auth, "mira", tasks)
+            == "processing"
+        )
+    assert not tasks.tasks
+    assert api._app_db.claim_next_thread_feedback().reply_comment_id == 52
+    assert api._app_db.claim_next_thread_feedback() is None

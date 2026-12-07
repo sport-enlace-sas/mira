@@ -2686,6 +2686,7 @@ class ReviewEngine:
                 provider=self.llm,
             )
 
+        active_rules = []
         learned_rules: list[str] = []
         custom_rules: list[dict[str, str]] = []
         try:
@@ -2695,7 +2696,11 @@ class ReviewEngine:
                     pr_info.owner, pr_info.repo, platform=pr_info.platform
                 )
 
-                learned_rules = _rules_store.get_learned_rules_text()
+                if v3:
+                    active_rules = _rules_store.list_active_learned_rules()
+                    learned_rules = review_evidence.rules_for_files(active_rules, filtered)
+                else:
+                    learned_rules = _rules_store.get_learned_rules_text()
 
                 for ctx in _rules_store.list_review_context():
                     custom_rules.append({"title": ctx.title, "content": ctx.content})
@@ -2818,7 +2823,12 @@ class ReviewEngine:
                         )
                         or None,
                         code_context=scoped + discussion,
-                        learned_rules=learned_rules or None,
+                        learned_rules=(
+                            review_evidence.rules_for_files(active_rules, chunk.files)
+                            if v3
+                            else learned_rules
+                        )
+                        or None,
                         custom_rules=custom_rules or None,
                         file_history=chunk_history or None,
                         review_round=review_round,
