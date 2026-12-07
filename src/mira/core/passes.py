@@ -583,17 +583,17 @@ async def security_review_pass(
         return PassResult()
     sec_llm = security_llm or _security_llm(llm)
 
-    from mira.core.flow_orchestrator import BATCH_BUDGET, plan_flow_chunks
+    from mira.core.chunker import chunk_files
 
-    # The generic chunker drops trailing hunks on oversized files. Keep a
-    # single combined pass when it fits, then split losslessly per flow.
-    budget = int(load_config().llm.max_context_tokens * 0.75)
-    count = getattr(sec_llm, "count_tokens", None) or (lambda text: len(text) // 4)
-    available = max(1, budget - min(2000, budget // 2))
-    size = sum(count(f.path) + 100 + sum(count(h.content) for h in f.hunks) for f in target_files)
-    chunks = []
-    if size > min(BATCH_BUDGET, available):
-        chunks = [chunk for _, chunk in plan_flow_chunks(target_files, available, count)]
+    # Preserve the cross-flow security pass: small domains share one call.
+    # Split oversized files by their actual ranges instead of dropping hunks.
+    budget = min(90_000, int(load_config().llm.max_context_tokens * 0.75))
+    chunks = chunk_files(
+        target_files,
+        budget,
+        provider=sec_llm if hasattr(sec_llm, "count_tokens") else None,
+        preserve_all=True,
+    )
     if len(chunks) <= 1:
         outcome = await _security_scan_once(
             sec_llm,

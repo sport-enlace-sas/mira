@@ -467,3 +467,39 @@ def test_scoped_rules_keep_global_rules_and_both_sides_of_renames():
     ]
     file = FileDiff("payments/test.ts", FileChangeType.RENAMED, old_path="wallet/test.ts")
     assert rules_for_files(rules, [file]) == ["global", "before", "after", "synthesized"]
+
+
+@pytest.mark.asyncio
+async def test_security_packs_independent_flows_without_extra_calls_or_truncation(monkeypatch):
+    from types import SimpleNamespace
+
+    from mira.core import passes
+
+    files = [
+        FileDiff(
+            f"{flow}/service.py",
+            FileChangeType.ADDED,
+            [HunkInfo(0, 0, 1, 1, "+" + flow + "x" * 24980 + "\n")],
+        )
+        for flow in ("payments", "casino", "registration", "shared", "identity")
+    ]
+    seen = []
+
+    async def scan(provider, fallback, group, title, **kwargs):
+        seen.append(group)
+        return SimpleNamespace(failure=None, comments=[])
+
+    monkeypatch.setattr(passes, "_security_scan_once", scan)
+    monkeypatch.setattr(
+        passes,
+        "load_config",
+        lambda: SimpleNamespace(
+            llm=SimpleNamespace(max_context_tokens=500_000),
+            review=SimpleNamespace(max_concurrent_chunks=2),
+        ),
+    )
+    llm = SimpleNamespace(count_tokens=len)
+    await passes.security_review_pass(llm, files, files, "cross-flow", security_llm=llm)
+    assert len(seen) == 2
+    assert sorted(f.path for group in seen for f in group) == sorted(f.path for f in files)
+    assert all(sum(len(f.hunks[0].content) for f in group) <= 88000 for group in seen)
