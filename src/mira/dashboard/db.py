@@ -620,7 +620,9 @@ _SQLITE_SCHEMA += _THREAD_FEEDBACK_SCHEMA
 _PG_SCHEMA += _THREAD_FEEDBACK_SCHEMA
 
 THREAD_FEEDBACK_MAX_ATTEMPTS = 4
-THREAD_FEEDBACK_TIMEOUT_SECONDS = 240
+# Managed Codex can wait up to 900s for the credential and then spend up
+# to 900s generating. A lease must cover both, including GitHub setup.
+THREAD_FEEDBACK_TIMEOUT_SECONDS = 1900
 
 
 @dataclass(frozen=True)
@@ -2211,7 +2213,9 @@ class AppDatabase:
             )
         )
 
-    def claim_next_thread_feedback(self) -> ThreadFeedbackJob | None:
+    def claim_next_thread_feedback(
+        self, *, sibling: ThreadFeedbackJob | None = None, collect_seconds: int = 0
+    ) -> ThreadFeedbackJob | None:
         now = time.time()
         lease = secrets.token_hex(16)
         self._update_review_jobs(
@@ -2220,11 +2224,21 @@ class AppDatabase:
             (now, now, THREAD_FEEDBACK_MAX_ATTEMPTS),
         )
         lock = " FOR UPDATE SKIP LOCKED" if self._backend == "postgres" else ""
+        # The oldest row waits briefly for sibling replies. On retries, process
+        # each item alone so a malformed answer cannot poison the next batch.
+        scope = ""
+        extra: tuple = ()
+        if sibling is not None:
+            scope = "AND owner=? AND repo=? AND pr_number=? AND installation_id=? AND attempts=0 AND recovery_id=0 "
+            extra = (sibling.owner, sibling.repo, sibling.pr_number, sibling.installation_id)
+        elif collect_seconds:
+            scope = "AND (attempts>0 OR recovery_id>0 OR created_at<=?) "
+            extra = (now - collect_seconds,)
         sql = (
             "WITH next_job AS (SELECT owner,repo,reply_comment_id FROM mira_thread_feedback_jobs "
             "WHERE attempts<? AND ((status='pending' AND next_attempt_at<=?) "
             "OR (status='running' AND lease_until<=?)) "
-            f"ORDER BY next_attempt_at,created_at LIMIT 1{lock}) "
+            f"{scope}ORDER BY next_attempt_at,created_at,reply_comment_id LIMIT 1{lock}) "
             "UPDATE mira_thread_feedback_jobs SET status='running', attempts=attempts+1, "
             "last_error=CASE WHEN status='running' THEN 'lease_expired' ELSE last_error END, "
             "lease_until=?, lease_token=?, updated_at=? "
@@ -2236,6 +2250,7 @@ class AppDatabase:
             THREAD_FEEDBACK_MAX_ATTEMPTS,
             now,
             now,
+            *extra,
             now + THREAD_FEEDBACK_TIMEOUT_SECONDS + 30,
             lease,
             now,

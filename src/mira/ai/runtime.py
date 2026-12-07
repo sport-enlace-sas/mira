@@ -431,8 +431,10 @@ class FlowProvider:
                                 raise TimeoutError()
                             async with asyncio.timeout(session_remaining):
                                 if renewal == 0:
-                                    if self.shared.get("adaptive_audit") or self.shared.get(
-                                        "fair_turns"
+                                    if (
+                                        self.shared.get("job_id")
+                                        or self.shared.get("adaptive_audit")
+                                        or self.shared.get("fair_turns")
                                     ):
                                         session_turns = self.runtime._review_turns.setdefault(
                                             active_id, ReviewTurns()
@@ -444,6 +446,9 @@ class FlowProvider:
                                             or self.scenario
                                             in {"learning", "walkthrough", "summary", "overlap"}
                                         )
+                                        step["priority"] = (
+                                            "background" if background else "technical"
+                                        )
                                         pr = (
                                             self.shared.get("pr_key")
                                             or self.shared.get("job_id")
@@ -451,6 +456,9 @@ class FlowProvider:
                                         )
                                         await reservation.enter_async_context(
                                             session_turns.acquire(str(pr), background=background)
+                                        )
+                                        step["turn_wait_ms"] = int(
+                                            (time.monotonic() - wait_started) * 1000
                                         )
                                     await reservation.enter_async_context(
                                         self.runtime.worker_connection(node.connection_id, worker)
@@ -464,6 +472,7 @@ class FlowProvider:
                             session_remaining -= time.monotonic() - wait_started
                             step["session_wait_ms"] = int((node.timeout - session_remaining) * 1000)
 
+                        step["session_acquired_at"] = time.time()
                         step["phase"] = "requesting"
                         self._publish_run(run)
                         inference_started = time.monotonic()
@@ -474,6 +483,7 @@ class FlowProvider:
                                 result = await getattr(provider, method)(messages, **kwargs)
                         finally:
                             inference_remaining -= time.monotonic() - inference_started
+                            step["inference_finished_at"] = time.time()
                             step["inference_ms"] = int((node.timeout - inference_remaining) * 1000)
                             usage = provider.usage
                             step["usage"] = (
@@ -526,6 +536,8 @@ class FlowProvider:
             run["review_group"], run["review_batch"] = review_group
         if self.shared.get("worker") is not None:
             run["worker"] = self.shared["worker"]
+        if self.shared.get("feedback_ids"):
+            run["feedback_ids"] = list(self.shared["feedback_ids"])
         self.last_run_id = run["id"]
         self._publish_run(run)
         request_size = self.count_tokens(
@@ -544,8 +556,19 @@ class FlowProvider:
                 info: dict = next(
                     (m for m in catalog.get("models", []) if m["id"] == node.model), {}
                 )
+                configured_effort = node.reasoning_effort
+                if (
+                    mode == "real"
+                    and self.shared.get("compact_report")
+                    and self.scenario == "walkthrough"
+                    and connection["provider"] == "codex-cli"
+                    and node.model in {"gpt-6.1-sol", "gpt-6.2-sol"}
+                    and configured_effort in {"high", "xhigh", "max"}
+                    and (not info.get("reasoning_efforts") or "medium" in info["reasoning_efforts"])
+                ):
+                    node = node.model_copy(update={"reasoning_effort": "medium"})
                 incompatible = ""
-                if v3 and method == "review" and connection["provider"] == "codex-cli":
+                if method == "review" and connection["provider"] == "codex-cli":
                     from mira.llm.codex_cli import CodexCLIProvider
 
                     if CodexCLIProvider.review_input_too_large(messages):
@@ -582,6 +605,7 @@ class FlowProvider:
                         "credential_revision": metadata.get("revision", 0),
                         "connection_name": connection["name"],
                         "model": node.model,
+                        "configured_effort": configured_effort,
                         "reasoning_effort": node.reasoning_effort,
                         "attempt": attempt + 1,
                         "result": "running",

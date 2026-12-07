@@ -579,3 +579,121 @@ def test_postgres_thread_feedback_queue_claim_is_atomic_and_idempotent():
     assert db.claim_next_thread_feedback() is None
     assert db.finish_thread_feedback(job)
     assert not db.finish_thread_feedback(job)
+
+
+def test_feedback_rendezvous_delays_first_claim_and_fences_siblings(tmp_path, monkeypatch):
+    now = [100.0]
+    monkeypatch.setattr("mira.dashboard.db.time.time", lambda: now[0])
+    db = AppDatabase(str(tmp_path / "db"))
+    for n, repo, number in [(1, "api", 4), (2, "api", 5), (3, "other", 4), (4, "api", 4)]:
+        db.enqueue_thread_feedback("org", repo, number, 99, 50, n)
+    assert db.claim_next_thread_feedback(collect_seconds=60) is None
+    now[0] += 61
+    job = db.claim_next_thread_feedback(collect_seconds=60)
+    assert job.reply_comment_id == 1
+    sibling = db.claim_next_thread_feedback(sibling=job)
+    assert sibling.reply_comment_id == 4
+    assert db.claim_next_thread_feedback(sibling=job) is None
+    assert db.finish_thread_feedback(job)
+    assert db.finish_thread_feedback(sibling, error="invalid_batch_reply_id", retry=True)
+    now[0] += 20
+    assert db.claim_next_thread_feedback(sibling=job) is None
+    assert db.claim_next_thread_feedback().reply_comment_id == 2
+
+
+async def test_feedback_batch_one_call_per_sha_pair_keeps_independent_votes_and_bills_once(index):
+    import asyncio
+
+    from mira.core.trial_metrics import attribute_feedback
+
+    batch = thread_learning.FeedbackBatch({52, 53, 54, 55})
+    batch.arrived(55)  # unauthorized reply
+    provider = SimpleNamespace(
+        get_file_content=AsyncMock(return_value="first\nreturn amount\nlast")
+    )
+
+    async def respond(messages, **kwargs):
+        data = json.loads(messages[1]["content"])
+        vote = {"verdict": "correct", "lines": [2], "reason": "Importe preservado."}
+        if isinstance(data, list):
+            assert [item["reply_id"] for item in data] == ["52", "53"]
+            return json.dumps(
+                {
+                    "assessments": [
+                        dict(vote, reply_id="53", verdict="incorrect"),
+                        dict(vote, reply_id="52"),
+                    ]
+                }
+            )
+        return json.dumps(vote)
+
+    llm = SimpleNamespace(
+        complete=AsyncMock(side_effect=respond),
+        last_run_id="batch-a",
+        usage={"prompt_tokens": 30, "completion_tokens": 15},
+    )
+    with closing(IndexStore.open("acme", "gannar")) as store:
+        await asyncio.wait_for(
+            asyncio.gather(
+                batch.dispatch(),
+                *(
+                    thread_learning.assess_thread(
+                        provider, PR, a, store, llm, compare_fix=True, batch=batch
+                    )
+                    for a in [
+                        anchor(),
+                        replace(anchor(53), comment_id=83),
+                        replace(anchor(54), comment_id=84, reply_sha="3" * 40),
+                    ]
+                ),
+            ),
+            timeout=3,
+        )
+        records = store.list_learned_rules()
+    assert llm.complete.await_count == 2
+    assert len(records) == 3 and all(t.status == "pending" for t in records)
+    by_reply = {t.evidence["reply_comment_id"]: t.evidence for t in records}
+    assert by_reply[52]["verdict"] == "correct" and by_reply[53]["verdict"] == "incorrect"
+    assert "batch_run_id" not in by_reply[54]
+    versions = [{"repository": "acme/gannar", "pr": 8, "head": SHA, "received_at": 1}]
+    rows = [
+        {
+            "id": i,
+            "owner": "acme",
+            "repo": "gannar",
+            "evidence": e,
+            "status": "pending",
+            "created_at": 2,
+        }
+        for i, e in by_reply.items()
+    ]
+    attribute_feedback(versions, rows)
+    assert versions[0]["feedback_tokens_observed"] == 90
+    assert len(versions[0]["feedback"]) == 3
+
+
+async def test_ambiguous_batch_answer_is_retried_without_reassigning_other_votes():
+    import asyncio
+
+    batch = thread_learning.FeedbackBatch({52, 53})
+    llm = SimpleNamespace(
+        complete=AsyncMock(
+            return_value=json.dumps(
+                {
+                    "assessments": [
+                        {"reply_id": "52", "verdict": "incorrect"},
+                        {"reply_id": "52", "verdict": "correct"},
+                        {"reply_id": "53", "verdict": "inconclusive"},
+                    ]
+                }
+            )
+        )
+    )
+    _, first, second = await asyncio.gather(
+        batch.dispatch(),
+        batch.submit(PR, anchor(), llm, {}),
+        batch.submit(PR, anchor(53), llm, {}),
+        return_exceptions=True,
+    )
+    assert isinstance(first, thread_learning.ThreadAssessmentError) and first.retry
+    assert json.loads(second[1])["verdict"] == "inconclusive"

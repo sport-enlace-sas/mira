@@ -221,6 +221,51 @@ def _split_hunk(
     return parts or [hunk]
 
 
+# Safety floor for every exact audit, including pre-pilot PRs.
+BATCH_BUDGET = 48_000
+
+
+def _behavior_name(path: str) -> str:
+    name = PurePosixPath(path).stem.lower()
+    return re.sub(r"(?:[._-](?:spec|test|e2e|unit|integration))+$", "", name)
+
+
+def _pack_behavior(entries: list[tuple[FileDiff, int]], limit: int) -> list[ReviewChunk]:
+    """Keep an implementation and its tests together if the unit fits.
+    Pack largest families first, filling gaps without crossing flow boundaries.
+    """
+    families: dict[str, list[tuple[FileDiff, int]]] = defaultdict(list)
+    for file, cost in entries:
+        families[_behavior_name(file.path)].append((file, cost))
+    units = []
+    for family in families.values():
+        if len({f.path for f, _ in family}) < len(family) or sum(n for _, n in family) > limit:
+            units.extend([[entry] for entry in family])
+        else:
+            units.append(family)
+    batches: list[ReviewChunk] = []
+    seen: list[set[str]] = []
+    for unit in sorted(units, key=lambda u: -sum(n for _, n in u)):
+        cost = sum(n for _, n in unit)
+        paths = {f.path for f, _ in unit}
+        slot = next(
+            (
+                i
+                for i, batch in enumerate(batches)
+                if batch.token_estimate + cost <= limit and not seen[i].intersection(paths)
+            ),
+            None,
+        )
+        if slot is None:
+            slot = len(batches)
+            batches.append(ReviewChunk())
+            seen.append(set())
+        batches[slot].files.extend(f for f, _ in unit)
+        batches[slot].token_estimate += cost
+        seen[slot].update(paths)
+    return batches
+
+
 def plan_flow_chunks(
     files: list[FileDiff],
     max_context: int,
@@ -230,9 +275,9 @@ def plan_flow_chunks(
 ) -> list[tuple[str, ReviewChunk]]:
     """Build bounded batches per domain. Files may span batches and never disappear."""
     limit = max(1, max_context - min(12_000, max_context // 3))
+    limit = min(limit, BATCH_BUDGET)
     if assignments is not None:
-        # Leave room for instructions, verified consumers, tool schemas and the answer.
-        limit = min(limit, 36_000, max(1, max_context // 2))
+        limit = min(limit, max(1, max_context // 2))
     domains: dict[str, list[tuple[FileDiff, int]]] = defaultdict(list)
 
     for file in files:
@@ -247,7 +292,7 @@ def plan_flow_chunks(
         gathered: list[HunkInfo] = []
         size = overhead
         for hunk in file.hunks:
-            for part in _split_hunk(hunk, hunk_budget, count, split_lines=assignments is not None):
+            for part in _split_hunk(hunk, hunk_budget, count, split_lines=True):
                 cost = count(part.content)
                 if gathered and size + cost > limit:
                     domains[domain].append((replace(file, hunks=gathered), size))
@@ -259,6 +304,13 @@ def plan_flow_chunks(
 
     planned: list[tuple[str, ReviewChunk]] = []
     for domain, entries in domains.items():
+        if (
+            assignments is not None
+            and sum(n for _, n in entries) > limit
+            and len({f.path for f, _ in entries}) == len(entries)
+        ):
+            planned.extend((domain, chunk) for chunk in _pack_behavior(entries, limit))
+            continue
         batch = ReviewChunk()
         batch_paths: set[str] = set()
         for file, cost in entries:

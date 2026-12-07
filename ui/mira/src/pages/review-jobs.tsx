@@ -514,6 +514,13 @@ function LiveTrialResults() {
       const precision = (value: number | null) => value == null ? "Sin veredicto" : value.toLocaleString("es", { style: "percent", maximumFractionDigits: 1 })
       return <section key={version} className="space-y-1 rounded-lg border p-3">
         <h3 className="font-semibold">{version.toUpperCase()} · {arm.assigned_prs} PR · {arm.versions} versiones</h3>
+        {arm.strategy_metrics && Object.entries(arm.strategy_metrics).map(([key, entry]) => (
+          <div key={key} className="rounded-md border px-3 py-2 text-xs leading-relaxed">
+            <p className="font-medium">{key === "bounded" ? "Control con lotes protegidos" : key === "unverified" ? "Sin versión verificada" : key === "v4" ? "V4 · optimizada" : key.toUpperCase()} · {entry.versions} versiones</p>
+            <p>Medianas · {entry.technical_ms.median == null ? "Check pendiente" : formatDuration(entry.technical_ms.median)} · {entry.tokens.median == null ? "Consumo pendiente" : TOKEN_FORMATTER.format(entry.tokens.median) + " tokens"}</p>
+            <p>Precisión aprobada · {precision(entry.quality.approved.precision)} ({entry.quality.approved.decided} evaluados)</p>
+          </div>
+        ))}
         <p>Tiempo mediano al check verificado · {time.median == null ? "Pendiente" : formatDuration(time.median)} ({time.measured} medidos)</p>
         <p>P90 del check · {time.p90 == null ? "Pendiente" : formatDuration(time.p90)}</p>
         <p>Informe completo · {report.median == null ? "Pendiente" : formatDuration(report.median)} ({report.measured} entregados)</p>

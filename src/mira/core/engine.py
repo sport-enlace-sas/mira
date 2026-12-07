@@ -194,6 +194,7 @@ class _ChunkOutcome:
     key_issues: list[KeyIssue] = field(default_factory=list)
     summary: str = ""
     failure: ChunkFailure | None = None
+    behavior: str = ""
 
 
 def _incomplete_summary(
@@ -992,6 +993,7 @@ class ReviewEngine:
                         )
                         if result
                         else 0,
+                        "strategy_revision": "v4" if self.trial_arm == "v3" else "bounded",
                         "reviewed_base_sha": pr_info.base_sha,
                         "reviewed_head_sha": pr_info.head_sha,
                         "trial_verified": bool(
@@ -1972,6 +1974,8 @@ class ReviewEngine:
                             else "",
                             "technical_duration_ms": self._technical_duration_ms,
                             "diagram_requested": self.config.review.walkthrough_sequence_diagram,
+                            "compact_report": self.trial_arm == "v3"
+                            and self._review_snapshot is not None,
                             "messages": self._deferred_walkthrough(),
                             "summary_status": "pending",
                             "diagram_status": "pending"
@@ -2353,6 +2357,7 @@ class ReviewEngine:
                 logger.warning("Walkthrough generation failed, skipping: %s", exc)
                 return None
 
+        documentation_in_rules = False
         related_contexts = []
         contract_symbols = exported_symbols(filtered) if self.config.review.adaptive_audit else None
 
@@ -2378,7 +2383,7 @@ class ReviewEngine:
                         source_fetcher=source_fetcher,
                     )
                     doc_context = store.get_all_review_context_text()
-                    if doc_context:
+                    if doc_context and not (v3 and documentation_in_rules):
                         ctx = ctx + "\n\n" + doc_context
 
                     # `_jit_needed` and `_index_was_empty` aren't the same signal —
@@ -2458,16 +2463,28 @@ class ReviewEngine:
                 logger.warning("Code context lookup failed, continuing without: %s", exc)
             return ""
 
+        behavior_notes: dict[int, dict] = {}
+        context_sizes: dict[int, dict] = {}
         # Managed advisory jobs reserve inference for technical work first.
         walkthrough_task = None
         self._review_tasks = []
         if self._defer_narrative:
             if self.config.review.walkthrough:
-                self._deferred_walkthrough = lambda: build_walkthrough_prompt(
-                    files=filtered,
-                    config=self.config,
-                    pr_title=pr_title,
-                    pr_description=pr_description,
+                from mira.core.report_delivery import compact_messages
+
+                self._deferred_walkthrough = lambda: (
+                    compact_messages(
+                        pr_title,
+                        [behavior_notes[i] for i in sorted(behavior_notes)],
+                        self.config.review.walkthrough_sequence_diagram,
+                    )
+                    if v3
+                    else build_walkthrough_prompt(
+                        files=filtered,
+                        config=self.config,
+                        pr_title=pr_title,
+                        pr_description=pr_description,
+                    )
                 )
         else:
             walkthrough_task = _asyncio.create_task(_generate_walkthrough())
@@ -2683,6 +2700,7 @@ class ReviewEngine:
                 for ctx in _rules_store.list_review_context():
                     custom_rules.append({"title": ctx.title, "content": ctx.content})
 
+                documentation_in_rules = bool(custom_rules)
                 _rules_store.close()
 
                 try:
@@ -2771,6 +2789,23 @@ class ReviewEngine:
                     chunk_history = {
                         f.path: file_history[f.path] for f in chunk.files if f.path in file_history
                     }
+                    scoped = (
+                        await context_for_group(idx, domains[idx], chunk)
+                        if domains
+                        else code_context_block
+                    )
+                    discussion = (
+                        review_evidence.discussion(self._prior_threads, chunk_valid_paths)
+                        if v3
+                        else ""
+                    )
+                    extra_policy = ""
+                    if v3:
+                        extra_policy = "\n" + review_evidence.REVIEW_POLICY
+                        if self._defer_narrative:
+                            extra_policy += " In behavior_delta give one short factual change to the user's flow (trigger, decision, effect), without private data, quotes, or findings. Leave empty when unproven."
+                        if any(f.change_type == FileChangeType.DELETED for f in chunk.files):
+                            extra_policy += " Read every deletion. Verify replaced behavior, remaining consumers, removed guards and lost tests against the replacement. A removed test alone does not prove a coverage gap. Do not claim absence outside your evidence."
                     messages = build_review_prompt(
                         files=chunk.files,
                         config=self.config,
@@ -2782,16 +2817,7 @@ class ReviewEngine:
                             else base_existing
                         )
                         or None,
-                        code_context=(
-                            await context_for_group(idx, domains[idx], chunk)
-                            + (
-                                review_evidence.discussion(self._prior_threads, chunk_valid_paths)
-                                if v3
-                                else ""
-                            )
-                        )
-                        if domains
-                        else code_context_block,
+                        code_context=scoped + discussion,
                         learned_rules=learned_rules or None,
                         custom_rules=custom_rules or None,
                         file_history=chunk_history or None,
@@ -2804,7 +2830,7 @@ class ReviewEngine:
                         team_conventions=(
                             team_conventions
                             + f"\nReview the assigned {domains[idx]} flow and its contracts."
-                            + ("\n" + review_evidence.REVIEW_POLICY if v3 else "")
+                            + extra_policy
                             + (
                                 " For every significant finding identify the trigger, observable consequence, and evidence at the cited lines."
                                 if self.config.review.adaptive_audit
@@ -2815,7 +2841,21 @@ class ReviewEngine:
                         ),
                     )
 
-                    def _parse(raw: str) -> tuple[list[ReviewComment], list[KeyIssue], str]:
+                    if snapshot is not None:
+                        count = self.llm.count_tokens
+                        context_sizes[idx] = {
+                            "diff_budget": chunk.token_estimate,
+                            "code_context": count(scoped),
+                            "discussion": count(discussion),
+                            "instructions_and_rules": sum(
+                                count(m["content"]) for m in messages if m["role"] == "system"
+                            ),
+                            "deletions": sum(
+                                f.change_type == FileChangeType.DELETED for f in chunk.files
+                            ),
+                        }
+
+                    def _parse(raw: str) -> tuple[list[ReviewComment], list[KeyIssue], str, str]:
                         parsed = parse_llm_response(raw)
                         return (
                             convert_to_review_comments(
@@ -2829,6 +2869,7 @@ class ReviewEngine:
                                 if snapshot is None or not ki.path or ki.path in chunk_valid_paths
                             ],
                             parsed.summary or "",
+                            " ".join((parsed.behavior_delta or "").split())[:300],
                         )
 
                     checkpoint_key = ""
@@ -2859,6 +2900,7 @@ class ReviewEngine:
                                         KeyIssue(**issue) for issue in previous["key_issues"]
                                     ],
                                     summary=previous["summary"],
+                                    behavior=previous.get("behavior", ""),
                                 )
                             except (KeyError, TypeError, ValueError):
                                 logger.warning("Invalid cached review chunk; reviewing again")
@@ -2923,7 +2965,7 @@ class ReviewEngine:
                         )
 
                     try:
-                        comments, key_issues, summary_text = _parse(raw_response)
+                        comments, key_issues, summary_text, behavior = _parse(raw_response)
                     except ResponseParseError as exc:
                         excerpt = _response_excerpt(raw_response)
                         logger.warning(
@@ -2970,7 +3012,7 @@ class ReviewEngine:
                                 logger.warning("Ensemble run failed: %s", raw)
                                 continue
                             try:
-                                extra_comments, _, _ = _parse(raw)
+                                extra_comments, _, _, _ = _parse(raw)
                                 runs.append(extra_comments)
                             except ResponseParseError as exc:
                                 logger.warning("Ensemble run failed to parse: %s", exc)
@@ -3003,12 +3045,16 @@ class ReviewEngine:
                                     "comments": [asdict(comment) for comment in comments],
                                     "key_issues": [asdict(issue) for issue in key_issues],
                                     "summary": summary_text,
+                                    "behavior": behavior,
                                 },
                             )
                         except Exception:
                             logger.warning("Could not save a successful review checkpoint")
                     return _ChunkOutcome(
-                        comments=comments, key_issues=key_issues, summary=summary_text
+                        comments=comments,
+                        key_issues=key_issues,
+                        summary=summary_text,
+                        behavior=behavior,
                     )
                 except StructuredOutputError as exc:
                     logger.warning(
@@ -3034,8 +3080,11 @@ class ReviewEngine:
                         exc,
                     )
                     reason = f"review failed ({type(exc).__name__})"
-                    if v3:
-                        causes = {item["cause"] for item in getattr(exc, "causes", [])}
+                    causes = {item["cause"] for item in getattr(exc, "causes", [])}
+                    if v3 or (
+                        snapshot is not None
+                        and causes.intersection({"input_too_large", "context_incompatible"})
+                    ):
                         if causes:
                             reason = "review failed (" + ", ".join(sorted(causes)) + ")"
                         if causes.intersection(
@@ -3065,6 +3114,8 @@ class ReviewEngine:
             started = time.monotonic()
             try:
                 outcome = await _review_chunk(idx, chunk)
+                if v3 and outcome.behavior and not outcome.failure:
+                    behavior_notes[idx] = {"flow": domains[idx], "change": outcome.behavior}
                 groups.append(
                     {
                         "id": idx,
@@ -3074,6 +3125,7 @@ class ReviewEngine:
                         "reason": outcome.failure.reason if outcome.failure else "",
                         "duration_ms": round((time.monotonic() - started) * 1000),
                         "estimated_input_tokens": chunk.token_estimate,
+                        "context_estimates": context_sizes.get(idx, {}),
                         "blocks": [
                             {
                                 "path": f.path,
@@ -3106,8 +3158,14 @@ class ReviewEngine:
                 for i, outcome in zip(pending, wave, strict=True):
                     failure = outcome.failure
                     if (
-                        not v3
-                        or not failure
+                        not failure
+                        or (
+                            not v3
+                            and not (
+                                snapshot is not None
+                                and failure.reason.startswith("retryable batch:")
+                            )
+                        )
                         or depth == 2
                         or not (
                             failure.reason.startswith("retryable batch:")
@@ -3514,7 +3572,9 @@ class ReviewEngine:
                 {
                     "files": list(inventory.values()),
                     "groups": sorted(groups, key=lambda group: group["id"]),
-                    **({"recoveries": recoveries, "review_version": "v3"} if v3 else {}),
+                    "strategy_revision": "v4" if v3 else "bounded",
+                    "recoveries": recoveries,
+                    **({"review_version": "v3"} if v3 else {}),
                     "estimate": estimate,
                     "inventory_complete": True,
                     "merge_base_sha": snapshot.merge_base,

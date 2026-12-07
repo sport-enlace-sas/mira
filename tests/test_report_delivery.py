@@ -512,3 +512,44 @@ async def test_v3_reaudit_repairs_only_same_terminal_pair_and_keeps_attempt_cost
     assert result["status"] == "completed" and len(result["history"]) == 4
     store.enqueue_review_report(42, payload)
     assert store.claim_review_report() is None
+
+
+@pytest.mark.asyncio
+async def test_compact_delivery_uses_only_consumed_fields_and_retains_diagrams(tmp_path):
+    store, _, payload, _ = _setup(tmp_path)
+    notes = [{"flow": "payments", "change": "A cancelled transfer notifies the player."}]
+    payload.update(
+        trial_arm="v3",
+        compact_report=True,
+        comment_id=None,
+        flows=[{"id": "payments", "status": "pending", "examples": ["withdraw.ts"]}],
+        messages=report_delivery.compact_messages("Payments", notes, True),
+    )
+    store.enqueue_review_report(42, payload)
+    llm = SimpleNamespace(
+        complete_with_tools=AsyncMock(
+            return_value=json.dumps(
+                {
+                    "summary": "Notify the player",
+                    "sequence_diagram": "graph LR\nA --> B",
+                    "flow_diagrams": [
+                        {
+                            "id": "payments",
+                            "cases": [{"title": "Cancel", "diagram": "graph LR\nA --> B"}],
+                        }
+                    ],
+                }
+            )
+        )
+    )
+    await attempt_report_delivery(store, *store.claim_review_report(), None, llm)
+    call = llm.complete_with_tools.call_args
+    assert "notifies the player" in str(call.args[0])
+    schema = call.kwargs["tools"][0]["function"]["parameters"]
+    assert set(schema["properties"]) == {"summary", "flow_diagrams", "sequence_diagram"}
+    assert (
+        "change_groups" in report_delivery._FLOW_REPORT_TOOL["function"]["parameters"]["properties"]
+    )
+    record = store.review_report_detail(42)
+    assert record["summary"] == "Notify the player"
+    assert record["flows"][0]["cases"][0]["title"] == "Cancel"

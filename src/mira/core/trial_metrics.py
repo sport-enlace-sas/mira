@@ -49,6 +49,7 @@ def attribute_feedback(versions: list[dict], rows: list[dict]) -> int:
         version["feedback"] = []
         version["feedback_tokens_observed"] = 0
         version["feedback_missing_usage"] = 0
+    billed: set[tuple] = set()
     for row in rows:
         evidence = row["evidence"]
         key = (f"{row['owner']}/{row['repo']}".casefold(), evidence.get("pr"), evidence.get("sha"))
@@ -67,7 +68,12 @@ def attribute_feedback(versions: list[dict], rows: list[dict]) -> int:
         if row["created_at"] < version["received_at"]:
             continue
         usage = evidence.get("usage") or {}
-        if usage.get("prompt_tokens") is not None and usage.get("completion_tokens") is not None:
+        batch_id = evidence.get("batch_run_id")
+        if batch_id and (key, batch_id) in billed:
+            pass  # All verdicts remain independent, but a shared run is billed once.
+        elif usage.get("prompt_tokens") is not None and usage.get("completion_tokens") is not None:
+            if batch_id:
+                billed.add((key, batch_id))
             version["feedback_tokens_observed"] += (
                 usage["prompt_tokens"] + usage["completion_tokens"]
             )

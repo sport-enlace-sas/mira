@@ -320,6 +320,8 @@ def live_review_trial(
                     "head": head,
                     "arm": arm,
                     "app_revision": revision,
+                    "strategy_revision": result.get("strategy_revision")
+                    or (arm if result else "unverified"),
                     "deployment_id": deployment,
                     "received_at": received,
                     "state": status,
@@ -353,7 +355,31 @@ def live_review_trial(
     arms = {}
     for arm in ("v1", candidate):
         sample = [v for v in versions if v["arm"] == arm]
+        revisions = {}
+        for strategy in sorted({row["strategy_revision"] for row in sample}):
+            segment = [row for row in sample if row["strategy_revision"] == strategy]
+            revisions[strategy] = {
+                "versions": len(segment),
+                "technical_ms": _percentiles(
+                    [
+                        row["verified_check_ms"]
+                        for row in segment
+                        if row["verified_check_ms"] is not None
+                    ]
+                ),
+                "tokens": _percentiles(
+                    [
+                        row["tokens_observed"] + row["feedback_tokens_observed"]
+                        for row in segment
+                        if row["verified_check_ms"] is not None
+                        and row["tokens_complete"]
+                        and not row["feedback_missing_usage"]
+                    ]
+                ),
+                "quality": quality(segment),
+            }
         arms[arm] = {
+            "strategy_metrics": revisions,
             "assigned_prs": assigned.get(arm, 0),
             "versions": len(sample),
             "states": dict(Counter(v["state"] for v in sample)),

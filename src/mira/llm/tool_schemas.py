@@ -91,6 +91,10 @@ SUBMIT_REVIEW_TOOL = {
                         "required": ["issue", "path", "line"],
                     },
                 },
+                "behavior_delta": {
+                    "type": "string",
+                    "description": "Only when requested, one short factual sentence about changed behavior. No source text or findings.",
+                },
                 "summary": {
                     "type": "string",
                     "description": "Brief overall summary of the review.",
