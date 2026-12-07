@@ -7,6 +7,7 @@ import re
 
 from mira.core.threads import short_thread_description
 from mira.models import BotThreadRecord, FileDiff, ReviewComment
+from mira.providers.formatting import parse_bot_comment_metadata
 
 REVIEW_POLICY = (
     "Compare the removed and added behavior in the frozen patch. Identify the concrete "
@@ -19,6 +20,11 @@ REVIEW_POLICY = (
 )
 
 
+def claim_title(body: str) -> str:
+    # Native GitHub comments begin with the category, then severity, then title.
+    return parse_bot_comment_metadata(body)["title"] or short_thread_description(body)
+
+
 def discussion(threads: list[BotThreadRecord], paths: set[str]) -> str:
     rows = []
     for thread in reversed(threads):
@@ -28,7 +34,7 @@ def discussion(threads: list[BotThreadRecord], paths: set[str]) -> str:
             {
                 "path": thread.path,
                 "line": thread.line,
-                "claim": short_thread_description(thread.body),
+                "claim": claim_title(thread.body)[:180],
                 "resolved": thread.is_resolved,
                 "outdated": thread.is_outdated,
                 "reply": thread.reply[:480],
@@ -112,7 +118,7 @@ def drop_repeated_claims(
         return path, line, " ".join(title.casefold().split())
 
     seen = {
-        key(t.path, t.line, short_thread_description(t.body))
+        key(t.path, t.line, claim_title(t.body))
         for t in threads
         if not t.is_resolved and not t.is_outdated and t.line > 0
     }

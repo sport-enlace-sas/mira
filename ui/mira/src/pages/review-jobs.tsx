@@ -525,6 +525,7 @@ function LiveTrialResults() {
           <h4 className="font-medium">Aciertos en hilos evaluados</h4>
           <p>Con aprobación humana · {precision(approved.precision)} ({approved.correct} de {approved.decided})</p>
           <p>Estimación de IA · {precision(provisional.precision)} ({provisional.correct} aciertos, {provisional.incorrect} errores)</p>
+          <p>Estimación con igual peso por PR · {precision(provisional.precision_per_pr)} ({provisional.prs} PR)</p>
           <p>{provisional.inconclusive} inconclusos · {arm.quality.pending} pendientes de aprobación · {provisional.fixed} correcciones verificadas</p>
         </div>
       </section>

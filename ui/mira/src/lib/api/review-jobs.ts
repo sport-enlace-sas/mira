@@ -26,6 +26,8 @@ interface TrialScore {
   inconclusive: number
   decided: number
   precision: number | null
+  prs: number
+  precision_per_pr: number | null
   fixed: number
 }
 

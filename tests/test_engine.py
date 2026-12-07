@@ -3752,10 +3752,18 @@ def test_v3_critic_rechecks_resolved_claims_on_current_source():
     finding = ReviewComment(
         "a.ts", 1, None, Severity.WARNING, "bug", "Broken contract", "Effect", 0.9
     )
-    thread = BotThreadRecord("t", "a.ts", 1, "**Broken contract**", True, reply="Expected by RFC 1")
+    thread = BotThreadRecord(
+        "t",
+        "a.ts",
+        1,
+        "**Bug**  \n🛑 Blocker — must fix before merge\n\n**Broken contract**\n\nEffect",
+        True,
+        reply="Expected by RFC 1",
+    )
     evidence = comparison([file], [finding], [thread], "b" * 40, "a" * 40)
     assert all(
-        value in evidence for value in ("old()", "new()", "Expected by RFC 1", "b" * 40, "a" * 40)
+        value in evidence
+        for value in ("old()", "new()", "Broken contract", "Expected by RFC 1", "b" * 40, "a" * 40)
     )
     assert drop_repeated_claims([finding], [thread], []) == [finding]
     assert drop_repeated_claims([finding], [replace(thread, is_resolved=False)], []) == []

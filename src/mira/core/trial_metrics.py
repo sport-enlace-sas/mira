@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter, defaultdict
+from statistics import mean
 
 
 def assessment_rows(db, start: float) -> list[dict]:
@@ -87,6 +88,8 @@ def attribute_feedback(versions: list[dict], rows: list[dict]) -> int:
                 version,
                 {
                     "finding": root,
+                    "pr": version["pr"],
+                    "repository": version["repository"],
                     "assessment": row["id"],
                     "verdict": verdict,
                     "decision": row["status"],
@@ -105,7 +108,15 @@ def quality(sample: list[dict]) -> dict:
     def score(rows: list[dict]) -> dict:
         counts = Counter(item["verdict"] for item in rows)
         decided = counts["correct"] + counts["incorrect"]
+        by_pr = defaultdict(list)
+        for item in rows:
+            if item["verdict"] != "inconclusive":
+                by_pr[(item["repository"].casefold(), item["pr"])].append(
+                    item["verdict"] == "correct"
+                )
         return {
+            "prs": len(by_pr),
+            "precision_per_pr": mean(mean(values) for values in by_pr.values()) if by_pr else None,
             "correct": counts["correct"],
             "incorrect": counts["incorrect"],
             "inconclusive": counts["inconclusive"],

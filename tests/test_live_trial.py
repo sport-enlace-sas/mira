@@ -350,6 +350,8 @@ def test_v3_feedback_exact_sha_one_vote_and_separate_human_confirmation():
     assert scores["threads"] == 3 and scores["pending"] == 2
     assert scores["approved"]["precision"] == 0
     assert scores["provisional"]["precision"] == 0.5
+    assert scores["provisional"]["precision_per_pr"] == 0.5
+    assert scores["approved"]["prs"] == 1
     assert scores["provisional"]["inconclusive"] == 1
     assert versions[0]["feedback_tokens_observed"] == 75
     assert quality(versions[1:])["provisional"]["precision"] is None

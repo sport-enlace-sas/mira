@@ -1243,6 +1243,7 @@ class ReviewEngine:
         else:
             previous_reviewed_sha, current_sha_already_recorded = _load_review_lineage(pr_info)
         prior_delivery_exists = False
+        prior = None
         if self._defer_narrative and self.trace is not None:
             prior_deliveries = await _asyncio.to_thread(
                 self.trace.writer.store.review_report_summaries, [self.trace.job_id]
@@ -1371,7 +1372,9 @@ class ReviewEngine:
                     {
                         "path": t.path,
                         "line": t.line,
-                        "description": short_thread_description(t.body),
+                        "description": review_evidence.claim_title(t.body)[:180]
+                        if self.trial_arm == "v3"
+                        else short_thread_description(t.body),
                     }
                     for t in all_bot_threads
                     if t.is_resolved
@@ -1745,6 +1748,23 @@ class ReviewEngine:
             )
             narrative_url = narrative_report_url(self.trace.job_id)
 
+        # A successful V3 re-audit may repair a terminal, incomplete report
+        # in place. Keep the old text until the replacement has been verified.
+        repair_report = bool(
+            self.trial_arm == "v3"
+            and prior_delivery_exists
+            and prior
+            and prior.get("status") in {"partial", "failed"}
+            and placeholder_id is not None
+            and self._can_publish()
+            and self._deferred_walkthrough
+            and self.trace
+            and self.trace.result
+            and self.trace.result.get("trial_verified")
+        )
+        if repair_report:
+            current_sha_already_recorded = prior_delivery_exists = False
+
         # Finalize one high-signal report per SHA. Inline findings stay native
         # GitHub/GitLab comments; evolution and impact are compact sections in
         # this same immutable audit comment instead of two diff-like companions.
@@ -1936,6 +1956,11 @@ class ReviewEngine:
                             "bot_name": self.bot_name or "miracodeai",
                             "marker_base_sha": marker_base_sha,
                             "trial_arm": self.trial_arm,
+                            **(
+                                {"repair_attempt": prior["attempts"]}
+                                if repair_report and prior
+                                else {}
+                            ),
                             "technical_counts": {
                                 "files": result.reviewed_files,
                                 "findings": len(result.comments),
