@@ -32,6 +32,12 @@ interface TrialScore {
 }
 
 interface LiveArm {
+  strategy_metrics?: Record<string, {
+    versions: number
+    technical_ms: TrialMetric
+    tokens: TrialMetric
+    quality: { provisional: TrialScore, approved: TrialScore }
+  }>
   assigned_prs: number
   versions: number
   states: Record<string, number>

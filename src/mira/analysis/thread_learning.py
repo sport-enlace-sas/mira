@@ -202,6 +202,90 @@ def _reply_source(before: str, after: str, original_line: int) -> tuple[dict[int
     return excerpt, sorted(changed & excerpt.keys())
 
 
+class FeedbackBatch:
+    """A small, bounded rendezvous after each reply passed independent authorization."""
+
+    def __init__(self, ids: set[int]) -> None:
+        self.pending = ids.copy()
+        self.ready = asyncio.Event()
+        self.groups: dict[tuple, list] = {}
+
+    def arrived(self, reply_id: int) -> None:
+        self.pending.discard(reply_id)
+        if not self.pending:
+            self.ready.set()
+
+    async def submit(self, pr: PRInfo, anchor: ThreadAnchor, llm: Any, data: dict):
+        future = asyncio.get_running_loop().create_future()
+        key = (pr.owner, pr.repo, pr.number, anchor.sha, anchor.reply_sha)
+        self.groups.setdefault(key, []).append((anchor.reply_id, llm, data, future))
+        self.arrived(anchor.reply_id)
+        return await future
+
+    async def dispatch(self) -> None:
+        await self.ready.wait()
+        async with asyncio.TaskGroup() as tasks:
+            for entries in self.groups.values():
+                tasks.create_task(self._evaluate(entries))
+
+    async def _evaluate(self, entries: list) -> None:
+        entries = sorted((item for item in entries if not item[3].done()), key=lambda x: x[0])
+        if not entries:
+            return
+        llm = entries[0][1]
+        ids = [e[0] for e in entries]
+        if isinstance(llm, FlowProvider):
+            llm.shared["feedback_ids"] = ids
+        try:
+            if len(entries) == 1:
+                prompt = _PROMPT
+                payload = entries[0][2]
+            else:
+                prompt = _PROMPT + (
+                    " Evaluate each item independently using ONLY its own source, rule IDs and evidence. "
+                    "Return one JSON object with an assessments array. Each entry must contain the "
+                    "given reply_id string and the single-assessment fields above. Never mix citations."
+                )
+                payload = [{"reply_id": str(key), "evidence": data} for key, _, data, _ in entries]
+            raw = await llm.complete(
+                [
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                ],
+                json_mode=True,
+                temperature=0.0,
+            )
+            parsed = json.loads(strip_think_blocks(strip_code_fences(raw)))
+            answers = (
+                parsed.get("assessments")
+                if len(entries) > 1
+                else [dict(parsed, reply_id=str(ids[0]))]
+            )
+            if not isinstance(answers, list):
+                raise ThreadAssessmentError("invalid_batch_response")
+            for key, _, _, future in entries:
+                if future.done():
+                    continue
+                matches = [
+                    item
+                    for item in answers
+                    if isinstance(item, dict) and item.get("reply_id") == str(key)
+                ]
+                if len(matches) != 1:
+                    future.set_exception(ThreadAssessmentError("invalid_batch_reply_id"))
+                else:
+                    future.set_result((llm, json.dumps(matches[0]), ids))
+        except Exception as exc:
+            error = exc if isinstance(exc, ThreadAssessmentError) else _technical_failure(exc, "ai")
+            for _, _, _, future in entries:
+                if not future.done():
+                    future.set_exception(
+                        ThreadAssessmentError(
+                            error.code, retry=error.retry, retry_at=error.retry_at
+                        )
+                    )
+
+
 async def assess_thread(
     provider: Any,
     pr_info: PRInfo,
@@ -211,6 +295,7 @@ async def assess_thread(
     *,
     compare_fix: bool = False,
     recovery_id: int = 0,
+    batch: FeedbackBatch | None = None,
 ) -> bool:
     """Record a distinct immutable assessment per GitHub reply. Never approve it."""
     audit_key = f"{anchor.audit_key}:recovery:{recovery_id}" if recovery_id else anchor.audit_key
@@ -233,6 +318,7 @@ async def assess_thread(
         reason="Falta el código anclado al commit y la línea originales del hallazgo.",
     )
     attempted = False
+    batch_ids = [anchor.reply_id]
     if _sha.fullmatch(anchor.sha) and anchor.line > 0:
         try:
             original_content = await provider.get_file_content(pr_info, anchor.path, anchor.sha)
@@ -273,14 +359,17 @@ async def assess_thread(
                 ],
             }
             attempted = True
-            raw = await llm.complete(
-                [
-                    {"role": "system", "content": _PROMPT},
-                    {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
-                ],
-                json_mode=True,
-                temperature=0.0,
-            )
+            if batch is not None:
+                llm, raw, batch_ids = await batch.submit(pr_info, anchor, llm, data)
+            else:
+                raw = await llm.complete(
+                    [
+                        {"role": "system", "content": _PROMPT},
+                        {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
+                    ],
+                    json_mode=True,
+                    temperature=0.0,
+                )
             verdict = ThreadVerdict.model_validate_json(strip_think_blocks(strip_code_fences(raw)))
             if verdict.verdict != "inconclusive" and (
                 not verdict.reason.strip()
@@ -331,6 +420,10 @@ async def assess_thread(
         "evaluator_revision": os.environ.get("RAILWAY_GIT_COMMIT_SHA", ""),
         "knowledge_candidates": len(applicable),
     }
+    if attempted and len(batch_ids) > 1:
+        evidence["batch_reply_ids"] = batch_ids
+        evidence["batch_run_id"] = getattr(llm, "last_run_id", "")
+        evidence["usage_shared"] = True
     if compare_fix:
         fix_status = "inconclusive"
         fix_reason = "La evidencia del SHA de la respuesta no permite confirmar la corrección."
@@ -466,6 +559,7 @@ async def _assess_github_reply(
     *,
     compare_fix: bool = False,
     recovery_id: int = 0,
+    batch: FeedbackBatch | None = None,
 ) -> bool:
     expected = f"/repos/{pr.owner}/{pr.repo}/pulls/{pr.number}".casefold()
     if (
@@ -508,9 +602,17 @@ async def _assess_github_reply(
         if isinstance(llm, FlowProvider):
             llm.shared["job_id"] = f"thread-feedback:{pr.owner}/{pr.repo}#{pr.number}:{reply['id']}"
             llm.shared["adaptive_audit"] = compare_fix
+            llm.shared["pr_key"] = f"{pr.owner}/{pr.repo}#{pr.number}"
         if compare_fix:
             await assess_thread(
-                provider, pr, anchor, store, llm, compare_fix=True, recovery_id=recovery_id
+                provider,
+                pr,
+                anchor,
+                store,
+                llm,
+                compare_fix=True,
+                recovery_id=recovery_id,
+                batch=batch,
             )
         else:
             await assess_thread(provider, pr, anchor, store, llm)
@@ -520,7 +622,12 @@ async def _assess_github_reply(
 
 
 async def process_thread_feedback_job(
-    db: AppDatabase, job: ThreadFeedbackJob, app_auth: Any, bot_name: str
+    db: AppDatabase,
+    job: ThreadFeedbackJob,
+    app_auth: Any,
+    bot_name: str,
+    *,
+    batch: FeedbackBatch | None = None,
 ) -> None:
     """Reload canonical GitHub references after a claim. No comment text enters the queue."""
     try:
@@ -563,6 +670,7 @@ async def process_thread_feedback_job(
                 names,
                 compare_fix=True,
                 recovery_id=job.recovery_id,
+                batch=batch,
             )
     except asyncio.CancelledError:
         # Its lease remains durable; another worker can reclaim it after expiry.
@@ -572,6 +680,10 @@ async def process_thread_feedback_job(
         db.finish_thread_feedback(job, error=error.code, retry=error.retry, retry_at=error.retry_at)
     else:
         db.finish_thread_feedback(job, skipped=not assessed)
+    finally:
+        # A skipped/unauthorized reply must never leave siblings waiting.
+        if batch is not None:
+            batch.arrived(job.reply_comment_id)
 
 
 def recover_legacy_thread_feedback(db: AppDatabase) -> None:
@@ -611,9 +723,28 @@ async def supervise_thread_feedback(db: AppDatabase, app_auth: Any, bot_name: st
             if not recovered:
                 recover_legacy_thread_feedback(db)
                 recovered = True
-            job = db.claim_next_thread_feedback()
+            job = db.claim_next_thread_feedback(collect_seconds=60)
             if job is not None:
-                await process_thread_feedback_job(db, job, app_auth, bot_name)
+                jobs = [job]
+                if job.attempts == 1 and not job.recovery_id:
+                    while len(jobs) < 4:
+                        sibling = db.claim_next_thread_feedback(sibling=job)
+                        if not sibling:
+                            break
+                        jobs.append(sibling)
+                if len(jobs) == 1:
+                    await process_thread_feedback_job(db, job, app_auth, bot_name)
+                else:
+                    batch = FeedbackBatch({item.reply_comment_id for item in jobs})
+                    async with asyncio.timeout(THREAD_FEEDBACK_TIMEOUT_SECONDS):
+                        async with asyncio.TaskGroup() as tasks:
+                            tasks.create_task(batch.dispatch())
+                            for item in jobs:
+                                tasks.create_task(
+                                    process_thread_feedback_job(
+                                        db, item, app_auth, bot_name, batch=batch
+                                    )
+                                )
                 continue
         except Exception as exc:
             logger.warning("Thread feedback queue interrupted (%s)", type(exc).__name__)

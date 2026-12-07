@@ -69,6 +69,14 @@ class ManagedCodex(CodexCLIProvider):
         self.persist = persist
         self.private_root = private_root
         self.usage_available = False
+        self.cached_input_tokens: int | None = None
+
+    @property
+    def usage(self) -> dict[str, int]:
+        result = super().usage
+        if self.cached_input_tokens is not None:
+            result["cached_input_tokens"] = self.cached_input_tokens
+        return result
 
     def _account_cli_output(self, output: str) -> None:
         for line in output.splitlines():
@@ -81,6 +89,9 @@ class ManagedCodex(CodexCLIProvider):
                 and event.get("type") == "turn.completed"
                 and isinstance(event.get("usage"), dict)
             ):
+                cached = event["usage"].get("cached_input_tokens")
+                if type(cached) is int and cached >= 0:
+                    self.cached_input_tokens = (self.cached_input_tokens or 0) + cached
                 self.total_prompt_tokens += event["usage"].get("input_tokens", 0)
                 self.total_completion_tokens += event["usage"].get("output_tokens", 0)
                 self.usage_available = True

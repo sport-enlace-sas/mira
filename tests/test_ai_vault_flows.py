@@ -213,15 +213,16 @@ async def test_native_refreshes_are_serialized_and_persisted(store, monkeypatch)
 
     monkeypatch.setattr(ManagedCodex, "_run_codex_once", execute)
 
-    async def invoke():
-        async with runtime.broker.provider(
+    async def invoke(worker):
+        async with worker.broker.provider(
             store.connection(cid), LLMConfig(), credential
         ) as provider:
             return await provider.complete([])
 
-    first = asyncio.create_task(invoke())
+    first = asyncio.create_task(invoke(runtime))
     await started.wait()
-    second = asyncio.create_task(invoke())
+    # Distinct schedulers must also observe the persisted refresh in order.
+    second = asyncio.create_task(invoke(AIRuntime(store)))
     await asyncio.sleep(0.01)
     assert snapshots == ["old"]
     release.set()
@@ -423,13 +424,16 @@ async def test_shared_connection_queues_review_attempts_in_order(store, cancel):
     broker_entries = []
     inferred = []
     tasks = []
-    reserve = runtime.worker_connection
+    from mira.ai.review_turns import ReviewTurns
 
-    @asynccontextmanager
-    async def watched_reservation(connection_id, worker):
-        arrival.put_nowait((connection_id, worker))
-        async with reserve(connection_id, worker):
-            yield
+    # Admission now happens one layer before the worker lock. Observe that
+    # queue directly and still verify exclusive access to the real broker.
+    class WatchedTurns(ReviewTurns):
+        @asynccontextmanager
+        async def acquire(self, pr, **kwargs):
+            arrival.put_nowait(pr)
+            async with super().acquire(pr, **kwargs):
+                yield
 
     async def infer(messages, **kwargs):
         label = messages[0]["content"]
@@ -445,13 +449,13 @@ async def test_shared_connection_queues_review_attempts_in_order(store, cancel):
         async with store.session_lock(credential_id):
             yield FakeProvider(infer)
 
-    runtime.worker_connection = watched_reservation
+    runtime._review_turns[credential] = WatchedTurns()
     runtime.broker.provider = broker
 
     async def launch(review, label):
         task = asyncio.create_task(review.complete([{"role": "user", "content": label}]))
         tasks.append(task)
-        assert await asyncio.wait_for(arrival.get(), 2) == (cid, review.shared["worker"])
+        assert await asyncio.wait_for(arrival.get(), 2) == review.shared["job_id"]
         return task
 
     try:
@@ -1803,3 +1807,63 @@ async def test_v3_session_timeout_does_not_wait_twice_on_same_credential(store):
         await asyncio.wait_for(llm.complete([]), timeout=4)
     assert started == ["astra"]
     assert all(step["cause"] == "session_timeout" for step in failure.value.causes)
+
+
+@pytest.mark.parametrize("arm", ["v1", ""])
+async def test_legacy_review_rejects_oversized_cli_input_before_reserving_session(store, arm):
+    cid, _ = connection(store, "codex-cli")
+    chain(store, cid, ("astra", "sol"))
+    runtime = AIRuntime(store)
+    llm = runtime.provider(LLMConfig())
+    llm.shared["live_trial"] = arm
+    llm.count_tokens = lambda _: 100
+    runtime.broker.provider = MagicMock(side_effect=AssertionError("reserved"))
+    from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL
+
+    messages = [{"role": "user", "content": "-" * 1_048_576}]
+    with pytest.raises(FlowExhaustedError) as exc:
+        await llm.review(messages)
+    assert {e["cause"] for e in exc.value.causes} == {"input_too_large"}
+    with pytest.raises(FlowExhaustedError) as security:
+        await llm.complete_with_tools(messages, [SUBMIT_REVIEW_TOOL], force_tool="submit_review")
+    assert {e["cause"] for e in security.value.causes} == {"input_too_large"}
+    runtime.broker.provider.assert_not_called()
+
+
+def test_managed_cache_usage_is_optional_and_already_in_input():
+    llm = ManagedCodex(LLMConfig(), {}, lambda _: None)
+    assert "cached_input_tokens" not in llm.usage
+    llm._account_cli_output(
+        json.dumps(
+            {
+                "type": "turn.completed",
+                "usage": {"input_tokens": 120, "output_tokens": 8, "cached_input_tokens": 80},
+            }
+        )
+    )
+    assert llm.usage == {
+        "prompt_tokens": 120,
+        "completion_tokens": 8,
+        "cached_input_tokens": 80,
+        "total_tokens": 128,
+    }
+
+
+async def test_compact_sol_uses_medium_and_keeps_shared_flow_unmodified(store):
+    cid, _ = connection(store, "codex-cli")
+    chain(store, cid, ("gpt-6.1-sol",))
+    rt = AIRuntime(store)
+    seen = []
+
+    async def ask(config):
+        seen.append(config.reasoning_effort)
+        return "{}"
+
+    mock_broker(rt, ask)
+    llm = rt.provider(LLMConfig()).for_scenario("walkthrough")
+    llm.snapshot["walkthrough"]["nodes"][0]["reasoning_effort"] = "max"
+    llm.shared.update(compact_report=True, job_id="42")
+    await llm.complete([])
+    llm.shared["compact_report"] = False
+    await llm.complete([])
+    assert seen == ["medium", "max"]

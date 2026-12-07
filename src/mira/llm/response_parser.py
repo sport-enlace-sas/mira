@@ -53,6 +53,7 @@ class LLMReviewResponse(BaseModel):
     comments: list[LLMComment] = Field(default_factory=list)
     key_issues: list[LLMKeyIssue] = Field(default_factory=list)
     summary: str = ""
+    behavior_delta: str | None = None
     metadata: LLMMetadata = Field(default_factory=LLMMetadata)
 
 

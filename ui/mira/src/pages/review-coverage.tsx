@@ -23,6 +23,10 @@ interface ReviewMeasurement {
   input_tokens?: number | null
   output_tokens?: number | null
   session_wait_ms?: number | null
+  turn_wait_ms?: number | null
+  estimated_request_tokens?: number
+  cached_input_tokens?: number | null
+  cache_measured_calls?: number
   inference_ms?: number | null
   observed_queue_ms?: number
   analysis_duration_ms?: number
@@ -37,6 +41,13 @@ interface CoverageGroup extends ReviewMeasurement {
   status?: string
   duration_ms?: number
   estimated_input_tokens?: number
+  context_estimates?: {
+    diff_budget: number
+    code_context: number
+    discussion: number
+    instructions_and_rules: number
+    deletions: number
+  }
   findings?: number
   blocks?: { path: string; ranges: [number, number, number, number][] }[]
   reason?: string
@@ -63,6 +74,7 @@ function relatedSourceUrl(reference: RelatedReference) {
 }
 
 interface CoverageManifest {
+  strategy_revision?: string
   id: string
   repository: string
   platform?: string
@@ -147,7 +159,7 @@ export function ReviewCoveragePage() {
       {manifest && (
         <>
           <div className="space-y-2 rounded-lg border bg-card p-3">
-            <p className="font-medium">{manifest.repository} #{manifest.pr_number}</p>
+            <p className="font-medium">{manifest.repository} #{manifest.pr_number}{manifest.strategy_revision === "v4" ? " · V4" : manifest.strategy_revision === "bounded" ? " · Lotes protegidos" : ""}</p>
             <p className="text-sm">{manifest.complete ? "Cobertura completa" : "Cobertura incompleta"} · {formatDateTime(manifest.created_at)}</p>
             {!manifest.inventory_complete && <p className="text-sm">El inventario de cambios quedó incompleto.</p>}
             <dl className="grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
@@ -187,6 +199,22 @@ export function ReviewCoveragePage() {
                     {group.reason && <span className="text-muted-foreground">{group.reason}</span>}
                     {group.session_wait_ms != null && <span>Espera de IA {formatDuration(group.session_wait_ms)}</span>}
                     {group.inference_ms != null && <span>Inferencia {formatDuration(group.inference_ms)}</span>}
+                    {group.context_estimates?.diff_budget != null && (
+                      <details className="basis-full rounded border px-3 py-2">
+                        <summary className="cursor-pointer">Contexto y consumo de IA</summary>
+                        <div className="mt-2 grid gap-1 sm:grid-cols-2">
+                          <span>Diff estimado · {TOKEN_FORMATTER.format(group.context_estimates.diff_budget)} tokens</span>
+                          <span>Archivos eliminados · {group.context_estimates.deletions}</span>
+                          <span>Contexto de código · {TOKEN_FORMATTER.format(group.context_estimates.code_context)}</span>
+                          <span>Discusión · {TOKEN_FORMATTER.format(group.context_estimates.discussion)}</span>
+                          <span>Instrucciones y reglas · {TOKEN_FORMATTER.format(group.context_estimates.instructions_and_rules)}</span>
+                          {!!group.estimated_request_tokens && <span>Solicitud estimada · {TOKEN_FORMATTER.format(group.estimated_request_tokens)}</span>}
+                          <span>Caché incluida en la entrada · {group.cached_input_tokens == null ? "Sin medición" : TOKEN_FORMATTER.format(group.cached_input_tokens)}</span>
+                          {group.turn_wait_ms != null && <span>Espera del turno · {formatDuration(group.turn_wait_ms)}</span>}
+                        </div>
+                        <p className="mt-1 text-muted-foreground">Las estimaciones por componente pueden diferir del consumo real del proveedor.</p>
+                      </details>
+                    )}
                     {!!group.blocks?.length && (
                       <details className="basis-full rounded border px-3 py-2">
                         <summary className="cursor-pointer">Archivos y líneas de este lote ({group.blocks.length})</summary>

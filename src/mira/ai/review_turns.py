@@ -1,45 +1,85 @@
-"""Per-session round robin for PRs, with one background admission every five turns."""
+"""One credential, PR round robin and an elapsed-time budget for deferred work."""
 
 from __future__ import annotations
 
 import asyncio
+import time
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+
+# 15 seconds for background per 85 foreground seconds under contention.
+# Calls are non-preemptible. Charge the full duration before granting again.
+_BACKGROUND_RATIO = 15 / 85
+_MIN_CREDIT = 15
+_MAX_WAIT = 600
 
 
 class ReviewTurns:
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self.foreground: OrderedDict[str, deque[asyncio.Future]] = OrderedDict()
         self.background: OrderedDict[str, deque[asyncio.Future]] = OrderedDict()
         self.owner: asyncio.Future | None = None
         self.turn = 0
         self.last: dict[bool, str] = {}
+        self._clock = clock
+        self._queued: dict[asyncio.Future, float] = {}
+        self._ranks: dict[asyncio.Future, int] = {}
+        self._credit = 0.0
+        self._started = 0.0
+        self._last_background = False
 
     def _grant(self) -> None:
         if self.owner is not None:
             return
         while self.foreground or self.background:
-            background = bool(self.background and (not self.foreground or (self.turn + 1) % 5 == 0))
+            now = self._clock()
+            # Age is a guard for the next available turn, never a promise to
+            # interrupt a running CLI. Keep alternating when both lanes are old.
+            oldest = min((self._queued[q[0]] for q in self.background.values()), default=now)
+            background = bool(
+                self.background
+                and (
+                    not self.foreground
+                    or (
+                        not self._last_background
+                        and (self._credit >= _MIN_CREDIT or now - oldest >= _MAX_WAIT)
+                    )
+                )
+            )
             lane = self.background if background else self.foreground
             if len(lane) > 1 and next(iter(lane)) == self.last.get(background):
                 lane.move_to_end(next(iter(lane)))
-            pr, waiting = lane.popitem(last=False)
+            if background:
+                # Round robin breaks ties. Age overrides the class of work.
+                ranks = self._queued if now - oldest >= _MAX_WAIT else self._ranks
+                pr = min(lane, key=lambda key: ranks[lane[key][0]])
+            else:
+                pr = next(iter(lane))
+            waiting = lane.pop(pr)
             ticket = waiting.popleft()
             if waiting:
                 lane[pr] = waiting
+            self._queued.pop(ticket, None)
+            self._ranks.pop(ticket, None)
             if ticket.cancelled():
                 continue
             self.owner = ticket
+            self._started = now
+            self._last_background = background
             self.last[background] = pr
             self.turn += 1
             ticket.set_result(None)
             return
+        # An idle session carries no credit or debt into the next busy period.
+        self._credit = 0.0
 
     @asynccontextmanager
-    async def acquire(self, pr: str, *, background: bool) -> AsyncIterator[None]:
+    async def acquire(self, pr: str, *, background: bool, rank: int = 0) -> AsyncIterator[None]:
         lane = self.background if background else self.foreground
         ticket = asyncio.get_running_loop().create_future()
+        self._queued[ticket] = self._clock()
+        self._ranks[ticket] = rank
         lane.setdefault(pr, deque()).append(ticket)
         self._grant()
         try:
@@ -47,9 +87,16 @@ class ReviewTurns:
             yield
         finally:
             if self.owner is ticket:
+                elapsed = max(0.0, self._clock() - self._started)
+                # A long background call consumes future credit. A long
+                # foreground call cannot bank an unlimited burst of reports.
+                delta = -elapsed if background else elapsed * _BACKGROUND_RATIO
+                self._credit = min(60.0, self._credit + delta)
                 self.owner = None
             elif ticket in lane.get(pr, ()):
                 lane[pr].remove(ticket)
                 if not lane[pr]:
                     del lane[pr]
+            self._queued.pop(ticket, None)
+            self._ranks.pop(ticket, None)
             self._grant()

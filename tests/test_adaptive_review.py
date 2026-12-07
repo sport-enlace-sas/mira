@@ -60,13 +60,15 @@ def test_ready_versions_survive_later_pushes_drafts_and_restart(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_session_rotates_prs_reserves_fifth_turn_and_recovers_cancelled_waiter():
-    turns = ReviewTurns()
+async def test_session_rotates_prs_charges_elapsed_time_and_recovers_cancelled_waiter():
+    now = [0.0]
+    turns = ReviewTurns(lambda: now[0])
     order = []
 
     async def request(pr, background=False):
         async with turns.acquire(pr, background=background):
             order.append(pr)
+            now[0] += 120 if background else 30
             await asyncio.sleep(0)
 
     async with turns.acquire("A", background=False):
@@ -317,3 +319,187 @@ async def test_cached_frozen_patch_is_available_without_github_token(tmp_path, m
     assert [entry.path for entry in snapshot.paths] == ["a.ts"]
     assert parse_diff(snapshot.diff) == parse_diff(raw)
     token.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_duration_budget_defers_long_reports_and_caps_background_age():
+    now = [0.0]
+    turns = ReviewTurns(lambda: now[0])
+    seen = []
+
+    async def run(name, seconds, background=False):
+        async with turns.acquire(name, background=background):
+            seen.append(name)
+            now[0] += seconds
+
+    async with turns.acquire("live", background=False):
+        work = [
+            asyncio.create_task(run("report", 270, True)),
+            asyncio.create_task(run("learn", 1, True)),
+        ]
+        work += [asyncio.create_task(run("live", 30)) for _ in range(18)]
+        await asyncio.sleep(0)
+    await asyncio.gather(*work)
+    assert seen[:4] == ["live", "live", "live", "report"]
+    assert seen.index("learn") == 12
+    assert not turns.foreground and not turns.background and turns.owner is None
+
+
+def test_bounded_control_and_specialist_pair_preserve_every_deleted_line():
+    def item(name, n, removed=False):
+        path = "payments/" + name
+        prefix = "-" if removed else "+"
+        body = "".join(prefix + str(i) + " changed behavior\n" for i in range(n))
+        return FileDiff(
+            path,
+            FileChangeType.DELETED if removed else FileChangeType.ADDED,
+            [HunkInfo(1, n if removed else 0, 1, 0 if removed else n, body)],
+        )
+
+    files = [
+        item("route.ts", 480),
+        item("old.ts", 1650, True),
+        item("route.spec.ts", 490),
+        item("b.ts", 630),
+    ]
+    for adaptive in (False, True):
+        plan = plan_flow_chunks(
+            files, 500_000, len, assignments=assign_flow_domains(files) if adaptive else None
+        )
+        assert len(plan) > 1
+        assert all(batch.token_estimate <= 48000 for _, batch in plan)
+        assert sorted(f.path for _, b in plan for f in b.files) == sorted(f.path for f in files)
+        if adaptive:
+            assert any(
+                {"payments/route.ts", "payments/route.spec.ts"} <= {f.path for f in b.files}
+                for _, b in plan
+            )
+        assert (
+            next(f for _, b in plan for f in b.files if f.path == "payments/old.ts").hunks
+            == files[1].hunks
+        )
+
+
+@pytest.mark.asyncio
+async def test_security_oversized_deletion_reaches_last_line(monkeypatch):
+    from types import SimpleNamespace
+
+    from mira.core import passes
+
+    file = FileDiff(
+        "payments/legacy.ts",
+        FileChangeType.DELETED,
+        [
+            HunkInfo(
+                1,
+                700,
+                0,
+                0,
+                "@@ -1,700 +0,0 @@\n" + "".join(f"-lostGuard({i})\n" for i in range(700)),
+            )
+        ],
+    )
+    seen = []
+
+    async def scan(provider, fallback, files, title, **kwargs):
+        seen.extend(
+            line
+            for f in files
+            for h in f.hunks
+            for line in h.content.splitlines()
+            if line.startswith("-")
+        )
+        return SimpleNamespace(failure=None, comments=[])
+
+    monkeypatch.setattr(passes, "_security_scan_once", scan)
+    monkeypatch.setattr(
+        passes,
+        "load_config",
+        lambda: SimpleNamespace(
+            llm=SimpleNamespace(max_context_tokens=8000),
+            review=SimpleNamespace(max_concurrent_chunks=1),
+        ),
+    )
+    llm = SimpleNamespace(count_tokens=len)
+    await passes.security_review_pass(llm, [file], [file], "cleanup", security_llm=llm)
+    assert seen == [f"-lostGuard({i})" for i in range(700)]
+
+
+@pytest.mark.asyncio
+async def test_old_feedback_gets_a_turn_before_new_historical_or_report_work():
+    now = [0.0]
+    turns = ReviewTurns(lambda: now[0])
+    seen = []
+
+    async def work(name, rank):
+        async with turns.acquire(name, background=True, rank=rank):
+            seen.append(name)
+
+    async with turns.acquire("live", background=False):
+        tasks = [asyncio.create_task(work("old", 2))]
+        await asyncio.sleep(0)
+        now[0] += 601
+        tasks.extend(
+            asyncio.create_task(work(k, r))
+            for k, r in [("learn", 2), ("report", 1), ("history", 0)]
+        )
+        await asyncio.sleep(0)
+    await asyncio.gather(*tasks)
+    assert seen == ["old", "history", "report", "learn"]
+    assert not turns._queued and not turns._ranks
+
+
+def test_scoped_rules_keep_global_rules_and_both_sides_of_renames():
+    from types import SimpleNamespace
+
+    from mira.core.review_evidence import rules_for_files
+
+    def rule(path, text):
+        return SimpleNamespace(rule_text=text, path_pattern=path)
+
+    rules = [rule("registration/**", f"unrelated {n}") for n in range(15)]
+    rules += [
+        rule("", "global"),
+        rule("wallet/", "before"),
+        rule("payments/**", "after"),
+        rule("payments/", "global"),
+        rule("__llm_pattern_12__", "synthesized"),
+    ]
+    file = FileDiff("payments/test.ts", FileChangeType.RENAMED, old_path="wallet/test.ts")
+    assert rules_for_files(rules, [file]) == ["global", "before", "after", "synthesized"]
+
+
+@pytest.mark.asyncio
+async def test_security_packs_independent_flows_without_extra_calls_or_truncation(monkeypatch):
+    from types import SimpleNamespace
+
+    from mira.core import passes
+
+    files = [
+        FileDiff(
+            f"{flow}/service.py",
+            FileChangeType.ADDED,
+            [HunkInfo(0, 0, 1, 1, "+" + flow + "x" * 24980 + "\n")],
+        )
+        for flow in ("payments", "casino", "registration", "shared", "identity")
+    ]
+    seen = []
+
+    async def scan(provider, fallback, group, title, **kwargs):
+        seen.append(group)
+        return SimpleNamespace(failure=None, comments=[])
+
+    monkeypatch.setattr(passes, "_security_scan_once", scan)
+    monkeypatch.setattr(
+        passes,
+        "load_config",
+        lambda: SimpleNamespace(
+            llm=SimpleNamespace(max_context_tokens=500_000),
+            review=SimpleNamespace(max_concurrent_chunks=2),
+        ),
+    )
+    llm = SimpleNamespace(count_tokens=len)
+    await passes.security_review_pass(llm, files, files, "cross-flow", security_llm=llm)
+    assert len(seen) == 2
+    assert sorted(f.path for group in seen for f in group) == sorted(f.path for f in files)
+    assert all(sum(len(f.hunks[0].content) for f in group) <= 88000 for group in seen)

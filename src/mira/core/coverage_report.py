@@ -111,8 +111,9 @@ def build_coverage_manifest(pr: PRInfo, payload: dict, *, job_id: int | None = N
         **(
             {"review_version": "v3", "recoveries": payload.get("recoveries") or []}
             if payload.get("review_version") == "v3"
-            else {}
+            else ({"recoveries": payload["recoveries"]} if payload.get("recoveries") else {})
         ),
+        "strategy_revision": payload.get("strategy_revision"),
         "estimate": payload.get("estimate"),
         "metrics": payload.get("metrics"),
         "related_context": related_context,
@@ -135,6 +136,12 @@ def _measurement(steps: list[dict]) -> dict:
             }
         ),
         "calls": len(attempts),
+        "cache_measured_calls": sum("cached_input_tokens" in item for item in usage),
+        "cached_input_tokens": sum(item.get("cached_input_tokens", 0) for item in usage)
+        if any("cached_input_tokens" in item for item in usage)
+        else None,
+        "estimated_request_tokens": sum(step.get("input_tokens_estimated", 0) for step in attempts),
+        "turn_wait_ms": sum(step.get("turn_wait_ms", 0) for step in attempts),
         "calls_with_usage": len(usage),
         "input_tokens": sum(item.get("prompt_tokens", 0) for item in usage) if usage else None,
         "output_tokens": sum(item.get("completion_tokens", 0) for item in usage) if usage else None,

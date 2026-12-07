@@ -28,18 +28,21 @@ def chunk_files(
     files: list[FileDiff],
     max_tokens: int,
     provider: LLMProviderProtocol | None = None,
+    *,
+    preserve_all: bool = False,
 ) -> list[ReviewChunk]:
     """Split files into chunks that fit within token limits.
 
     Uses greedy first-fit-decreasing: sort files by estimated token count
     (largest first), then fit each into the first chunk with room.
-    Single oversized files get their own chunk with trailing hunks dropped.
+    Oversized files use lossless ranges when preserve_all is requested.
+    Other callers retain the legacy policy of truncating trailing hunks.
     """
     if not files:
         return []
 
     # Reserve tokens for system prompt and response
-    prompt_overhead = 2000
+    prompt_overhead = min(2000, max_tokens // 2) if preserve_all else 2000
     available = max_tokens - prompt_overhead
 
     # Compute estimates
@@ -59,6 +62,14 @@ def chunk_files(
     for file_diff, est in estimates:
         # Handle oversized files
         if est > available:
+            if preserve_all:
+                from mira.core.flow_orchestrator import plan_flow_chunks
+
+                count = provider.count_tokens if provider else _estimate_tokens
+                chunks.extend(
+                    part for _, part in plan_flow_chunks([file_diff], max(1, available), count)
+                )
+                continue
             truncated = _truncate_file(file_diff, available)
             chunks.append(
                 ReviewChunk(

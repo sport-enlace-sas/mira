@@ -583,13 +583,16 @@ async def security_review_pass(
         return PassResult()
     sec_llm = security_llm or _security_llm(llm)
 
-    budget = int(load_config().llm.max_context_tokens * 0.75)
     from mira.core.chunker import chunk_files
 
+    # Preserve the cross-flow security pass: small domains share one call.
+    # Split oversized files by their actual ranges instead of dropping hunks.
+    budget = min(90_000, int(load_config().llm.max_context_tokens * 0.75))
     chunks = chunk_files(
         target_files,
         budget,
         provider=sec_llm if hasattr(sec_llm, "count_tokens") else None,
+        preserve_all=True,
     )
     if len(chunks) <= 1:
         outcome = await _security_scan_once(
