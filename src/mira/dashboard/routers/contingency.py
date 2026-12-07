@@ -71,7 +71,9 @@ async def queue_manual_review(body: ReviewRequest, request: Request) -> dict:
     return result
 
 
-def enqueue_resolved_review(target: PullTarget, received_at: float, *, reaudit: bool) -> dict:
+def enqueue_resolved_review(
+    target: PullTarget, received_at: float, *, reaudit: bool, resume: bool = False
+) -> dict:
     config = load_config()
     freeze = config.review.adaptive_audit and config.review.exact_coverage
     if target.closed or (target.draft and (config.review.skip_draft_prs or freeze)):
@@ -99,7 +101,7 @@ def enqueue_resolved_review(target: PullTarget, received_at: float, *, reaudit: 
             received_at=received_at,
         )
         if assignment:
-            freeze = assignment.arm == "v2" and config.review.exact_coverage
+            freeze = assignment.arm in {"v2", "v3"} and config.review.exact_coverage
             snapshot.update(trial_assignment=assignment, trial_base=target.base)
     if freeze:
         info = PRInfo(
@@ -130,6 +132,7 @@ def enqueue_resolved_review(target: PullTarget, received_at: float, *, reaudit: 
         authoritative=True,
         manual_since=received_at,
         reaudit=reaudit,
+        **({"resume": True} if resume else {}),
         **snapshot,
     )
     if freeze:

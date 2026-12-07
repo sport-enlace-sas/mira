@@ -1763,3 +1763,43 @@ def test_connection_transport_cannot_redirect_opaque_credentials_but_metadata_ca
         assert response.status_code == 200
         assert store.connection(cid)["name"] == "Renamed"
         assert store.connection(cid)["enabled"] is False
+
+
+async def test_v3_cli_preflight_includes_tool_schema_and_skips_both_models(store):
+    from mira.llm.codex_cli import CodexCLIProvider
+
+    cid, _ = connection(store, "codex-cli")
+    chain(store, cid, ("astra", "sol"))
+    runtime = AIRuntime(store)
+    llm = runtime.provider(LLMConfig())
+    llm.shared["live_trial"] = "v3"
+    llm.count_tokens = lambda _: 100
+    messages = [{"role": "user", "content": "x" * (1_048_576 - 200)}]
+    assert CodexCLIProvider.review_input_too_large(messages)
+    runtime.broker.provider = MagicMock(side_effect=AssertionError("must not lock session"))
+    with pytest.raises(FlowExhaustedError) as failure:
+        await llm.review(messages)
+    assert [entry["cause"] for entry in failure.value.causes] == ["input_too_large"] * 2
+    runtime.broker.provider.assert_not_called()
+
+
+async def test_v3_session_timeout_does_not_wait_twice_on_same_credential(store):
+    cid, _ = connection(store, "codex-cli")
+    chain(store, cid, ("astra", "sol"), retries=1, timeout=1)
+    runtime = AIRuntime(store)
+    llm = runtime.provider(LLMConfig())
+    llm.shared["live_trial"] = "v3"
+    llm.count_tokens = lambda _: 20
+    started = []
+
+    @asynccontextmanager
+    async def busy(conn, config, active_id=None):
+        started.append(config.model)
+        await asyncio.Event().wait()
+        yield FakeProvider(AsyncMock())
+
+    runtime.broker.provider = busy
+    with pytest.raises(FlowExhaustedError) as failure:
+        await asyncio.wait_for(llm.complete([]), timeout=4)
+    assert started == ["astra"]
+    assert all(step["cause"] == "session_timeout" for step in failure.value.causes)

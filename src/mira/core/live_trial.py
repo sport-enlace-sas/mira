@@ -17,15 +17,15 @@ WINDOW_SECONDS = 48 * 60 * 60
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS mira_live_trials (
     id TEXT PRIMARY KEY, starts_at DOUBLE PRECISION NOT NULL, ends_at DOUBLE PRECISION NOT NULL,
-    repositories TEXT NOT NULL
+    repositories TEXT NOT NULL, candidate TEXT NOT NULL DEFAULT 'v2'
 );
 CREATE TABLE IF NOT EXISTS mira_live_trial_prs (
     trial_id TEXT NOT NULL, repository TEXT NOT NULL, pr_number BIGINT NOT NULL,
-    arm TEXT NOT NULL CHECK (arm IN ('v1','v2')), assigned_at DOUBLE PRECISION NOT NULL,
+    arm TEXT NOT NULL CHECK (arm IN ('v1','v2','v3')), assigned_at DOUBLE PRECISION NOT NULL,
     PRIMARY KEY (trial_id, repository, pr_number)
 );
 CREATE TABLE IF NOT EXISTS mira_live_trial_jobs (
-    job_id BIGINT PRIMARY KEY, trial_id TEXT NOT NULL, arm TEXT NOT NULL CHECK (arm IN ('v1','v2')),
+    job_id BIGINT PRIMARY KEY, trial_id TEXT NOT NULL, arm TEXT NOT NULL CHECK (arm IN ('v1','v2','v3')),
     event_base TEXT NOT NULL, event_head TEXT NOT NULL, received_at DOUBLE PRECISION NOT NULL,
     app_revision TEXT NOT NULL, deployment_id TEXT NOT NULL
 );
@@ -37,6 +37,11 @@ CREATE INDEX IF NOT EXISTS idx_mira_live_trial_jobs_window ON mira_live_trial_jo
 class LiveTrial:
     id: str
     repositories: frozenset[str]
+    candidate: str = "v2"
+
+    def __post_init__(self) -> None:
+        if self.candidate not in {"v2", "v3"}:
+            raise ValueError("Invalid MIRA live trial candidate")
 
 
 @dataclass(frozen=True)
@@ -61,7 +66,7 @@ def configured_trial() -> LiveTrial | None:
         or any(not re.fullmatch(r"[a-z0-9_.-]+/[a-z0-9_.-]+", repo) for repo in repos)
     ):
         raise ValueError("The live trial requires an ID and explicit owner/repo names")
-    return LiveTrial(identifier, repos)
+    return LiveTrial(identifier, repos, os.getenv("MIRA_LIVE_TRIAL_CANDIDATE", "v2").strip())
 
 
 def start_trial(
@@ -76,13 +81,16 @@ def start_trial(
             return cur.execute(query if db._backend == "sqlite" else query.replace("?", "%s"), args)
 
         execute(
-            "INSERT INTO mira_live_trials(id,starts_at,ends_at,repositories) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",
-            (trial.id, now, now + WINDOW_SECONDS, repos),
+            "INSERT INTO mira_live_trials(id,starts_at,ends_at,repositories,candidate) VALUES(?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
+            (trial.id, now, now + WINDOW_SECONDS, repos, trial.candidate),
         )
         execute(
-            "SELECT starts_at, ends_at, repositories FROM mira_live_trials WHERE id=?", (trial.id,)
+            "SELECT starts_at, ends_at, repositories, candidate FROM mira_live_trials WHERE id=?",
+            (trial.id,),
         )
-        start, end, saved_repos = cur.fetchone()
+        start, end, saved_repos, candidate = cur.fetchone()
+        if trial.candidate != candidate:
+            raise ValueError("A live trial ID cannot change its candidate")
         if repos != saved_repos:
             raise ValueError("A live trial ID cannot change its repository list")
         return start, end
@@ -113,8 +121,12 @@ def admit_pr(
         def execute(query, args):
             return cur.execute(query if db._backend == "sqlite" else query.replace("?", "%s"), args)
 
-        execute("SELECT starts_at, ends_at FROM mira_live_trials WHERE id=?", (trial.id,))
+        execute(
+            "SELECT starts_at, ends_at, candidate FROM mira_live_trials WHERE id=?", (trial.id,)
+        )
         window = cur.fetchone()
+        if window and window[2] != trial.candidate:
+            raise ValueError("Live trial candidate mismatch")
         if not window:
             raise RuntimeError("The live trial has not started")
         execute(
@@ -139,13 +151,13 @@ def admit_pr(
             (repository, trial.id),
         )
         counts = {arm: (total, local) for arm, total, local in cur.fetchall()}
-        v1, v2 = counts.get("v1", (0, 0)), counts.get("v2", (0, 0))
-        if v1 == v2:
+        v1, challenger = counts.get("v1", (0, 0)), counts.get(trial.candidate, (0, 0))
+        if v1 == challenger:
             seed = hashlib.sha256(f"{trial.id}/{repository}#{number}".encode()).digest()
-            arm = ("v1", "v2")[seed[0] & 1]
+            arm = ("v1", trial.candidate)[seed[0] & 1]
         else:
             # Global totals differ by at most one; break global ties by repository.
-            arm = "v1" if v1 < v2 else "v2"
+            arm = "v1" if v1 < challenger else trial.candidate
         execute(
             "INSERT INTO mira_live_trial_prs (trial_id,repository,pr_number,arm,assigned_at) VALUES(?,?,?,?,?)",
             (trial.id, repository, number, arm, received_at),

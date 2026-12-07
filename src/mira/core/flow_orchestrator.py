@@ -272,3 +272,36 @@ def plan_flow_chunks(
         if batch.files:
             planned.append((domain, batch))
     return planned
+
+
+def split_failed_batch(chunk: ReviewChunk, count: Callable[[str], int]) -> list[ReviewChunk]:
+    """Bisect one failed batch. Never discard a sibling, range or long line."""
+    files = chunk.files
+    if not files:
+        return []
+    if len(files) > 1:
+        mid = len(files) // 2
+        halves = [files[:mid], files[mid:]]
+    else:
+        file = files[0]
+        hunks = file.hunks
+        if not hunks:
+            return []
+        if len(hunks) == 1:
+            cost = count(hunks[0].content)
+            if cost < 256:
+                return []
+            hunks = _split_hunk(hunks[0], cost // 2, count, split_lines=True)
+            if len(hunks) < 2:
+                return []
+        mid = len(hunks) // 2
+        halves = [[replace(file, hunks=hunks[:mid])], [replace(file, hunks=hunks[mid:])]]
+    return [
+        ReviewChunk(
+            files=part,
+            token_estimate=sum(
+                count(f.path) + 100 + sum(count(h.content) for h in f.hunks) for f in part
+            ),
+        )
+        for part in halves
+    ]

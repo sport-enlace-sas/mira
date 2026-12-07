@@ -108,6 +108,11 @@ def build_coverage_manifest(pr: PRInfo, payload: dict, *, job_id: int | None = N
         "counts": counts,
         "files": sorted(files, key=lambda row: row["path"]),
         "groups": payload.get("groups") or [],
+        **(
+            {"review_version": "v3", "recoveries": payload.get("recoveries") or []}
+            if payload.get("review_version") == "v3"
+            else {}
+        ),
         "estimate": payload.get("estimate"),
         "metrics": payload.get("metrics"),
         "related_context": related_context,
@@ -150,10 +155,12 @@ def _attach_trace(report: dict, trace: ReviewTrace) -> None:
         steps.extend(run_steps)
         if "review_batch" in run:
             steps_by_batch.setdefault(run["review_batch"], []).extend(run_steps)
-    report["groups"] = [
-        {**group, **_measurement(steps_by_batch.get(group.get("id"), []))}
-        for group in report["groups"]
-    ]
+    for field in ("groups", "recoveries"):
+        if field in report:
+            report[field] = [
+                {**group, **_measurement(steps_by_batch.get(group.get("id"), []))}
+                for group in report[field]
+            ]
     report["metrics"] = {
         **(report["metrics"] or {}),
         **_measurement(steps),

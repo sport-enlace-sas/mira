@@ -124,6 +124,7 @@ async def run_pr_review(
     historical_delivery_guard: Callable[[], bool] | None = None,
     private_delivery_guard: Callable[[], bool] | None = None,
     adaptive_override: bool | None = None,
+    trial_arm: str = "",
 ) -> bool:
     """Platform-neutral review core: review a PR/MR and post the result.
 
@@ -148,8 +149,9 @@ async def run_pr_review(
         llm.shared["worker"] = worker
         llm.shared["audit_trace"] = trace
         llm.shared["adaptive_audit"] = config.review.adaptive_audit
+        llm.shared["fair_turns"] = bool(trial_arm)
         if adaptive_override is not None:
-            llm.shared["live_trial"] = "v2" if adaptive_override else "v1"
+            llm.shared["live_trial"] = trial_arm or ("v2" if adaptive_override else "v1")
         if config.review.adaptive_audit and publish_guard:
             llm.shared["is_historical"] = lambda: not publish_guard()
         indexing_llm = llm.for_scenario("indexing")
@@ -172,6 +174,7 @@ async def run_pr_review(
         historical_delivery_guard=historical_delivery_guard,
         private_delivery_guard=private_delivery_guard,
     )
+    engine.trial_arm = trial_arm
 
     from mira.dashboard.api import _app_db
 

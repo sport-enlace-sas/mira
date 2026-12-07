@@ -284,9 +284,21 @@ async def _run_cancellable_review(
             trace=trace,
             snapshot_guard=snapshot_guard,
             force_full_review=getattr(job, "force_full_review", False),
-            resume_checkpoints=getattr(job, "attempts", 1) > 1,
+            resume_checkpoints=getattr(job, "attempts", 1) > 1
+            or bool(
+                trial_assignment
+                and trial_assignment.arm == "v3"
+                and not getattr(job, "force_full_review", False)
+            ),
             installation_id=job.installation_id,
-            **({"adaptive_override": trial_assignment.arm == "v2"} if trial_assignment else {}),
+            **(
+                {
+                    "adaptive_override": trial_assignment.arm in {"v2", "v3"},
+                    "trial_arm": trial_assignment.arm,
+                }
+                if trial_assignment
+                else {}
+            ),
             historical_delivery_guard=(
                 lambda: live_read_verified and db.review_historical_delivery_allowed(job.id)
             )
@@ -396,7 +408,9 @@ async def _consume_review_jobs(
             policy = config.review
             trial_args = {}
             if assignment:
-                policy = policy.model_copy(update={"adaptive_audit": assignment.arm == "v2"})
+                policy = policy.model_copy(
+                    update={"adaptive_audit": assignment.arm in {"v2", "v3"}}
+                )
                 trial_args["trial_assignment"] = assignment
             reviewed = await _run_cancellable_review(
                 _app_db,
@@ -411,9 +425,8 @@ async def _consume_review_jobs(
             if not reviewed:
                 # Another SHA may still be completing. Return this job to the
                 # queue so the latest revision is not silently dropped.
-                _app_db.finish_review_job(
-                    job.id, error="review already running", retry=job.attempts < 3
-                )
+                outcome = "deferred"
+                _app_db.defer_busy_review_job(job.id)
                 continue
         except asyncio.CancelledError:
             outcome = "cancelled"

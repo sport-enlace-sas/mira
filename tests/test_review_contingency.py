@@ -180,3 +180,51 @@ def test_finished_reaudit_stays_at_top_of_advisory_jobs(tmp_path, monkeypatch):
     [latest] = db.list_review_jobs(limit=1, prioritize_active=True)
     assert latest.id == original.id and latest.status == "completed"
     assert latest.created_at == 100.0
+
+
+def test_v3_review_rest_uses_queue_and_never_runs_an_untracked_engine(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from mira.core.live_trial import admit_pr, configured_trial, job_arms, start_trial
+    from mira.platforms.github import pr_target, webhook
+
+    db = AppDatabase(str(tmp_path / "app.db"), admin_password="test-password")
+    monkeypatch.setattr(api, "_app_db", db)
+    monkeypatch.setattr(webhook, "_get_app_db", lambda: db)
+    monkeypatch.setenv("MIRA_LIVE_TRIAL_ID", "manual")
+    monkeypatch.setenv("MIRA_LIVE_TRIAL_CANDIDATE", "v3")
+    repo = f"{TARGET.owner}/{TARGET.repo}"
+    monkeypatch.setenv("MIRA_LIVE_TRIAL_REPOS", repo)
+    trial = configured_trial()
+    start_trial(db, trial)
+    number = next(i for i in (42, 43) if admit_pr(db, trial, repo, i).arm == "v3")
+    target = replace(TARGET, number=number)
+    config = MiraConfig()
+    config.review.exact_coverage = True
+    monkeypatch.setattr(contingency, "load_config", lambda: config)
+    monkeypatch.setattr(webhook, "load_config", lambda: config)
+    monkeypatch.setattr(pr_target, "resolve_pull", AsyncMock(return_value=target))
+    monkeypatch.setattr(webhook, "create_provider", MagicMock())
+    allowed = AsyncMock(return_value=True)
+    monkeypatch.setattr(webhook, "is_command_allowed", allowed)
+    direct = AsyncMock()
+    monkeypatch.setattr(webhook, "run_pr_command", direct)
+    payload = {
+        "installation": {"id": 3},
+        "repository": {"owner": {"login": TARGET.owner}, "name": TARGET.repo},
+        "issue": {"number": number},
+        "comment": {"body": "@mira review-rest", "user": {"login": "dev", "id": 123}},
+    }
+    auth = SimpleNamespace(
+        get_bot_identity=AsyncMock(return_value="mira"), get_installation_token=AsyncMock()
+    )
+    for _ in range(2):
+        asyncio.run(webhook.handle_comment(payload, auth, "mira"))
+    assert allowed.await_args.args[1] == "review_rest"
+    direct.assert_not_awaited()
+    job = db.claim_next_review_job()
+    assert job and not job.force_full_review
+    assert (job.head_sha, job.base_sha) == (target.head, target.base)
+    assert job_arms(db, [job.id]) == {job.id: "v3"}
+    assert db.claim_next_review_job() is None

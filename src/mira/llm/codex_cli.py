@@ -313,7 +313,8 @@ class CodexCLIProvider:
     def _account_cli_output(self, output: str) -> None:
         """Optional structured usage hook for managed native clients."""
 
-    def _messages_prompt(self, messages: list[dict]) -> str:
+    @staticmethod
+    def _messages_prompt(messages: list[dict]) -> str:
         parts = [
             "You are running as Mira's model backend through Codex CLI.",
             "Follow the Mira review instructions exactly. Do not mention Codex CLI.",
@@ -327,8 +328,9 @@ class CodexCLIProvider:
             parts.append(f"\n### Message {i}: {role}\n{content}")
         return "\n".join(parts)
 
+    @classmethod
     def _tool_prompt(
-        self, messages: list[dict], tools: list[dict], force_tool: str | None = None
+        cls, messages: list[dict], tools: list[dict], force_tool: str | None = None
     ) -> str:
         tool = tools[0].get("function", {}) if tools else {}
         if force_tool:
@@ -343,13 +345,21 @@ class CodexCLIProvider:
         tool_name = tool.get("name") or "submit_result"
         schema = tool.get("parameters") or {"type": "object"}
         return (
-            self._messages_prompt(messages)
+            cls._messages_prompt(messages)
             + "\n\n## Required output\n"
             + f"Return ONLY a JSON object containing the arguments for `{tool_name}`.\n"
             + "Do not wrap the JSON in markdown fences. Do not include explanatory text.\n"
             + "The JSON object must conform to this schema:\n"
             + json.dumps(schema, indent=2, sort_keys=True)
         )
+
+    @classmethod
+    def review_input_too_large(cls, messages: list[dict]) -> bool:
+        from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL
+
+        # Codex protocol limits a single user submission, independently of
+        # the model's token window. Account for the entire CLI wrapper.
+        return len(cls._tool_prompt(messages, [SUBMIT_REVIEW_TOOL])) > 1_048_576
 
     def _extract_json_object(self, text: str) -> str:
         candidate = text.strip()

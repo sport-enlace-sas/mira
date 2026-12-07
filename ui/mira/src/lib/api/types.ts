@@ -23,7 +23,7 @@ export interface ReviewJobModel {
   head_sha: string
   base_sha?: string
   historical?: boolean
-  trial_arm?: "v1" | "v2" | null
+  trial_arm?: "v1" | "v2" | "v3" | null
   pr_url: string
   pr_title: string
   status:
