@@ -436,6 +436,35 @@ def local_provider(case: dict, mirrors: Path, entered: float):
     return FrozenProvider()
 
 
+@asynccontextmanager
+async def production_priority(store, poll_seconds: float = 3):
+    """Yield the pilot session even when a new push is still being debounced."""
+    owner = asyncio.current_task()
+
+    async def busy():
+        pressure = await asyncio.to_thread(store.queue_pressure)
+        if any(pressure.values()):
+            store.pause = {"reason": "production_activity"}
+            return True
+        return False
+
+    async def monitor():
+        while True:
+            await asyncio.sleep(poll_seconds)
+            if await busy():
+                owner.cancel()
+                return
+
+    if await busy():
+        raise PilotPaused()
+    guard = asyncio.create_task(monitor())
+    try:
+        yield
+    finally:
+        guard.cancel()
+        await asyncio.gather(guard, return_exceptions=True)
+
+
 def managed_runtime(args, shared_database: str | None):
     from mira.ai.credentials import CredentialBroker
     from mira.ai.runtime import AIRuntime
@@ -501,15 +530,6 @@ def managed_runtime(args, shared_database: str | None):
                 "deferred": grouped.get("deferred", 0),
             }
 
-        async def yield_to_claimable(self):
-            pressure = await asyncio.to_thread(self.queue_pressure)
-            if pressure["claimable"]:
-                started = time.monotonic()
-                # Give a waiting worker one lock poll to acquire the session.
-                # FlowProvider already bounds the native lock wait by node timeout.
-                await asyncio.sleep(0.1)
-                self.production_yield_ms += round((time.monotonic() - started) * 1000)
-
         def quota_pause(self):
             latest = sorted(
                 point
@@ -531,12 +551,12 @@ def managed_runtime(args, shared_database: str | None):
         async def provider(self, connection, config, credential_id=None, *, parallel_slot=None):
             from mira.ai.runtime import classify
 
-            await self.store.yield_to_claimable()
             try:
                 options = {"parallel_slot": parallel_slot} if parallel_slot is not None else {}
-                async with super().provider(
-                    connection, config, credential_id, **options
-                ) as provider:
+                async with (
+                    production_priority(self.store),
+                    super().provider(connection, config, credential_id, **options) as provider,
+                ):
                     yield provider
             except Exception as error:
                 if classify(error)[0] == "quota":

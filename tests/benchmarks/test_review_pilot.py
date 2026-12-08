@@ -16,6 +16,36 @@ from tests.benchmarks.review_pilot import blind_bundle, case_id, evaluate, valid
 ROOT = Path(__file__).resolve().parents[2]
 
 
+@pytest.mark.asyncio
+async def test_shared_pilot_yields_before_deferred_pr_can_claim_its_session():
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from scripts.run_review_pilot import PilotPaused, production_priority
+
+    store = SimpleNamespace(queue_pressure=Mock(return_value={"deferred": 1}), pause=None)
+    with pytest.raises(PilotPaused):
+        async with production_priority(store):
+            pytest.fail("A scheduled push must win before the pilot claims a slot")
+    assert store.pause == {"reason": "production_activity"}
+
+    store.pause = None
+    store.queue_pressure.side_effect = [{"deferred": 0}, {"running": 1}]
+    released = asyncio.Event()
+
+    async def in_flight():
+        async with production_priority(store, poll_seconds=0.001):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                released.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(asyncio.create_task(in_flight()), timeout=3)
+    assert released.is_set() and store.pause == {"reason": "production_activity"}
+
+
 def example_pair():
     case = {
         "repository": "sport-enlace-sas/gannar-monorepo",

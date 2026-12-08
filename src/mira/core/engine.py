@@ -1127,10 +1127,9 @@ class ReviewEngine:
         self._technical_check_recorded = False
         self._technical_duration_ms = None
         self._defer_narrative = bool(
-            (
-                self.config.review.adaptive_audit
-                or (self.trial_arm == "v1" and self.config.review.exact_coverage)
-            )
+            # Older PRs and reviews admitted outside a live trial have no arm.
+            # Delivery and evidence guarantees belong to every managed exact review.
+            (self.config.review.adaptive_audit or self.config.review.exact_coverage)
             and pr_info.platform == "github"
             and pr_info.head_sha
             and self._installation_id
