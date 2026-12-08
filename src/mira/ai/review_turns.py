@@ -16,10 +16,13 @@ _MAX_WAIT = 600
 
 
 class ReviewTurns:
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic, *, capacity: int = 1) -> None:
+        if capacity not in (1, 2):
+            raise ValueError("Expected one or two inference slots")
+        self.capacity = capacity
         self.foreground: OrderedDict[str, deque[asyncio.Future]] = OrderedDict()
         self.background: OrderedDict[str, deque[asyncio.Future]] = OrderedDict()
-        self.owner: asyncio.Future | None = None
+        self._active: dict[asyncio.Future, tuple[int, float, bool]] = {}
         self.turn = 0
         self.last: dict[bool, str] = {}
         self._clock = clock
@@ -31,11 +34,14 @@ class ReviewTurns:
         self._admission: dict[tuple[str, bool, str], asyncio.Lock] = {}
         self._users: dict[tuple[str, bool, str], int] = {}
         self._credit = 0.0
-        self._started = 0.0
         self._last_background = False
 
+    @property
+    def owner(self) -> asyncio.Future | None:
+        return next(iter(self._active), None)
+
     def _grant(self) -> None:
-        if self.owner is not None:
+        if len(self._active) >= self.capacity:
             return
         while self.foreground or self.background:
             now = self._clock()
@@ -48,6 +54,7 @@ class ReviewTurns:
                     not self.foreground
                     or (
                         not self._last_background
+                        and not any(entry[2] for entry in self._active.values())
                         and (self._credit >= _MIN_CREDIT or now - oldest >= _MAX_WAIT)
                     )
                 )
@@ -69,37 +76,39 @@ class ReviewTurns:
             self._ranks.pop(ticket, None)
             if ticket.cancelled():
                 continue
-            self.owner = ticket
-            self._started = now
+            occupied = {entry[0] for entry in self._active.values()}
+            slot = next(i for i in range(1, self.capacity + 1) if i not in occupied)
+            self._active[ticket] = (slot, now, background)
             self._last_background = background
             self.last[background] = pr
             self.turn += 1
-            ticket.set_result(None)
+            ticket.set_result(slot)
             return
         # An idle session carries no credit or debt into the next busy period.
-        self._credit = 0.0
+        if not self._active:
+            self._credit = 0.0
 
     @asynccontextmanager
     async def acquire(
         self, pr: str, *, background: bool, rank: int = 0, phase: str = ""
-    ) -> AsyncIterator[None]:
+    ) -> AsyncIterator[int]:
         if phase not in {"security", "review"}:
-            async with self._ticket(pr, background, rank):
-                yield
+            async with self._ticket(pr, background, rank) as slot:
+                yield slot
             return
         key = (pr, background, phase)
         gate = self._admission.setdefault(key, asyncio.Lock())
         self._users[key] = self._users.get(key, 0) + 1
         try:
-            async with gate, self._ticket(pr, background, rank):
-                yield
+            async with gate, self._ticket(pr, background, rank) as slot:
+                yield slot
         finally:
             self._users[key] -= 1
             if not self._users[key]:
                 del self._users[key], self._admission[key]
 
     @asynccontextmanager
-    async def _ticket(self, pr: str, background: bool, rank: int) -> AsyncIterator[None]:
+    async def _ticket(self, pr: str, background: bool, rank: int) -> AsyncIterator[int]:
         lane = self.background if background else self.foreground
         ticket = asyncio.get_running_loop().create_future()
         self._queued[ticket] = self._clock()
@@ -107,16 +116,16 @@ class ReviewTurns:
         lane.setdefault(pr, deque()).append(ticket)
         self._grant()
         try:
-            await ticket
-            yield
+            slot = await ticket
+            yield slot
         finally:
-            if self.owner is ticket:
-                elapsed = max(0.0, self._clock() - self._started)
+            active = self._active.pop(ticket, None)
+            if active is not None:
+                elapsed = max(0.0, self._clock() - active[1])
                 # A long background call consumes future credit. A long
                 # foreground call cannot bank an unlimited burst of reports.
                 delta = -elapsed if background else elapsed * _BACKGROUND_RATIO
                 self._credit = min(60.0, self._credit + delta)
-                self.owner = None
             elif ticket in lane.get(pr, ()):
                 lane[pr].remove(ticket)
                 if not lane[pr]:

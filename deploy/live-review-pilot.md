@@ -1,6 +1,6 @@
 # Piloto de revisiones V1 y V3
 
-La admisión usa un identificador nuevo en `MIRA_LIVE_TRIAL_ID`, un candidato explícito en `MIRA_LIVE_TRIAL_CANDIDATE=v3` y la lista autorizada de `MIRA_LIVE_TRIAL_REPOS`. Se mantiene la política corporativa de `deploy/inlaze-advisory.yaml` con dos workers y cobertura exacta. Los modelos se leen del mismo flujo administrado.
+La admisión usa un identificador nuevo en `MIRA_LIVE_TRIAL_ID`, un candidato explícito en `MIRA_LIVE_TRIAL_CANDIDATE=v3` y la lista autorizada de `MIRA_LIVE_TRIAL_REPOS`. La política de `deploy/inlaze-advisory.yaml` conserva la cobertura exacta. Los workers 1 a 3 toman versiones vigentes. El 4 da prioridad a las históricas y puede tomar otra vigente cuando no hay históricos listos. Todos usan el mismo flujo administrado. Compara los tiempos de cada variante por despliegue para distinguir el efecto de cambiar la capacidad.
 
 La primera puesta en marcha fija las 48 horas. Un reinicio conserva el inicio, el final y las asignaciones. Cada PR elegible nuevo recibe una sola versión. Se equilibra primero el total y después cada repositorio. Si el número de PR es impar, un grupo tendrá uno más. Al cierre dejan de entrar PR nuevos. Los inscritos conservan su versión en los siguientes pushes. Solo los eventos recibidos dentro de la ventana forman parte de la comparación.
 

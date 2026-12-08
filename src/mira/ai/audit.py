@@ -283,6 +283,11 @@ class ReviewTrace:
                     item["output_tokens"] += usage.get("completion_tokens", 0)
                     item["usage_reported"] |= bool(usage)
                     item["calls_with_usage"] += int(bool(usage))
+                    if step.get("session_mode") == "shared" and step.get("session_slot") in (1, 2):
+                        slots = item.setdefault("session_slots", [])
+                        if step["session_slot"] not in slots:
+                            slots.append(step["session_slot"])
+                            slots.sort()
                     for timing in (
                         "session_wait_ms",
                         "turn_wait_ms",

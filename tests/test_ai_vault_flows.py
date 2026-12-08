@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import shutil
@@ -189,6 +190,143 @@ async def test_auth_failure_continues_to_another_connection(store):
     assert seen == [("claude", None), ("gpt-6.1-sol", "max")]
     assert store.credential_metadata(bad)["status"] == "auth_blocked"
     assert store.credential_metadata(good)["status"] == "ready"
+
+
+def codex_session(store, lifetime=7200):
+    cid = store.save_connection(
+        ConnectionInput(name="managed", provider="codex-cli").model_dump(), 1
+    )
+    body = base64.urlsafe_b64encode(json.dumps({"exp": time.time() + lifetime}).encode()).decode()
+    credential = Vault(store).stage(
+        cid, "session", {"tokens": {"access_token": f"x.{body}.x", "refresh_token": "original"}}, 1
+    )
+    secret, revision = Vault(store).read(credential)
+    Vault(store).update(credential, revision, secret, {"status": "ready"})
+    Vault(store).activate(cid, credential, 1)
+    chain(store, cid, ("astra", "sol"))
+    return cid, credential
+
+
+async def test_four_workers_share_two_readonly_codex_slots_and_recover_cancellation(
+    store, monkeypatch
+):
+    cid, credential = codex_session(store)
+    runtime = AIRuntime(store, codex_parallel_requests=2)
+    before = Vault(store).read(credential)
+    started = asyncio.Queue()
+    release = asyncio.Event()
+    active = set()
+    peak = 0
+
+    async def execute(self, prompt):
+        nonlocal peak
+        assert self.persist is None and self.secret["auth"]["tokens"]["refresh_token"] == ""
+        assert self.config.model == "astra"
+        active.add(id(self))
+        peak = max(peak, len(active))
+        started.put_nowait(True)
+        try:
+            await release.wait()
+            return '{"ok":true}'
+        finally:
+            active.remove(id(self))
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", execute)
+
+    async def review(worker):
+        provider = runtime.provider(LLMConfig())
+        provider.shared.update(worker=worker, job_id=str(100 + worker))
+        return await provider.complete([])
+
+    tasks = [asyncio.create_task(review(i)) for i in range(1, 5)]
+    try:
+        for _ in range(2):
+            await asyncio.wait_for(started.get(), 3)
+        assert len(active) == 2 and not runtime.worker_connection_free(cid)
+        with pytest.raises(ConflictError):
+            async with store.session_lock(credential, wait=False):
+                pytest.fail("An exclusive writer must wait for both readers")
+        tasks[0].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[0]
+        await asyncio.wait_for(started.get(), 3)
+        assert len(active) == 2
+    finally:
+        release.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    assert results[1:] == ['{"ok":true}'] * 3
+    assert peak == 2 and not active
+    assert runtime.worker_connection_free(cid) and runtime._review_turns[credential].owner is None
+    assert Vault(store).read(credential) == before
+    runs = store.runs()
+    assert {r["worker"] for r in runs} == {1, 2, 3, 4}
+    assert {r["steps"][0]["session_slot"] for r in runs} == {1, 2}
+    assert all(r["steps"][0]["session_mode"] == "shared" for r in runs)
+    assert "original" not in json.dumps(runs)
+
+
+@pytest.mark.parametrize("lifetime", [60, 7200])
+async def test_parallel_codex_refreshes_only_under_exclusive_lock(store, monkeypatch, lifetime):
+    _, credential = codex_session(store, lifetime=lifetime)
+    runtime = AIRuntime(store, codex_parallel_requests=2)
+    calls = []
+
+    async def execute(self, prompt):
+        calls.append(self.secret["auth"]["tokens"]["refresh_token"])
+        if self.persist is None:
+            raise NonRetriableLLMError("codex_auth_failed")
+        with pytest.raises(ConflictError):
+            async with store.session_lock(credential, shared=True, wait=False):
+                pytest.fail("A refresh must exclude readers")
+        self.secret["auth"]["tokens"]["refresh_token"] = "rotated"
+        self.persist(self.secret)
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", execute)
+    provider = runtime.provider(LLMConfig())
+    provider.shared.update(worker=4, job_id="300")
+    assert await provider.complete([]) == '{"ok":true}'
+    assert calls == (["original"] if lifetime == 60 else ["", "original"])
+    assert Vault(store).read(credential)[0]["auth"]["tokens"]["refresh_token"] == "rotated"
+    assert store.runs()[0]["steps"][0]["session_mode"] == "exclusive"
+
+
+async def test_waiting_refresh_precedes_new_shared_codex_reader(store):
+    _, credential = codex_session(store)
+    order = []
+
+    async def use(shared):
+        async with store.session_lock(credential, shared=shared):
+            order.append("reader" if shared else "refresh")
+
+    async with store.session_lock(credential, shared=True):
+        first = asyncio.create_task(use(False))
+        await asyncio.sleep(0)
+        second = asyncio.create_task(use(True))
+        await asyncio.sleep(0)
+        assert not order
+    await asyncio.wait_for(asyncio.gather(first, second), 3)
+    assert order == ["refresh", "reader"]
+
+
+async def test_codex_slot_limit_spans_independent_runtimes(store):
+    cid, credential = codex_session(store)
+    broker = AIRuntime(store).broker
+    other = AIRuntime(store).broker
+    config = LLMConfig()
+    connection = store.connection(cid)
+    async with (
+        broker.provider(connection, config, credential, parallel_slot=1),
+        other.provider(connection, config, credential, parallel_slot=2),
+    ):
+        with pytest.raises(TimeoutError):
+            async with (
+                asyncio.timeout(0.15),
+                other.provider(connection, config, credential, parallel_slot=1),
+            ):
+                pytest.fail("A third process must not borrow an occupied slot")
+    async with asyncio.timeout(2), store.session_lock(credential):
+        pass
 
 
 async def test_native_refreshes_are_serialized_and_persisted(store, monkeypatch):
@@ -1729,6 +1867,17 @@ async def test_postgres_versions_encryption_and_cross_process_locks(tmp_path):
         assert not acquired.is_set()
     await asyncio.wait_for(task, 2)
     assert acquired.is_set()
+    async with (
+        store.session_lock(credential, shared=True),
+        store.session_lock(credential, shared=True, wait=False),
+    ):
+        with pytest.raises(ConflictError):
+            async with store.session_lock(credential, wait=False):
+                pytest.fail("Shared PostgreSQL leases must exclude a native refresh")
+    async with store.session_lock(credential, wait=False):
+        with pytest.raises(ConflictError):
+            async with store.session_lock(credential, shared=True, wait=False):
+                pytest.fail("A native refresh must exclude PostgreSQL readers")
 
     job_id = int(fid[:12], 16)
     recent = {"job_id": str(job_id), "created_at": time.time()}

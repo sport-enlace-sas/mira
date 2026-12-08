@@ -168,6 +168,11 @@ function ModelMeasurements({ model, activity }: { model: ReviewAuditStage["model
         <p className="min-w-0 break-words text-xs">
           <code className="break-all font-semibold text-foreground" translate="no">{model.model}</code>
           <span className="ml-1.5 break-all text-muted-foreground" translate="no">{model.provider}</span>
+          {!!model.session_slots?.length && (
+            <span className="ml-1.5 text-muted-foreground">
+              · Sesión compartida · {model.session_slots.length === 1 ? "canal" : "canales"} {model.session_slots.join(" y ")}
+            </span>
+          )}
         </p>
         <p className="min-w-0 text-xs text-muted-foreground tabular-nums">
           {model.calls} {model.calls === 1 ? "intento" : "intentos"}

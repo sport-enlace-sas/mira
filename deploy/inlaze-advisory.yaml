@@ -71,7 +71,10 @@ review:
   review_on_synchronize: true
   skip_draft_prs: true
   synchronize_debounce_seconds: 90
-  queue_workers: 2
+  # Workers 1–3 claim current versions. Worker 4 prefers frozen history.
+  queue_workers: 4
+  # Two isolated inferences share the existing Codex quota. Renewal stays exclusive.
+  codex_parallel_requests: 2
   self_critique: true
   security_pass: true
   # CLI providers are one-shot, isolated processes. Do not expose Mira's

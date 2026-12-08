@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 from dataclasses import replace
@@ -397,6 +398,71 @@ async def test_workers_claim_distinct_reviews_with_one_shared_connection(
         assert running == {1: first.id, 2: second.id}
         assert queue_db.get_review_job(first.id).status == "running"
         assert queue_db.get_review_job(second.id).status == "running"
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await writer.close()
+
+
+@pytest.mark.parametrize("with_history", [True, False])
+async def test_four_workers_reserve_three_live_claims_and_borrow_idle_history(
+    persistent_queue, monkeypatch, with_history
+):
+    from mira.ai.audit import AuditWriter
+    from mira.ai.store import AIStore
+
+    db, _ = persistent_queue
+    if with_history:
+        for number in range(11, 14):
+            assert db.enqueue_review_job(
+                owner="acme",
+                repo="lib",
+                pr_number=number,
+                head_sha="b" * 40,
+                pr_url=f"https://github.com/acme/lib/pull/{number}",
+                pr_title="Archived",
+                installation_id=42,
+                is_private=True,
+                snapshot_data=json.dumps({"head_sha": "b" * 40, "base_sha": "c" * 40}),
+            )
+            db.archive_review_versions("acme", "lib", number)
+    for number in range(21, 25):
+        enqueue(db, number=number)
+    writer = AuditWriter(AIStore(db), interval=0.001)
+    runtime = SimpleNamespace(managed=lambda: True, review_capacity=lambda: 2, audit_writer=writer)
+    monkeypatch.setattr(api, "_app_db", db)
+    monkeypatch.setattr("mira.ai.runtime.current", lambda: runtime)
+    monkeypatch.setattr("mira.providers.create_provider", lambda *args: object())
+    monkeypatch.setattr(server, "configured_trial", lambda: None)
+    started = asyncio.Event()
+    claims = {}
+
+    async def review(db, job, provider, bot_name, *, policy, worker, trace):
+        assert trace.worker == worker
+        claims[worker] = job
+        if len(claims) == 4:
+            started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server, "_run_cancellable_review", review)
+    config = MiraConfig(review=ReviewConfig(queue_workers=4, adaptive_audit=True))
+    auth = SimpleNamespace(get_installation_token=AsyncMock())
+    tasks = [
+        asyncio.create_task(server._consume_review_jobs(auth, "mira", config, worker=i))
+        for i in (4, 1, 2, 3)
+    ]
+    try:
+        await asyncio.wait_for(started.wait(), 4)
+        assert len({job.id for job in claims.values()}) == 4
+        assert all(not claims[i].historical for i in (1, 2, 3))
+        assert bool(claims[4].historical) == with_history
+        if with_history:
+            assert db.claim_next_review_job(current_only=True).pr_number == 24
+            assert not db.has_claimable_review_jobs(current_only=True)
+            assert db.claim_next_review_job(current_only=True) is None
+            assert db.has_claimable_review_jobs()
+            assert db.claim_next_review_job(prefer_history=True).historical
     finally:
         for task in tasks:
             task.cancel()

@@ -80,13 +80,27 @@ ready, it becomes eligible immediately. After a push to an open PR, the latest
 SHA becomes eligible after 90 seconds without a newer push. Replayed deliveries
 do not reset the timer. Explicit review commands remain available.
 
-The deployment setting `review.queue_workers` enables two consumers of the same
-managed review flows. Both can prepare reviews when the assigned review flow has
-at least one available connection. AI attempts that share a connection enter it
-in arrival order. The broker serializes access to the credential, including its
-renewal. When another review holds a connection, a worker can try later nodes of
-the same flow and return to the busy node if the alternatives fail. Available
-connections with independent quota allow concurrent inference.
+The deployment setting `review.queue_workers` accepts 1, 2 or 4. With four
+workers, workers 1–3 claim only current versions. Worker 4 claims the oldest
+eligible historical version first and can take a current PR when history is
+empty. A version that becomes historical during admission returns to the queue
+before inference, retaining its exact base and head. A push during analysis
+does not interrupt an in-flight call. The original publication guards still
+apply. One- and two-worker deployments keep their existing turn policy.
+
+All workers use the same managed flows and need at least one available review
+connection for parallel preparation. When another review holds a connection,
+a worker can try later nodes of the same flow and return to the busy node if
+the alternatives fail. Model fallbacks on the same connection share its quota.
+
+`review.codex_parallel_requests` is deployment-only and defaults to 1. Setting it
+to 2 gives the scheduler two numbered slots per managed Codex session. They
+share one quota. Each isolated CLI receives a private access snapshot without a
+usable refresh token. Shared readers cannot persist auth. The credential lock
+remains exclusive for unknown or imminent expiration, authentication retry,
+catalog refresh and administrative changes. Each attempt records its slot,
+mode, wait and inference time. Advisory Jobs shows the shared slots used by
+each model. Set the value back to 1 to serialize inference again.
 
 Advisory Jobs keeps one expandable card per SHA. The latest attempt shows its
 worker, active stages, model and provider, time, and input and output tokens

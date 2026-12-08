@@ -589,6 +589,7 @@ export interface ReviewAuditStage {
     active_attempts?: number
     duration_ms: number
     session_wait_ms?: number
+    session_slots?: number[]
     inference_ms?: number
     input_tokens: number
     output_tokens: number

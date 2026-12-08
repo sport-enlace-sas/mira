@@ -80,6 +80,7 @@ const CANCELLATION_REASON: Record<string, string> = {
   pr_reopen_requested: "Esperando que termine la cancelación del intento anterior",
   "worker restarted": "Trabajo recuperado después de reiniciar el worker",
   "review already running": "Ya había otra auditoría del mismo PR en curso",
+  history_handoff: "La versión pasó a la cola de históricos antes de iniciar el análisis",
 }
 
 const FILTERS: { value: Filter; label: string }[] = [
