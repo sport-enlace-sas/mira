@@ -596,3 +596,56 @@ async def test_finding_context_follows_wrapper_at_frozen_head_without_following_
     assert status == "searched" and len(refs) == 2
     assert refs[-1].path == "ui/wallet.tsx" and refs[-1].sha == pr.head_sha
     provider.get_file_content.assert_not_awaited()
+
+
+def test_jsx_consumer_preserves_keys_from_distinct_mounts():
+    import re
+
+    from mira.core.symbol_consumers import _calls_in_file
+
+    source = (
+        "import { PaymentCashier } from './payment-cashier';\n"
+        "const component = PaymentCashier;\n"
+        "<PaymentCashier\n key={depositCurrency}\n operation='deposit'\n />\n"
+        + "\n" * 15
+        + "<PaymentCashier\n key={withdrawCurrency}\n operation='withdraw'\n />\n"
+    )
+    matches = list(_calls_in_file(source, "wallet.tsx", re.compile("(PaymentCashier)"), ""))
+    assert len(matches) == 1
+    symbol, _, line, excerpt = matches[0]
+    assert symbol == "PaymentCashier" and line == 3
+    assert "key={depositCurrency}" in excerpt and "key={withdrawCurrency}" in excerpt
+    assert "operation='withdraw'" in excerpt
+
+
+@pytest.mark.asyncio
+async def test_finding_context_reserves_parent_for_the_changed_hook():
+    from types import SimpleNamespace
+
+    from mira.core.finding_context import finding_context
+    from mira.models import PRInfo
+
+    pr = PRInfo("", "", "main", "dev", "url", 1, "org", "repo", head_sha="a" * 40)
+    lookups = []
+
+    async def lookup(owner, repo, sha, package, names):
+        lookups.append(names)
+        if "usePaymentData" in names:
+            path, symbol = "cashier/payment-cashier.tsx", "usePaymentData"
+        else:
+            assert "PaymentCashier" in names
+            path, symbol = "wallet/cartera.tsx", "PaymentCashier"
+        return [
+            {"path": path, "symbol": symbol, "kind": "consumer", "line": 1, "excerpt": "1: caller"}
+        ]
+
+    refs, status = await finding_context(
+        SimpleNamespace(find_consumer_uses=lookup),
+        pr,
+        pr.head_sha,
+        ["cashier/use-payment-data.ts", "api/route.ts"],
+        "keepPreviousData, httpStatus, placeholderData, usePreloadPayments and unrelatedCode",
+        symbols=["route", "usePaymentData", "POST"],
+    )
+    assert status == "searched" and [r.symbol for r in refs] == ["usePaymentData", "PaymentCashier"]
+    assert set(lookups[0]) == {"usePaymentData", "UsePaymentData", "usePreloadPayments"}

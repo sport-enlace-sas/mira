@@ -19,17 +19,20 @@ _LOCATION = re.compile(
     r"(?<![\w./-])([\w@\[\].-]+(?:/[\w@\[\].-]+)*\.(?:tsx?|jsx?|py|go|java|kt|rs))"
     r"(?::|#L)([1-9]\d{0,5})\b"
 )
-_NAME = re.compile(r"\b[A-Za-z][A-Za-z0-9_]{4,70}\b")
+_CALL_HINT = re.compile(r"\b(?:use[A-Z][A-Za-z0-9_]{2,64}|[A-Za-z][A-Za-z0-9_]{4,70}(?=\s*\())\b")
+_ENTRY_POINTS = {"page", "route", "layout", "index", "main", "get", "post", "patch", "delete"}
 
 
 def symbol_hints(paths: list[str], text: str) -> list[str]:
     names = []
     for path in paths:
         names.extend(exported_symbols([FileDiff(path, FileChangeType.MODIFIED)]))
-    for name in _NAME.findall(text[:12000]):
+    # Property names, enum values and framework options occur across unrelated
+    # applications. Only search for callable hints alongside exported symbols.
+    for name in _CALL_HINT.findall(text[:12000]):
         if re.search("[a-z][A-Z]|[A-Z]_[A-Z]", name):
             names.append(name)
-    return list(dict.fromkeys(names))[:24]
+    return [n for n in dict.fromkeys(names) if n.lower() not in _ENTRY_POINTS][:24]
 
 
 async def _cited_sources(provider, pr: PRInfo, sha: str, text: str) -> list[RelatedContext]:
@@ -84,7 +87,8 @@ async def finding_context(
     if not provider or not pr or not _SHA.fullmatch(sha):
         return [], "unavailable"
     own = f"{pr.owner}/{pr.repo}"
-    hints = list(dict.fromkeys((symbols or []) + symbol_hints(paths, text)))[:36]
+    names = dict.fromkeys((symbols or []) + symbol_hints(paths, text))
+    hints = [n for n in names if n.lower() not in _ENTRY_POINTS][:36]
     known = known or []
     evidence: list[RelatedContext] = []
     status = "searched"
@@ -111,20 +115,32 @@ async def finding_context(
                 and r.kind in ("consumer", "test")
                 and (r.repository != own or r.sha == sha)
             ]
-            evidence.extend(direct)
             seen = {r.symbol for r in direct if r.repository == own}
             extra = await read([name for name in hints if name not in seen])
-            evidence.extend(extra)
+            # Git traversal order is alphabetical. A match in a different app
+            # must not displace the caller of the changed export.
+            ordered = sorted(direct + extra, key=lambda r: hints.index(r.symbol))
+            evidence.extend(ordered)
             # For hooks and wrappers the observable behavior often lives in
             # the parent component. Derive its name only from a real call site.
             wrappers = [
                 r.path
-                for r in direct + extra
+                for r in ordered
                 if r.repository == own
                 and r.kind == "consumer"
-                and PurePosixPath(r.path).suffix in (".tsx", ".jsx", ".ts", ".js")
+                and (
+                    PurePosixPath(r.path).suffix in (".tsx", ".jsx")
+                    or (
+                        r.symbol.startswith("use")
+                        and PurePosixPath(r.path).suffix in (".ts", ".js")
+                    )
+                )
             ]
-            parents = [name for name in symbol_hints(wrappers[:5], "") if name not in hints]
+            parents = [
+                name
+                for name in symbol_hints(list(dict.fromkeys(wrappers))[:5], "")
+                if name not in hints
+            ]
             evidence.extend(await read(parents[:8]))
     except Exception as exc:
         logger.info("Supplementary finding evidence unavailable (%s)", type(exc).__name__)
