@@ -553,3 +553,52 @@ async def test_compact_delivery_uses_only_consumed_fields_and_retains_diagrams(t
     record = store.review_report_detail(42)
     assert record["summary"] == "Notify the player"
     assert record["flows"][0]["cases"][0]["title"] == "Cancel"
+
+
+@pytest.mark.asyncio
+async def test_deferred_overlap_reuses_generation_and_edits_only_its_registered_comment(
+    tmp_path, monkeypatch
+):
+    store, pr, payload, body = _setup(tmp_path)
+    monkeypatch.setattr(report_delivery, "_RETRY_SECONDS", (0, 0))
+    compare = AsyncMock(return_value=[SimpleNamespace(pr_number=27, reason="Shared path")])
+    monkeypatch.setattr("mira.core.overlap.compare_paths", compare)
+    payload.update(
+        overlap_status="pending",
+        overlap_config={},
+        overlap_paths=["src/route.ts"],
+        diagram_requested=False,
+    )
+    store.enqueue_review_report(43, payload)
+    deliveries = []
+
+    async def edit(info, comment_id, rewrite):
+        assert info.head_sha == pr.head_sha and comment_id == 86
+        deliveries.append(rewrite(body))
+        if len(deliveries) == 1:
+            raise RuntimeError("GitHub unavailable")
+        return True
+
+    provider = SimpleNamespace(get_pr_info=AsyncMock(return_value=pr), edit_audit_comment=edit)
+    llm = SimpleNamespace(
+        walkthrough=AsyncMock(return_value='{"summary":"Summary","change_groups":[]}')
+    )
+    for _ in range(2):
+        await attempt_report_delivery(store, *store.claim_review_report(), provider, llm)
+    assert deliveries[0] == deliveries[1] and "#27" in deliveries[1]
+    assert compare.await_count == 1 and llm.walkthrough.await_count == 1
+    assert store.review_report_detail(43)["overlap_status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_deferred_overlap_skips_newer_head(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    _, pr, report, _ = _setup(tmp_path)
+    report.update(overlap_status="pending", overlap_config={}, overlap_paths=["src/route.ts"])
+    compare = AsyncMock()
+    monkeypatch.setattr("mira.core.overlap.compare_paths", compare)
+    provider = SimpleNamespace(get_pr_info=AsyncMock(return_value=replace(pr, head_sha="f" * 40)))
+    await report_delivery._deliver_overlap(report, pr, provider, object())
+    assert report["overlap_status"] == "superseded"
+    compare.assert_not_awaited()

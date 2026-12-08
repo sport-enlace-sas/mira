@@ -174,6 +174,8 @@ export interface VulnerabilitySummary {
 }
 
 export interface ThreadLearningEvidence {
+  context_status?: string
+  context_sources?: { path: string; line: number; sha: string; kind: string }[]
   verdict?: "correct" | "incorrect" | "inconclusive"
   reason?: string
   sha?: string

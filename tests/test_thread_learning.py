@@ -728,3 +728,105 @@ async def test_pre_pilot_pr_reply_uses_durable_queue_when_supervisor_is_enabled(
     assert not tasks.tasks
     assert api._app_db.claim_next_thread_feedback().reply_comment_id == 52
     assert api._app_db.claim_next_thread_feedback() is None
+
+
+async def test_learning_checks_cited_caller_at_original_sha_without_storing_source(index):
+    original = "export const useData = () => {\n  return active\n}"
+    other = "const secretLocalIdentifier = 4\nreturn <Modal key={currency} />"
+
+    async def read(pr, path, ref):
+        assert ref == SHA
+        return original if path == PATH else other
+
+    provider = SimpleNamespace(
+        get_file_content=AsyncMock(side_effect=read),
+        get_repo_tree=AsyncMock(return_value=["app/modal.tsx", "app/generated/data.ts"]),
+    )
+    llm = SimpleNamespace(
+        complete=AsyncMock(
+            return_value=json.dumps(
+                {
+                    "verdict": "incorrect",
+                    "reason": "El consumidor se monta de nuevo.",
+                    "lines": [2],
+                    "lesson": "",
+                    "conflicts": [],
+                }
+            )
+        )
+    )
+    target = replace(anchor(), reply="Ver modal.tsx:2 y ../../.env:2", reply_sha=SHA)
+    with closing(IndexStore.open("acme", "gannar")) as store:
+        assert await thread_learning.assess_thread(
+            provider, PR, target, store, llm, compare_fix=True
+        )
+        row = store.list_learned_rules("pending")[0]
+        data = json.loads(llm.complete.await_args.args[0][1]["content"])
+        assert "key={currency}" in data["related_source_at_original_commit"][0]["excerpt"]
+        assert row.evidence["context_sources"][0]["sha"] == SHA
+        assert row.evidence["context_sources"][0]["line"] == 2
+        assert "secretLocalIdentifier" not in json.dumps(row.evidence)
+        assert row.evidence["fix_status"] == "not_applicable"
+        assert provider.get_file_content.await_count == 2
+
+
+async def test_focused_verification_bounds_input_and_keeps_unknown_open(index):
+    records = [
+        BotThreadRecord("closed", "src/old.ts", 3, "Closed", True),
+        BotThreadRecord("lost", PATH, 0, "Unknown", False, True),
+        BotThreadRecord("open", PATH, 250, "Open", False),
+    ]
+    provider = SimpleNamespace(
+        get_file_content=AsyncMock(return_value="\n".join(f"row{i}" for i in range(1, 501))),
+        get_pr_info=AsyncMock(return_value=replace(PR, head_sha=SHA)),
+        resolve_threads=AsyncMock(return_value=1),
+    )
+    llm = SimpleNamespace(
+        complete=AsyncMock(
+            return_value=json.dumps(
+                {
+                    "results": [
+                        {"id": "open", "status": "fixed_by_code", "evidence": "Guard at 250"},
+                        {"id": "lost", "status": "fixed_by_code", "evidence": "Invented"},
+                    ]
+                }
+            )
+        )
+    )
+    checked, resolved, remaining, decisions = await resolve_verified_threads(
+        provider,
+        llm,
+        replace(PR, head_sha=SHA),
+        "mira",
+        False,
+        adaptive_audit=True,
+        records=records,
+        focused=True,
+    )
+    assert (checked, resolved) == (2, 1)
+    assert [t.thread_id for t in remaining] == ["lost"]
+    assert decisions[0].status == "unverifiable"
+    assert provider.resolve_threads.await_args.args[1] == ["open"]
+    provider.get_file_content.assert_awaited_once()
+    prompt = llm.complete.await_args.args[0][1]["content"]
+    assert "row250" in prompt and "row500" not in prompt and "closed" not in prompt
+
+
+async def test_focused_failed_page_never_resolves_unverified_threads(index):
+    records = [BotThreadRecord(str(i), PATH, 30 + i, "Issue", False) for i in range(17)]
+    provider = SimpleNamespace(get_file_content=AsyncMock(return_value="value\n" * 80))
+    llm = SimpleNamespace(
+        complete=AsyncMock(side_effect=[RuntimeError("timeout"), '{"results":[]}'])
+    )
+    _, resolved, remaining, _ = await resolve_verified_threads(
+        provider,
+        llm,
+        replace(PR, head_sha=SHA),
+        "mira",
+        False,
+        adaptive_audit=True,
+        records=records,
+        focused=True,
+    )
+    assert resolved == 0 and len(remaining) == 17
+    assert llm.complete.await_count == 2

@@ -78,7 +78,6 @@ from mira.models import (
     FileDiff,
     KeyIssue,
     OverlapFinding,
-    PRFingerprint,
     PRInfo,
     ReviewChunk,
     ReviewComment,
@@ -654,6 +653,7 @@ class ReviewEngine:
         trace: ReviewTrace | None = None,
         snapshot_guard: Callable[[], Awaitable[bool]] | None = None,
         resume_checkpoints: bool = False,
+        reuse_previous_heads: bool = True,
         installation_id: int | None = None,
         historical_delivery_guard: Callable[[], bool] | None = None,
         private_delivery_guard: Callable[[], bool] | None = None,
@@ -668,6 +668,7 @@ class ReviewEngine:
         self.trace = trace
         self._snapshot_guard = snapshot_guard
         self._resume_checkpoints = resume_checkpoints
+        self._reuse_previous_heads = reuse_previous_heads
         self._installation_id = installation_id
         self._historical_delivery_allowed = historical_delivery_guard or (lambda: False)
         self._private_delivery_allowed = private_delivery_guard or (lambda: False)
@@ -991,7 +992,7 @@ class ReviewEngine:
                         )
                         if result
                         else 0,
-                        "strategy_revision": "v5" if self.trial_arm == "v3" else "bounded",
+                        "strategy_revision": "v6" if self.trial_arm == "v3" else "bounded",
                         "reviewed_base_sha": pr_info.base_sha,
                         "reviewed_head_sha": pr_info.head_sha,
                         "trial_verified": bool(
@@ -1079,7 +1080,7 @@ class ReviewEngine:
         if provider is None or not hasattr(provider, "list_open_prs"):
             return []
         try:
-            from mira.core.overlap import detect_overlaps
+            from mira.core.overlap import compare_paths
 
             patch = parse_diff(diff_text)
             filtered = filter_files(patch.files, self.config.filter)
@@ -1087,55 +1088,9 @@ class ReviewEngine:
             if not current_paths:
                 return []
 
-            store = IndexStore.open(pr_info.owner, pr_info.repo, platform=pr_info.platform)
-            try:
-                symbols: set[str] = set()
-                for path in current_paths:
-                    summary = store.get_summary(path)
-                    if summary:
-                        symbols.update(s.name for s in summary.symbols)
-                current_fp = PRFingerprint(
-                    pr_number=pr_info.number,
-                    head_sha=pr_info.head_sha,
-                    title=pr_info.title,
-                    body=pr_info.description,
-                    paths=current_paths,
-                    symbols=sorted(symbols),
-                )
-                store.upsert_pr_fingerprint(current_fp)
-                cached = {
-                    fp.pr_number: fp
-                    for fp in store.list_pr_fingerprints()
-                    if fp.pr_number != pr_info.number
-                }
-
-                cfg = self.config.review.overlap
-                candidates = await provider.list_open_prs(
-                    pr_info.owner, pr_info.repo, limit=cfg.max_candidates
-                )
-                bot = (self.bot_name or "").removesuffix("[bot]").lower()
-                candidates = [
-                    c
-                    for c in candidates
-                    if c.number != pr_info.number
-                    and not c.draft
-                    and c.author.removesuffix("[bot]").lower() != bot
-                ]
-                if not candidates:
-                    return []
-
-                return await detect_overlaps(
-                    provider=provider,
-                    llm=self.llm,
-                    config=self.config,
-                    pr_info=pr_info,
-                    current=current_fp,
-                    cached=cached,
-                    candidates=candidates,
-                    save_fp=store.upsert_pr_fingerprint,
-                )
-            finally:
-                store.close()
+            return await compare_paths(
+                provider, self.llm, self.config, pr_info, current_paths, self.bot_name
+            )
         except Exception as exc:
             logger.warning("Overlap detection failed, continuing: %s", exc)
             return []
@@ -1172,7 +1127,10 @@ class ReviewEngine:
         self._technical_check_recorded = False
         self._technical_duration_ms = None
         self._defer_narrative = bool(
-            self.config.review.adaptive_audit
+            (
+                self.config.review.adaptive_audit
+                or (self.trial_arm == "v1" and self.config.review.exact_coverage)
+            )
             and pr_info.platform == "github"
             and pr_info.head_sha
             and self._installation_id
@@ -1282,15 +1240,24 @@ class ReviewEngine:
 
             self.trace.bind_progress(publish_progress)
 
+        frozen_threads: list[BotThreadRecord] | None = None
+
         async def _resolve_threads() -> tuple[
             int, int, list[UnresolvedThread], list[ThreadDecision]
         ]:
+            nonlocal frozen_threads
             # Evolution verification is read-only and always runs when Mira can
             # publish. auto_resolve_conversations controls only the mutation.
             if not self.bot_name or not self._can_publish():
                 return 0, 0, [], []
             try:
                 assert self.provider is not None
+                if self._defer_narrative:
+                    frozen_threads = await self.provider.get_all_bot_threads(
+                        pr_info,
+                        self.bot_name,
+                        **({"discussion": True} if self.trial_arm == "v3" else {}),
+                    )
                 return await resolve_verified_threads(
                     self.provider,
                     self.llm,
@@ -1298,7 +1265,9 @@ class ReviewEngine:
                     self.bot_name,
                     self.dry_run,
                     allow_resolution=self.config.review.auto_resolve_conversations,
-                    adaptive_audit=self.config.review.adaptive_audit,
+                    adaptive_audit=self.config.review.adaptive_audit or self._defer_narrative,
+                    records=frozen_threads,
+                    focused=self._defer_narrative,
                 )
             except Exception as exc:
                 logger.warning("Thread resolution failed, continuing: %s", exc)
@@ -1313,7 +1282,11 @@ class ReviewEngine:
             ):
                 repository = f"{pr_info.owner}/{pr_info.repo}".casefold()
                 defaults = self.config.review.coverage_defaults.get(repository)
-                kwargs = {"archive": True} if self.config.review.adaptive_audit else {}
+                kwargs = (
+                    {"archive": True}
+                    if self.config.review.adaptive_audit or self._defer_narrative
+                    else {}
+                )
                 self._review_snapshot = await fetch(pr_info, fallback_exclusions=defaults, **kwargs)
                 return self._review_snapshot.diff
             return await self.provider.get_pr_diff(pr_info)
@@ -1360,10 +1333,14 @@ class ReviewEngine:
         all_bot_threads: list[BotThreadRecord] = []
         try:
             if self.bot_name and self.provider is not None and self._can_publish():
-                all_bot_threads = await self.provider.get_all_bot_threads(
-                    pr_info,
-                    self.bot_name,
-                    **({"discussion": True} if self.trial_arm == "v3" else {}),
+                all_bot_threads = (
+                    frozen_threads
+                    if frozen_threads is not None
+                    else await self.provider.get_all_bot_threads(
+                        pr_info,
+                        self.bot_name,
+                        **({"discussion": True} if self.trial_arm == "v3" else {}),
+                    )
                 )
                 self._prior_threads = all_bot_threads
                 if all_bot_threads and not is_review_rest:
@@ -1505,7 +1482,15 @@ class ReviewEngine:
         # review itself is skipped (empty incremental diff): findings only
         # surface in the walkthrough, which won't be posted.
         overlap_task = None
-        if diff_text and self._can_publish():
+        # Managed deliveries compare PRs on the durable report queue. Never hold a
+        # technical worker while a background call waits for an inference slot.
+        queued_overlap = bool(
+            self._defer_narrative
+            and self.config.review.walkthrough
+            and self.config.review.overlap.enabled
+            and self._can_publish()
+        )
+        if diff_text and self._can_publish() and not queued_overlap:
             overlap_task = _asyncio.create_task(self._detect_overlaps_safe(pr_info, full_diff_text))
             self._overlap_task = overlap_task
 
@@ -1967,6 +1952,18 @@ class ReviewEngine:
                                 "failed_batches": len(result.failed_chunks),
                             },
                             "flows": narrative_flows,
+                            **(
+                                {
+                                    "overlap_paths": sorted(set(result.reviewed_paths)),
+                                    "overlap_config": self.config.review.overlap.model_dump(),
+                                    "overlap_status": "pending",
+                                }
+                                if queued_overlap
+                                and self._can_publish()
+                                and self._published_walkthrough_id
+                                and result.reviewed_paths
+                                else {}
+                            ),
                             "patch_archive": str(archive.path)
                             if isinstance(archive, ArchivedPatch)
                             else "",
@@ -2763,6 +2760,7 @@ class ReviewEngine:
         cache = None
         batch_keys: dict[int, str] = {}
         reused: set[int] = set()
+        origins: dict[int, dict] = {}
         if snapshot is not None and not self.dry_run and self.trace:
             try:
                 from mira.ai.api import get_store
@@ -2824,6 +2822,8 @@ class ReviewEngine:
                                 logger.warning("Invalid review checkpoint, reviewing again")
                             else:
                                 reused.add(idx)
+                                if previous.get("source_sha"):
+                                    origins[idx] = previous
                                 return outcome
                     chunk_valid_paths = {f.path for f in chunk.files}
                     chunk_history = {
@@ -2921,6 +2921,41 @@ class ReviewEngine:
                         self.config.review.agentic_tools
                         and self._agentic_source_fetcher is not None
                     )
+                    transfer = ""
+                    if (
+                        cache
+                        and self._resume_checkpoints
+                        and self._reuse_previous_heads
+                        and not use_agentic
+                        and self.config.review.ensemble_runs == 1
+                        and snapshot is not None
+                        and self._pr_info
+                        and self._defer_narrative
+                        and only_paths is None
+                        and not any(ref.kind == "pending" for ref in related_contexts)
+                    ):
+                        transfer = cache.transfer_key(
+                            batch_keys[idx], messages, snapshot.merge_base
+                        )
+                        shared = await cache.transferred(transfer, self._pr_info.head_sha)
+                        if shared is not None:
+                            try:
+                                restored = _ChunkOutcome(
+                                    comments=[
+                                        ReviewComment(**{**c, "severity": Severity(c["severity"])})
+                                        for c in shared["comments"]
+                                    ],
+                                    key_issues=[KeyIssue(**k) for k in shared["key_issues"]],
+                                    summary=shared["summary"],
+                                    behavior=shared.get("behavior", ""),
+                                )
+                            except (KeyError, TypeError, ValueError):
+                                logger.warning("Malformed prior result, reviewing again")
+                            else:
+                                reused.add(idx)
+                                origins[idx] = shared
+                                await cache.save(batch_keys[idx], shared)
+                                return restored
                     if use_agentic:
                         from mira.llm.agentic_tools import AgenticToolExecutor
 
@@ -3049,15 +3084,23 @@ class ReviewEngine:
                             )
 
                     if cache:
-                        await cache.save(
-                            batch_keys[idx],
-                            {
-                                "comments": [asdict(comment) for comment in comments],
-                                "key_issues": [asdict(issue) for issue in key_issues],
-                                "summary": summary_text,
-                                "behavior": behavior,
-                            },
-                        )
+                        payload = {
+                            "comments": [asdict(comment) for comment in comments],
+                            "key_issues": [asdict(issue) for issue in key_issues],
+                            "summary": summary_text,
+                            "behavior": behavior,
+                        }
+                        await cache.save(batch_keys[idx], payload)
+                        if transfer and self._pr_info and self.trace:
+                            await cache.save(
+                                transfer,
+                                {
+                                    **payload,
+                                    "source_sha": self._pr_info.head_sha,
+                                    "source_job": self.trace.job_id,
+                                    "input_digest": transfer.rsplit(":", 1)[1],
+                                },
+                            )
                     return _ChunkOutcome(
                         comments=comments,
                         key_issues=key_issues,
@@ -3136,6 +3179,15 @@ class ReviewEngine:
                         "context_estimates": context_sizes.get(idx, {}),
                         "admission_wait_ms": admission_ms.get(idx, 0),
                         "reused": idx in reused,
+                        **(
+                            {
+                                "reused_from_sha": origins[idx]["source_sha"],
+                                "reused_from_job": origins[idx].get("source_job"),
+                                "input_digest": origins[idx].get("input_digest"),
+                            }
+                            if idx in origins
+                            else {}
+                        ),
                         "batch_digest": batch_keys.get(idx, "").rsplit(":", 1)[-1],
                         "blocks": [
                             {
@@ -3473,6 +3525,8 @@ class ReviewEngine:
         # the team's documented preferences so the critic doesn't strip
         # findings that enforce them as "style nits".
         verification_pending = False
+        verification_sources = []
+        source_status = "not_required"
         if final_comments and self.config.review.self_critique:
             # A dependency finding can land on a manifest that lost the size
             # cull and so isn't in `filtered`. The critic grades on the hunk
@@ -3480,7 +3534,7 @@ class ReviewEngine:
             # drops the finding. Add those manifests back as evidence only.
             _selected = {f.path for f in filtered}
             critique_files = filtered + [f for f in manifest_candidates if f.path not in _selected]
-            strict = bool(snapshot and self.config.review.adaptive_audit)
+            strict = bool(snapshot and (self.config.review.adaptive_audit or self._defer_narrative))
             candidates = final_comments
             context_evidence = ""
             grounded_suggestions = []
@@ -3494,6 +3548,7 @@ class ReviewEngine:
                     for c in candidates
                     if (
                         v3
+                        or self._defer_narrative
                         or c.severity >= Severity.WARNING
                         or c.source_pass != "main"
                         or locations[(c.path, c.line)] > 1
@@ -3516,15 +3571,35 @@ class ReviewEngine:
                             }
                         )
                 candidates = important
+                if candidates and (v3 or self._defer_narrative) and self._pr_info:
+                    from mira.core.finding_context import finding_context
+
+                    paths = list(dict.fromkeys(c.path for c in candidates))
+                    verification_sources, source_status = await finding_context(
+                        self.provider,
+                        self._pr_info,
+                        self._pr_info.head_sha,
+                        paths,
+                        "\n".join(f"{c.title} {c.body[:700]}" for c in candidates),
+                        known=related_contexts,
+                        symbols=exported_symbols([f for f in critique_files if f.path in paths])[
+                            :16
+                        ],
+                    )
+                references = list(
+                    dict.fromkeys(
+                        verification_sources
+                        + [r for r in related_contexts if r.kind in {"consumer", "test"}]
+                    )
+                )
                 context_evidence = (
                     "\nVerified consumer evidence (read-only source):\n"
                     + "\n".join(
                         f"{r.repository}@{r.sha} {r.path}:{r.line} {r.symbol}\n{r.excerpt}"
-                        for r in related_contexts
-                        if r.kind in {"consumer", "test"}
+                        for r in references
                     )[:8000]
                 )
-                if v3:
+                if v3 or self._defer_narrative:
                     context_evidence += review_evidence.comparison(
                         critique_files,
                         candidates,
@@ -3543,7 +3618,7 @@ class ReviewEngine:
                     audit=audit,
                     held_back=held_back,
                     **({"strict": True, "supporting_evidence": context_evidence} if strict else {}),
-                    **({"audit_verdicts": True} if v3 else {}),
+                    **({"audit_verdicts": True} if v3 or self._defer_narrative else {}),
                 )
             except Exception as exc:
                 if strict:
@@ -3632,7 +3707,7 @@ class ReviewEngine:
                 {
                     "files": list(inventory.values()),
                     "groups": sorted(groups, key=lambda group: group["id"]),
-                    "strategy_revision": "v5" if v3 else "bounded",
+                    "strategy_revision": "v6" if v3 else "bounded",
                     "pass_batches": sorted(
                         cache.passes, key=lambda item: (item["stage"], item["batch_digest"])
                     )
@@ -3659,7 +3734,19 @@ class ReviewEngine:
                     ]
                     if self.config.review.adaptive_audit
                     else [],
-                    "related_context": [item.evidence() for item in related_contexts],
+                    "finding_verification": {
+                        "status": source_status,
+                        "sources": [item.evidence() for item in verification_sources],
+                        "verdicts": [
+                            item
+                            for item in audit
+                            if item.get("stage") in ("self_critique", "self_critique_verified")
+                        ],
+                    },
+                    "related_context": [
+                        item.evidence()
+                        for item in list(dict.fromkeys(related_contexts + verification_sources))
+                    ],
                 }
                 if snapshot is not None
                 else None

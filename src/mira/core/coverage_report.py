@@ -120,6 +120,7 @@ def build_coverage_manifest(pr: PRInfo, payload: dict, *, job_id: int | None = N
         "related_context": related_context,
         "related_pending": related_pending,
         "verification_pending": bool(payload.get("verification_pending")),
+        "finding_verification": payload.get("finding_verification"),
         "findings": payload.get("findings", []),
         "url": f"{origin}/advisory-jobs/coverage/{report_id}" if origin else "",
     }

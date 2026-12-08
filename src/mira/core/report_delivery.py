@@ -271,6 +271,43 @@ class ReportMeter:
         }
 
 
+async def _deliver_overlap(report: dict, pr: PRInfo, provider, llm) -> None:
+    """The queued report owns comparison, including its bill and retry state."""
+    from mira.config import MiraConfig, OverlapConfig
+    from mira.core.overlap import compare_paths
+
+    if report.get("overlap_status") != "pending" or not report.get("comment_id"):
+        return
+    try:
+        current = await provider.get_pr_info(pr.url)
+        if (current.base_sha, current.head_sha) != (
+            pr.base_sha,
+            pr.head_sha,
+        ) or current.state != "open":
+            report["overlap_status"] = "superseded"
+            return
+        config = MiraConfig()
+        config.review.overlap = OverlapConfig.model_validate(report["overlap_config"])
+        matches = await compare_paths(
+            provider,
+            llm,
+            config,
+            current,
+            report["overlap_paths"],
+            report.get("bot_name"),
+            raise_on_failure=True,
+        )
+        report["overlaps"] = [
+            {"number": match.pr_number, "reason": match.reason[:240]} for match in matches
+        ]
+        report["overlap_status"] = "completed"
+        report.pop("overlap_error", None)
+    except Exception as exc:
+        report["overlap_status"] = "failed"
+        report["overlap_error"] = type(exc).__name__
+        logger.warning("Deferred PR comparison could not finish (%s)", type(exc).__name__)
+
+
 async def attempt_report_delivery(
     store: AIStore,
     job_id: int,
@@ -382,8 +419,19 @@ async def attempt_report_delivery(
                 "La explicación de IA quedó incompleta."
             )
             report["technical_fallback"] = True
+    if report.get("overlap_status") == "pending" and await asyncio.to_thread(allowed):
+        if llm is not None:
+            await _deliver_overlap(report, pr, provider, llm)
+        else:
+            report["overlap_status"] = "failed"
+            report["overlap_error"] = setup_error or "provider_unavailable"
+        if report["overlap_status"] == "failed":
+            reason = reason or "overlap_unavailable"
+            if failures < _MAX_ATTEMPTS or page_done:
+                report["overlap_status"] = "pending"
     history = {
         "attempt": attempt,
+        **({"overlap_status": report["overlap_status"]} if "overlap_status" in report else {}),
         "duration_ms": max(0, int((time.monotonic() - started) * 1000)),
         "flows_requested": [flow["id"] for flow in requested_flows],
         "flows_missing": [flow["id"] for flow in _pending_flows(flows)],
@@ -417,6 +465,8 @@ async def attempt_report_delivery(
             failed=bool(reason) and not retrying,
             flows=flows,
             report_url=narrative_report_url(job_id) if flows else "",
+            overlaps=report.get("overlaps"),
+            overlap_status=report.get("overlap_status", ""),
         )
 
         def rewrite(body: str) -> str | None:
@@ -487,6 +537,7 @@ async def attempt_report_delivery(
             status = "failed"
         report.pop("messages", None)
         report.pop("patch_archive", None)
+        report.pop("overlap_paths", None)
         for flow in flows:
             flow.pop("examples", None)
     await asyncio.to_thread(

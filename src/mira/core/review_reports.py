@@ -96,6 +96,8 @@ def narrative_status_lines(
     failed: bool = False,
     flows: list[dict] | None = None,
     report_url: str = "",
+    overlaps: list[dict] | None = None,
+    overlap_status: str = "",
 ) -> list[str]:
     """Render the replaceable portion of a completed technical comment."""
     summary_status = (
@@ -155,6 +157,22 @@ def narrative_status_lines(
                 lines.extend(
                     ["", f"[See the status and diagrams for all {len(flows)} flows]({report_url})"]
                 )
+    if overlaps or overlap_status in {"failed", "pending"}:
+        extra = ["", "> ⚠️ **Potential overlap with other open PRs:**"]
+        if overlap_status == "failed":
+            extra.append("> Comparison unavailable.")
+        elif overlap_status == "pending":
+            extra.append("> Comparison retry scheduled.")
+        for item in (overlaps or [])[:3]:
+            extra.append(f"> - #{int(item['number'])} · {_single_line(item['reason'], 180)}")
+        if overlaps and len("\n".join(lines + extra).encode()) > _NARRATIVE_BYTES:
+            extra = [
+                "",
+                "> Overlap: "
+                + ", ".join(f"#{int(item['number'])}" for item in (overlaps or [])[:3]),
+            ]
+        if len("\n".join(lines + extra).encode()) <= _NARRATIVE_BYTES:
+            lines.extend(extra)
     return lines
 
 

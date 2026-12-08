@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from dataclasses import asdict
 from typing import Any
 
@@ -53,6 +54,44 @@ class BatchCheckpoints:
             await asyncio.to_thread(self.store.save_review_checkpoint, key, payload)
         except Exception:
             logger.warning("Could not save a successful review checkpoint", exc_info=True)
+
+    def transfer_key(self, key: str, messages: list[dict], merge_base: str) -> str:
+        """Share only a pure review call within one PR, strategy and comparison base.
+
+        The SHA-bound key already hashes the exact blocks, file paths, policy
+        and flow revision. Include the actual serialized prompt as well: changes
+        to rules, discussion, history, surrounding code or consumer inputs miss.
+        """
+        scope, base, head, _ = self.prefix.rsplit(":", 3)
+        if not all(re.fullmatch("[0-9a-f]{40}", ref) for ref in (base, head, merge_base)):
+            return ""
+        digest = hashlib.sha256(
+            json.dumps(
+                [key.removeprefix(self.prefix), messages, self.flows.get("review")],
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+        return f"evidence-v1:{scope}:{base}:{merge_base}:{digest}"
+
+    async def transferred(self, key: str, head: str) -> dict | None:
+        if not key:
+            return None
+        try:
+            row = await asyncio.to_thread(self.store.get_review_checkpoint, key)
+            if (
+                isinstance(row, dict)
+                and row.get("source_sha") != head
+                and re.fullmatch("[0-9a-f]{40}", row.get("source_sha", ""))
+                and row.get("input_digest") == key.rsplit(":", 1)[1]
+                and isinstance(row.get("comments"), list)
+                and isinstance(row.get("key_issues"), list)
+                and isinstance(row.get("summary"), str)
+            ):
+                return row
+        except Exception:
+            logger.warning("Shared review checkpoint unavailable; reviewing from source")
+        return None
 
     def comments(self, key: str) -> list[ReviewComment] | None:
         if key not in self.previous:
