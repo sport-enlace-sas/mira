@@ -1907,17 +1907,20 @@ class AppDatabase:
             (time.time(), job_id),
         )
 
-    def claim_next_review_job(self, *, prefer_history: bool = False) -> ReviewJob | None:
+    def claim_next_review_job(
+        self, *, prefer_history: bool = False, current_only: bool = False
+    ) -> ReviewJob | None:
         """Claim eligible work, preferring the foreground or the reserved history turn."""
         now = time.time()
         priority = "historical DESC" if prefer_history else "historical ASC"
+        scope = "AND historical=0 " if current_only else ""
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
             row = self._sqlite_conn.execute(
                 "SELECT id, platform, owner, repo, pr_number, head_sha, pr_url, pr_title, installation_id, "
                 "is_private, attempts, force_full_review, snapshot_data, historical,base_sha FROM mira_review_jobs "
                 "WHERE status='pending' AND next_attempt_at<=? "
-                f"ORDER BY {priority}, next_attempt_at, created_at,id LIMIT 1",
+                f"{scope}ORDER BY {priority}, next_attempt_at, created_at,id LIMIT 1",
                 (now,),
             ).fetchone()
             if row is None:
@@ -1925,7 +1928,7 @@ class AppDatabase:
             cur = self._sqlite_conn.execute(
                 "UPDATE mira_review_jobs SET status='running', attempts=attempts+1, error='', "
                 "provider_used='', fallback_used=0, models_attempted='', updated_at=? "
-                "WHERE id=? AND status='pending' AND next_attempt_at<=?",
+                f"WHERE id=? AND status='pending' AND next_attempt_at<=? {scope}",
                 (now, row[0], now),
             )
             self._sqlite_conn.commit()
@@ -1938,7 +1941,7 @@ class AppDatabase:
             cur.execute(
                 "WITH next_job AS (SELECT id FROM mira_review_jobs "
                 "WHERE status='pending' AND next_attempt_at<=%s "
-                f"ORDER BY {priority}, next_attempt_at, created_at,id FOR UPDATE SKIP LOCKED LIMIT 1) "
+                f"{scope}ORDER BY {priority}, next_attempt_at, created_at,id FOR UPDATE SKIP LOCKED LIMIT 1) "
                 "UPDATE mira_review_jobs j SET status='running', attempts=j.attempts+1, error='', "
                 "provider_used='', fallback_used=FALSE, models_attempted='', updated_at=%s "
                 "FROM next_job WHERE j.id=next_job.id "
@@ -1952,8 +1955,9 @@ class AppDatabase:
             return None
         return ReviewJob(*row)
 
-    def has_claimable_review_jobs(self) -> bool:
-        sql = "SELECT 1 FROM mira_review_jobs WHERE status='pending' AND next_attempt_at<=? LIMIT 1"
+    def has_claimable_review_jobs(self, *, current_only: bool = False) -> bool:
+        scope = "AND historical=0 " if current_only else ""
+        sql = f"SELECT 1 FROM mira_review_jobs WHERE status='pending' AND next_attempt_at<=? {scope}LIMIT 1"
         now = (time.time(),)
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
@@ -2086,14 +2090,19 @@ class AppDatabase:
         self._pg_commit()
         return count
 
-    def defer_busy_review_job(self, job_id: int) -> None:
-        """A lease collision consumes no AI attempt. Keep its UUID trace for timing."""
+    def defer_busy_review_job(self, job_id: int, *, to_history: bool = False) -> None:
+        """A pre-inference handoff consumes no attempt. Keep its UUID trace for timing."""
         now = time.time()
         self._exec(
-            "UPDATE mira_review_jobs SET status='pending', error='review already running', "
+            "UPDATE mira_review_jobs SET status='pending', error=?, "
             "attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END, next_attempt_at=?, updated_at=? "
             "WHERE id=? AND status='running'",
-            (now + 15, now, job_id),
+            (
+                "history_handoff" if to_history else "review already running",
+                now if to_history else now + 15,
+                now,
+                job_id,
+            ),
         )
 
     def finish_review_job(self, job_id: int, *, error: str = "", retry: bool = False) -> None:

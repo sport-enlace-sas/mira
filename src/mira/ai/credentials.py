@@ -68,6 +68,7 @@ class ManagedCodex(CodexCLIProvider):
         self.secret = secret
         self.persist = persist
         self.private_root = private_root
+        self.shared_revision: int | None = None
         self.usage_available = False
         self.cached_input_tokens: int | None = None
 
@@ -103,6 +104,8 @@ class ManagedCodex(CodexCLIProvider):
         return str(destination)
 
     def _persist_codex_auth(self, runtime_codex_home: str) -> None:
+        if self.persist is None:
+            return  # A read-only invocation never writes its temporary auth back.
         auth = self._read_auth(Path(runtime_codex_home) / "auth.json")
         if auth and self.secret.get("auth") and auth != self.secret["auth"]:
             self.secret["auth"] = auth
@@ -271,11 +274,42 @@ class CredentialBroker:
 
     @asynccontextmanager
     async def provider(
-        self, connection: dict, config: LLMConfig, credential_id: str | None = None
+        self,
+        connection: dict,
+        config: LLMConfig,
+        credential_id: str | None = None,
+        *,
+        parallel_slot: int | None = None,
     ) -> AsyncIterator[Any]:
         credential_id = credential_id or connection["active_credential"]
         if not credential_id:
             raise NonRetriableLLMError("ai_auth_required")
+        if parallel_slot in (1, 2) and connection["provider"] == "codex-cli":
+            # The numbered lease bounds the pool across processes. The shared
+            # lease excludes catalog writes, rotation and native token refresh.
+            async with (
+                self.store.session_lock(f"codex-inference:{credential_id}:{parallel_slot}"),
+                self.store.session_lock(credential_id, shared=True),
+            ):
+                metadata = self.store.credential_metadata(credential_id)
+                if metadata["connection_id"] != connection["id"]:
+                    raise ValueError("La credencial no pertenece a esta conexión")
+                if (
+                    metadata["status"] == "ready"
+                    and metadata["kind"] == "session"
+                    and (metadata.get("expires_at") or 0)
+                    > time.time() + config.codex_timeout_seconds + 300
+                ):
+                    snapshot, revision = self.vault.read(credential_id)
+                    # Vault.read returns a new, private copy for each invocation.
+                    # The CLI expects a string, but must never get a refresh token here.
+                    snapshot["auth"]["tokens"]["refresh_token"] = ""
+                    snapshot["renewable"] = False
+                    readonly = ManagedCodex(config, snapshot, None, self.store.root)
+                    readonly.shared_revision = revision
+                    yield readonly
+                    return
+            # Unknown/near expiry: release both leases before requesting exclusive access.
         async with self.store.session_lock(credential_id):
             metadata = self.store.credential_metadata(credential_id)
             if metadata["connection_id"] != connection["id"]:
@@ -326,6 +360,22 @@ class CredentialBroker:
                     "Authorization": "Bearer " + secret["api_key"],
                 }
             yield provider
+
+    def touch_shared(self, credential_id: str, revision: int) -> None:
+        """Record a successful reader without queuing behind the other inference."""
+        rows = self.store.rows(
+            "SELECT data FROM ai_credentials WHERE id=? AND revision=?", (credential_id, revision)
+        )
+        if not rows:
+            return
+        original = rows[0][0]
+        data = json.loads(original)
+        if data["status"] == "ready":
+            data["checked_at"] = time.time()
+            self.store.execute(
+                "UPDATE ai_credentials SET data=? WHERE id=? AND revision=? AND data=?",
+                (json.dumps(data), credential_id, revision, original),
+            )
 
     async def health(self, credential_id: str, status: str) -> None:
         async with self.store.session_lock(credential_id):

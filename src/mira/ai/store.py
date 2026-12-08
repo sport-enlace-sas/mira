@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Iterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -712,8 +712,23 @@ class AIStore:
         self.root.chmod(0o700)
 
     @asynccontextmanager
-    async def session_lock(self, session: str, *, wait: bool = True) -> AsyncIterator[None]:
-        """Lock snapshot → native refresh → CAS persistence across processes."""
+    async def session_lock(
+        self, session: str, *, wait: bool = True, shared: bool = False
+    ) -> AsyncIterator[None]:
+        """A read-only inference can share the lock. Writers always take it exclusively."""
+        # Once a writer is waiting for existing readers to drain, a fresh reader
+        # cannot slip ahead of it on every handoff. Release admission before I/O.
+        async with AsyncExitStack() as held:
+            async with self._session_lease(f"admit:{session}", wait=wait, shared=False):
+                await held.enter_async_context(
+                    self._session_lease(session, wait=wait, shared=shared)
+                )
+            yield
+
+    @asynccontextmanager
+    async def _session_lease(
+        self, session: str, *, wait: bool, shared: bool
+    ) -> AsyncIterator[None]:
         if self.db._backend != "sqlite":
             from mira.db.postgres import connect
 
@@ -723,7 +738,12 @@ class AIStore:
             try:
                 with conn.cursor() as cur:
                     while True:
-                        cur.execute("SELECT pg_try_advisory_lock(%s)", (key,))
+                        sql = (
+                            "SELECT pg_try_advisory_lock_shared(%s)"
+                            if shared
+                            else "SELECT pg_try_advisory_lock(%s)"
+                        )
+                        cur.execute(sql, (key,))
                         if cur.fetchone()[0]:
                             break
                         if not wait:
@@ -741,7 +761,8 @@ class AIStore:
             try:
                 while True:
                     try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+                        fcntl.flock(fd, mode | fcntl.LOCK_NB)
                         break
                     except BlockingIOError:
                         if not wait:

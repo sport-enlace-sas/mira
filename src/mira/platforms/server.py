@@ -102,6 +102,10 @@ def _review_job_can_continue(
     return True
 
 
+def _current_only(policy: ReviewConfig, worker: int | None) -> bool:
+    return policy.queue_workers == 4 and worker in (1, 2, 3)
+
+
 async def _run_cancellable_review(
     db: Any,
     job: Any,
@@ -212,6 +216,10 @@ async def _run_cancellable_review(
     if captured:
         if info is not None:
             reconcile_frozen(info, checked_at)
+        # A push, draft or base move can change lanes during the GitHub read.
+        # Yield before paying for a batch. Never interrupt an in-flight inference.
+        if _current_only(policy, worker) and db.review_historical_delivery_allowed(job.id):
+            return False
         info = captured
     elif info is None or not _review_job_can_continue(db, job, info, policy, trial_assignment):
         db.complete_review_job_cancellation(job.id)
@@ -340,7 +348,11 @@ async def _run_review_worker(app_auth: GitHubAppAuth, bot_name: str) -> None:
         recovered = _app_db.recover_interrupted_review_jobs()
         if recovered:
             logger.info("Requeued %s interrupted review job(s)", recovered)
-        logger.info("Review queue started with %s worker slots", config.review.queue_workers)
+        logger.info(
+            "Review queue started with %s worker slots and up to %s requests per Codex session",
+            config.review.queue_workers,
+            config.review.codex_parallel_requests,
+        )
         async with asyncio.TaskGroup() as tasks:
             for worker in range(1, config.review.queue_workers + 1):
                 tasks.create_task(_consume_review_jobs(app_auth, bot_name, config, worker=worker))
@@ -361,8 +373,12 @@ async def _consume_review_jobs(
     waiting_for_capacity = False
     claimed = 0
     trial = configured_trial()
+    current_only = _current_only(config.review, worker)
     while True:
-        if worker > 1 and _app_db.has_claimable_review_jobs():
+        if worker > 1:
+            if not _app_db.has_claimable_review_jobs(current_only=current_only):
+                await asyncio.sleep(1)
+                continue
             runtime = current()
             try:
                 available = (
@@ -380,10 +396,15 @@ async def _consume_review_jobs(
                 await asyncio.sleep(_REVIEW_WORKER_RESTART_SECONDS)
                 continue
             waiting_for_capacity = False
-        job = (
-            _app_db.claim_next_review_job(prefer_history=(claimed + 1) % 5 == 0)
-            if config.review.adaptive_audit or trial
-            else _app_db.claim_next_review_job()
+        # Independent fifth-turn counters can send every consumer to history.
+        # In the four-worker pool only the last consumer may borrow either lane.
+        prefer_history = (
+            worker == 4
+            if config.review.queue_workers == 4
+            else bool(config.review.adaptive_audit or trial) and (claimed + 1) % 5 == 0
+        )
+        job = _app_db.claim_next_review_job(
+            prefer_history=prefer_history, current_only=current_only
         )
         if job is None:
             await asyncio.sleep(1)
@@ -424,7 +445,10 @@ async def _consume_review_jobs(
                 # Another SHA may still be completing. Return this job to the
                 # queue so the latest revision is not silently dropped.
                 outcome = "deferred"
-                _app_db.defer_busy_review_job(job.id)
+                _app_db.defer_busy_review_job(
+                    job.id,
+                    to_history=current_only and _app_db.review_historical_delivery_allowed(job.id),
+                )
                 continue
         except asyncio.CancelledError:
             outcome = "cancelled"

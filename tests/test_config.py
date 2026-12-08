@@ -25,6 +25,20 @@ def _reset_global_defaults(monkeypatch: pytest.MonkeyPatch):
         mira_config._global_defaults = saved
 
 
+def test_four_workers_and_two_codex_slots_belong_to_deployment(tmp_path):
+    assert load_config().review.codex_parallel_requests == 1
+    policy = Path(__file__).resolve().parents[1] / "deploy/inlaze-advisory.yaml"
+    set_global_defaults(policy)
+    overlay = tmp_path / ".mira.yaml"
+    overlay.write_text("review:\n  queue_workers: 1\n  codex_parallel_requests: 1\n")
+    review = load_config(overlay).review
+    assert (review.queue_workers, review.codex_parallel_requests) == (4, 2)
+    assert review.exact_coverage
+    overlay.write_text("review:\n  codex_parallel_requests: 3\n")
+    with pytest.raises(ConfigError):
+        set_global_defaults(overlay)
+
+
 class TestBaseUrlValidation:
     """base_url is trusted deployment input, but obvious misconfigurations
     (non-http schemes, plain http to a public host) fail loudly at load."""

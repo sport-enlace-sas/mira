@@ -27,6 +27,8 @@ async def test_review_trace_counts_skips_separately_from_actual_model_usage():
         "duration_ms": 3200,
         "session_wait_ms": 200,
         "inference_ms": 3000,
+        "session_mode": "shared",
+        "session_slot": 2,
     }
     session_timeout = {
         **timeout,
@@ -34,6 +36,8 @@ async def test_review_trace_counts_skips_separately_from_actual_model_usage():
         "duration_ms": 1000,
         "session_wait_ms": 1000,
         "inference_ms": 0,
+        "session_mode": "exclusive",
+        "session_slot": 1,
     }
     trace.observe(
         {
@@ -51,6 +55,7 @@ async def test_review_trace_counts_skips_separately_from_actual_model_usage():
     assert [model["model"] for model in stage["models"]] == ["test-fallback"]
     assert stage["models"][0]["session_wait_ms"] == 1200
     assert stage["models"][0]["inference_ms"] == 3000
+    assert stage["models"][0]["session_slots"] == [2]
     assert [(issue["cause"], issue["count"]) for issue in stage["issues"]] == [
         ("quota", 2),
         ("session_timeout", 1),

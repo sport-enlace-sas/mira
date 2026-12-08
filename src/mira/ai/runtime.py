@@ -19,7 +19,7 @@ from mira.ai.credentials import CredentialBroker
 from mira.ai.models import SCENARIOS, FlowInput, FlowNode
 from mira.ai.review_turns import ReviewTurns
 from mira.ai.store import AIStore, new_id
-from mira.config import LLMConfig
+from mira.config import LLMConfig, load_config
 from mira.exceptions import LLMError
 
 _runtime: AIRuntime | None = None
@@ -42,7 +42,9 @@ class _SessionTimeoutError(TimeoutError):
 def configure(store: AIStore) -> AIRuntime:
     global _runtime
     if _runtime is None or _runtime.store.db is not store.db:
-        _runtime = AIRuntime(store)
+        _runtime = AIRuntime(
+            store, codex_parallel_requests=load_config().review.codex_parallel_requests
+        )
     return _runtime
 
 
@@ -136,18 +138,26 @@ def classify(error: Exception) -> tuple[str, str]:
 
 @dataclass
 class _WorkerSession:
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    owner: int | None = None
+    capacity: int
+    owners: list[int] = field(default_factory=list)
     attempts: int = 0
+    slots: asyncio.Semaphore = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.slots = asyncio.Semaphore(self.capacity)
 
 
 class AIRuntime:
-    def __init__(self, store: AIStore) -> None:
+    def __init__(self, store: AIStore, *, codex_parallel_requests: int = 1) -> None:
         self.store = store
+        self.codex_parallel_requests = codex_parallel_requests
         self.broker = CredentialBroker(store)
         self.audit_writer = AuditWriter(store)
         self._worker_sessions: dict[str, _WorkerSession] = {}
         self._review_turns: dict[str, ReviewTurns] = {}
+
+    def inference_capacity(self, connection: dict) -> int:
+        return self.codex_parallel_requests if connection["provider"] == "codex-cli" else 1
 
     def managed(self) -> bool:
         latched = (self.store.root / "managed").exists()
@@ -191,11 +201,16 @@ class AIRuntime:
 
     def worker_connection_busy(self, connection_id: str, worker: int) -> bool:
         session = self._worker_sessions.get(connection_id)
-        return session is not None and session.owner != worker
+        return (
+            session is not None
+            and session.attempts >= session.capacity
+            and worker not in session.owners
+        )
 
     def worker_connection_free(self, connection_id: str) -> bool:
         # Include any queued attempts during handoff, before the next owner wakes.
-        return connection_id not in self._worker_sessions
+        session = self._worker_sessions.get(connection_id)
+        return session is None or session.attempts < session.capacity
 
     @asynccontextmanager
     async def worker_connection(
@@ -206,17 +221,16 @@ class AIRuntime:
             return
         session = self._worker_sessions.get(connection_id)
         if session is None:
-            session = self._worker_sessions[connection_id] = _WorkerSession()
+            capacity = self.inference_capacity(self.store.connection(connection_id))
+            session = self._worker_sessions[connection_id] = _WorkerSession(capacity)
         session.attempts += 1
         try:
-            # Lock.acquire wakes waiters in arrival order, even when the same
-            # worker that owns the connection has other attempts to run.
-            async with session.lock:
-                session.owner = worker
+            async with session.slots:
+                session.owners.append(worker)
                 try:
                     yield
                 finally:
-                    session.owner = None
+                    session.owners.remove(worker)
         finally:
             session.attempts -= 1
             if not session.attempts:
@@ -434,8 +448,9 @@ class FlowProvider:
             }
         )
         session_remaining = inference_remaining = float(node.timeout)
-        # Keep the worker's reservation across credential renewal. The broker
-        # still holds its own lock through inference and persists each refresh.
+        # Keep the reservation on auth retry, but retry with the exclusive broker.
+        capacity = self.runtime.inference_capacity(connection)
+        slot = None
         async with AsyncExitStack() as reservation:
             for renewal in range(2):
                 try:
@@ -459,7 +474,7 @@ class FlowProvider:
                                 or self.shared.get("fair_turns")
                             ):
                                 session_turns = self.runtime._review_turns.setdefault(
-                                    active_id, ReviewTurns()
+                                    active_id, ReviewTurns(capacity=capacity)
                                 )
                                 historical = self.shared.get("is_historical")
                                 background = bool(
@@ -475,7 +490,7 @@ class FlowProvider:
                                     or self.shared.get("job_id")
                                     or run["id"]
                                 )
-                                await reservation.enter_async_context(
+                                slot = await reservation.enter_async_context(
                                     session_turns.acquire(
                                         str(pr),
                                         background=background,
@@ -483,6 +498,8 @@ class FlowProvider:
                                         phase=self.scenario,
                                     )
                                 )
+                                step["session_slot"] = slot
+                                step["session_capacity"] = capacity
                                 step["turn_wait_ms"] = int((time.monotonic() - wait_started) * 1000)
                         wait_started = time.monotonic()
                         try:
@@ -493,8 +510,19 @@ class FlowProvider:
                                     await reservation.enter_async_context(
                                         self.runtime.worker_connection(node.connection_id, worker)
                                     )
+                                options = (
+                                    {"parallel_slot": slot}
+                                    if capacity == 2 and slot and not renewal
+                                    else {}
+                                )
                                 provider = await session.enter_async_context(
-                                    self.runtime.broker.provider(connection, config, active_id)
+                                    self.runtime.broker.provider(
+                                        connection, config, active_id, **options
+                                    )
+                                )
+                                shared_revision = getattr(provider, "shared_revision", None)
+                                step["session_mode"] = (
+                                    "shared" if shared_revision is not None else "exclusive"
                                 )
                         except TimeoutError as error:
                             raise _SessionTimeoutError() from error
@@ -527,6 +555,8 @@ class FlowProvider:
                             self.shared["prompt_tokens"] += usage.get("prompt_tokens", 0)
                             self.shared["completion_tokens"] += usage.get("completion_tokens", 0)
                     self._validate(method, result, kwargs)
+                    if shared_revision is not None:
+                        self.runtime.broker.touch_shared(active_id, shared_revision)
                     return result
                 except Exception as error:
                     if renewal == 0 and metadata.get("renewable") and classify(error)[0] == "auth":
@@ -755,7 +785,8 @@ class FlowProvider:
                                 run,
                                 worker=worker,
                             )
-                            await self.runtime.broker.health(active_id, "ready")
+                            if step.get("session_mode") != "shared":
+                                await self.runtime.broker.health(active_id, "ready")
                             self.runtime.store.set_state(
                                 f"access:{active_id}:{node.model}:{node.reasoning_effort}",
                                 {"status": "verified", "checked_at": time.time()},

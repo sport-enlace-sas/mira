@@ -239,6 +239,32 @@ async def test_worker_retains_old_pair_and_admits_live_base_drift_as_distinct_jo
     assert current.base_sha == BASE_B and db.review_publication_allowed(current.id)
 
 
+async def test_live_worker_hands_off_changed_base_before_inference(tmp_path, monkeypatch):
+    db = AppDatabase(str(tmp_path / "app.db"))
+    assert enqueue(db)
+    old = db.claim_next_review_job(current_only=True)
+    live = replace(PR, base_sha=BASE_B)
+    provider = SimpleNamespace(get_pr_info=AsyncMock(return_value=live))
+    run = AsyncMock()
+    monkeypatch.setattr(handlers, "run_pr_review", run)
+    policy = ReviewConfig(queue_workers=4, adaptive_audit=True, exact_coverage=True)
+    assert not await server._run_cancellable_review(
+        db, old, provider, "mira", policy=policy, worker=3
+    )
+    run.assert_not_awaited()
+    assert db.review_historical_delivery_allowed(old.id)
+    db.defer_busy_review_job(old.id, to_history=True)
+    assert db.get_review_job(old.id).attempts == 0
+    assert db.get_review_job(old.id).error == "history_handoff"
+    assert db.claim_next_review_job(current_only=True).base_sha == BASE_B
+    archived = db.claim_next_review_job(prefer_history=True)
+    assert archived.id == old.id and archived.base_sha == BASE_A and archived.historical
+    assert not db.review_publication_allowed(archived.id)
+    assert db.claim_next_review_job() is None
+    db.close()
+
+
+@pytest.mark.asyncio
 async def test_frozen_worker_keeps_review_private_when_github_is_unreachable(tmp_path, monkeypatch):
     db = AppDatabase(str(tmp_path / "app.db"))
     assert enqueue(db)
