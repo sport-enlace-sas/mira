@@ -111,6 +111,7 @@ async def detect_overlaps(
     cached: dict[int, PRFingerprint],
     candidates: list[OpenPRRef],
     save_fp: Callable[[PRFingerprint], None] | None = None,
+    raise_on_failure: bool = False,
 ) -> list[OverlapFinding]:
     """Return confirmed overlaps between ``pr_info`` and other open PRs.
 
@@ -174,6 +175,8 @@ async def detect_overlaps(
 
         raw = await for_scenario(llm, "overlap").complete(messages, json_mode=True)
     except Exception as exc:  # noqa: BLE001
+        if raise_on_failure:
+            raise
         logger.warning("Overlap LLM judgment failed, skipping: %s", exc)
         return []
 
@@ -201,3 +204,68 @@ async def detect_overlaps(
 
     findings.sort(key=lambda f: (_KIND_RANK.get(f.kind, 0), f.confidence), reverse=True)
     return findings
+
+
+async def compare_paths(
+    provider,
+    llm,
+    config: MiraConfig,
+    pr_info: PRInfo,
+    current_paths: list[str],
+    bot_name: str | None,
+    *,
+    raise_on_failure: bool = False,
+) -> list[OverlapFinding]:
+    """Compare the exact eligible paths. Never read the moving pull diff on delivery."""
+    from mira.index.store import IndexStore
+
+    store = IndexStore.open(pr_info.owner, pr_info.repo, platform=pr_info.platform)
+    try:
+        symbols: set[str] = set()
+        for path in current_paths:
+            summary = store.get_summary(path)
+            if summary:
+                symbols.update(s.name for s in summary.symbols)
+        current_fp = PRFingerprint(
+            pr_number=pr_info.number,
+            head_sha=pr_info.head_sha,
+            title=pr_info.title,
+            body=pr_info.description,
+            paths=current_paths,
+            symbols=sorted(symbols),
+        )
+        store.upsert_pr_fingerprint(current_fp)
+        cached = {
+            fp.pr_number: fp
+            for fp in store.list_pr_fingerprints()
+            if fp.pr_number != pr_info.number
+        }
+
+        cfg = config.review.overlap
+        candidates = await provider.list_open_prs(
+            pr_info.owner, pr_info.repo, limit=cfg.max_candidates
+        )
+        bot = (bot_name or "").removesuffix("[bot]").lower()
+        candidates = [
+            c
+            for c in candidates
+            if c.number != pr_info.number
+            and not c.draft
+            and c.author.removesuffix("[bot]").lower() != bot
+        ]
+        if not candidates:
+            return []
+
+        return await detect_overlaps(
+            provider=provider,
+            llm=llm,
+            config=config,
+            pr_info=pr_info,
+            current=current_fp,
+            cached=cached,
+            candidates=candidates,
+            save_fp=store.upsert_pr_fingerprint,
+            raise_on_failure=raise_on_failure,
+        )
+    finally:
+        store.close()

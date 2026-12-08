@@ -595,6 +595,7 @@ class AIStore:
             "duration_ms": info.get("duration_ms"),
             "summary_status": info.get("summary_status"),
             "diagram_status": info.get("diagram_status"),
+            **({"overlap_status": info["overlap_status"]} if "overlap_status" in info else {}),
             "publication": info.get("publication")
             or ("github" if info.get("comment_id") else "dashboard"),
             "history": info.get("history", []),
@@ -663,6 +664,13 @@ class AIStore:
                 ),
                 (key, now, json.dumps(outcome)),
             )
+
+    def get_review_checkpoint(self, key: str) -> dict | None:
+        rows = self.rows(
+            "SELECT data FROM ai_review_checkpoints WHERE checkpoint_key=? AND created_at>=?",
+            (key, time.time() - _CHECKPOINT_TTL_SECONDS),
+        )
+        return json.loads(rows[0][0]) if rows else None
 
     def load_review_checkpoints(self, prefix: str) -> dict[str, dict]:
         if not prefix:

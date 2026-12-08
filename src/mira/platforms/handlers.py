@@ -170,6 +170,7 @@ async def run_pr_review(
         trace=trace,
         snapshot_guard=snapshot_guard,
         resume_checkpoints=resume_checkpoints,
+        reuse_previous_heads=not force_full_review,
         installation_id=installation_id,
         historical_delivery_guard=historical_delivery_guard,
         private_delivery_guard=private_delivery_guard,

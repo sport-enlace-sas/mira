@@ -255,16 +255,9 @@ class TestReviewEngine:
         mock_provider.find_bot_comment.return_value = 7
         mock_provider.start_check_run.return_value = 19
         order = []
-        check_finished = asyncio.Event()
 
         def finish_check(*args, **kwargs):
             order.append("check")
-            check_finished.set()
-
-        async def finish_overlap(*args):
-            await asyncio.wait_for(check_finished.wait(), timeout=1)
-            order.append("overlap")
-            return []
 
         mock_provider.finish_check_run.side_effect = finish_check
         mock_provider.update_comment.side_effect = lambda *args: (
@@ -284,7 +277,8 @@ class TestReviewEngine:
             trace=trace,
             installation_id=91,
         )
-        monkeypatch.setattr(engine, "_detect_overlaps_safe", finish_overlap)
+        inline_overlap = AsyncMock(side_effect=AssertionError("Must be queued"))
+        monkeypatch.setattr(engine, "_detect_overlaps_safe", inline_overlap)
         result = await engine.review_pr("https://github.com/test/repo/pull/1")
 
         mock_llm.walkthrough.assert_not_awaited()
@@ -292,8 +286,11 @@ class TestReviewEngine:
         assert mock_provider.finish_check_run.await_count == 1
         assert trace.result["conclusion"] in {"success", "findings"}
         assert trace.result["report_url"].endswith("#issuecomment-7")
-        assert order[:3] == ["check", "overlap", "technical_comment"]
-        job_id, entry = order[3]
+        inline_overlap.assert_not_awaited()
+        assert order[:2] == ["check", "technical_comment"]
+        job_id, entry = order[2]
+        assert entry["overlap_status"] == "pending"
+        assert set(entry["overlap_paths"]) == set(result.reviewed_paths)
         assert job_id == 42 and entry["comment_id"] == 7
         assert entry["pr"]["head_sha"] == "a" * 40
         assert entry["technical_duration_ms"] is not None
@@ -3833,3 +3830,58 @@ async def test_resume_uses_only_pending_batches_despite_new_threads_and_preserve
     assert mock_llm.review.await_count == 5
     assert not fresh.coverage_manifest["pass_batches"][0]["reused"]
     assert not any(g["reused"] for g in fresh.coverage_manifest["groups"])
+
+
+@pytest.mark.asyncio
+async def test_reuse_equal_inputs_across_heads_rechecks_security_and_invalidates_on_context(
+    mock_provider,
+    mock_llm,
+    tmp_path,
+    monkeypatch,
+):
+    from mira.ai.store import AIStore
+    from mira.core.review_snapshot import ChangedPath, ReviewSnapshot
+    from mira.dashboard.db import AppDatabase
+
+    store = AIStore(AppDatabase(str(tmp_path / "mira.db")))
+    monkeypatch.setattr("mira.ai.api.get_store", lambda _: store)
+    path = "src/payments/a.ts"
+    diff = f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n"
+    config = MiraConfig()
+    config.review.exact_coverage = config.review.adaptive_audit = True
+    config.review.walkthrough = config.review.self_critique = config.review.agentic_tools = False
+    config.review.security_pass = True
+    mock_llm.review.return_value = (
+        '{"comments":[],"key_issues":[],"summary":"OK","metadata":{"reviewed_files":1}}'
+    )
+    mock_provider.find_consumer_uses.return_value = []
+    mock_provider.get_file_history.return_value = {}
+
+    async def run(head, job, prompt="Original title", fresh=False, patch=diff):
+        engine = ReviewEngine(
+            config,
+            mock_llm,
+            provider=mock_provider,
+            trace=ReviewTrace(SimpleNamespace(submit=MagicMock()), job, 1, 1),
+            resume_checkpoints=not fresh,
+        )
+        engine.trial_arm = "v3"
+        engine._defer_narrative = True
+        engine._review_snapshot = ReviewSnapshot(patch, (ChangedPath(path),), (), "c" * 40)
+        engine._pr_info = replace(mock_provider.get_pr_info.return_value, head_sha=head * 40)
+        result = await engine._review_diff_internal(patch, pr_title=prompt)
+        assert result.reviewed_paths == [path] and not result.failed_chunks
+        return result.coverage_manifest
+
+    first = await run("a", 11)
+    assert not first["groups"][0]["reused"]
+    other = await run("d", 12)
+    assert other["groups"][0]["reused_from_sha"] == "a" * 40
+    assert other["groups"][0]["reused_from_job"] == 11
+    assert other["groups"][0]["blocks"] == first["groups"][0]["blocks"]
+    assert not other["pass_batches"][0]["reused"]
+    assert mock_llm.review.await_count == 1
+    assert not (await run("e", 13, "Different instructions"))["groups"][0]["reused"]
+    assert not (await run("f", 14, fresh=True))["groups"][0]["reused"]
+    assert not (await run("1", 15, patch=diff.replace("+new", "+different")))["groups"][0]["reused"]
+    assert mock_llm.review.await_count == 4

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
@@ -185,12 +186,15 @@ async def resolve_verified_threads(
     dry_run: bool,
     allow_resolution: bool = True,
     adaptive_audit: bool = False,
+    records: list[BotThreadRecord] | None = None,
+    focused: bool = False,
 ) -> tuple[int, int, list[UnresolvedThread], list[ThreadDecision]]:
     """Verify all historical bot threads and resolve eligible open threads.
 
     Returns (threads_checked, threads_resolved, remaining_unresolved, decisions).
     """
-    records = await provider.get_all_bot_threads(pr_info, bot_name)
+    if records is None:
+        records = await provider.get_all_bot_threads(pr_info, bot_name)
     resolved_before_audit = {record.thread_id for record in records if record.is_resolved}
     threads = [
         UnresolvedThread(
@@ -218,19 +222,34 @@ async def resolve_verified_threads(
 
     ref = pr_info.head_sha if _COMMIT_SHA.fullmatch(pr_info.head_sha) else ""
     verifications = _approved_exact_thread_decisions(pr_info, records) if adaptive_audit else {}
+    if focused:
+        # A closed discussion is historical evidence, not proof of a fix. Keep
+        # it in the evolution report without resubmitting it on every push.
+        threads = [
+            t
+            for t in threads
+            if t.thread_id not in resolved_before_audit or t.thread_id in verifications
+        ]
     file_contents: dict[str, str] = {}
     threads_by_path: dict[str, list[UnresolvedThread]] = {}
     for t in threads:
         if t.thread_id not in verifications and (ref or not adaptive_audit):
             threads_by_path.setdefault(t.path, []).append(t)
-    for path in threads_by_path:
+    readers = asyncio.Semaphore(4)
+
+    async def read_path(path: str) -> None:
+        if focused and all(t.is_outdated or t.line <= 0 for t in threads_by_path[path]):
+            return
         try:
-            file_contents[path] = await provider.get_file_content(
-                pr_info, path, ref or pr_info.head_branch
-            )
+            async with readers:
+                file_contents[path] = await provider.get_file_content(
+                    pr_info, path, ref or pr_info.head_branch
+                )
         except Exception:
             if not adaptive_audit:
                 raise
+
+    await asyncio.gather(*(read_path(path) for path in threads_by_path))
 
     file_groups: list[tuple[str, str, list[UnresolvedThread]]] = []
     for path, path_threads in threads_by_path.items():
@@ -238,7 +257,15 @@ async def resolve_verified_threads(
         if adaptive_audit and not content.strip():
             continue
         lines = content.splitlines()
-        if len(lines) <= _MAX_FULL_FILE_LINES:
+        if focused:
+            # Absent/outdated coordinates cannot establish that a fix is present.
+            anchored = [t for t in path_threads if 0 < t.line <= len(lines) and not t.is_outdated]
+            for i in range(0, len(anchored), 8):
+                group = anchored[i : i + 8]
+                snippet = _extract_sections(lines, group, 18)
+                if len(snippet) <= 32_000:
+                    file_groups.append((path, snippet, group))
+        elif len(lines) <= _MAX_FULL_FILE_LINES:
             file_groups.append((path, _number_lines(content), path_threads))
         else:
             has_unknown_lines = any(t.line <= 0 for t in path_threads)
@@ -248,9 +275,25 @@ async def resolve_verified_threads(
                 snippet = _extract_sections(lines, path_threads, _LARGE_FILE_CONTEXT_LINES)
                 file_groups.append((path, snippet, path_threads))
 
-    if file_groups:
-        prompt_ids = {thread.thread_id for _, _, group in file_groups for thread in group}
-        fresh = await verify_fix_decisions(llm, file_groups)
+    pages: list[list[tuple[str, str, list[UnresolvedThread]]]] = []
+    size = count = 0
+    for item in file_groups:
+        cost = len(item[1]) + len(item[2]) * 400
+        if not pages or (focused and (size + cost > 40_000 or count + len(item[2]) > 16)):
+            pages.append([])
+            size = count = 0
+        pages[-1].append(item)
+        size += cost
+        count += len(item[2])
+    for page in pages:
+        prompt_ids = {thread.thread_id for _, _, group in page for thread in group}
+        try:
+            fresh = await verify_fix_decisions(llm, page)
+        except Exception as exc:
+            if not focused:
+                raise
+            logger.warning("Thread verification page unavailable (%s)", type(exc).__name__)
+            continue
         verifications.update({key: value for key, value in fresh.items() if key in prompt_ids})
     allowed_ids = {thread.thread_id for thread in threads}
     verified_ids = [

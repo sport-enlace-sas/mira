@@ -524,3 +524,75 @@ async def test_one_ready_request_per_pr_phase_alternates_even_after_cancellation
     assert order == ["security", "review"] * 3
     assert not turns._admission and not turns._users and not turns.foreground
     assert turns.owner is None
+
+
+async def test_reachability_critic_holds_speculation_but_preserves_security_and_proven():
+    from dataclasses import replace
+    from unittest.mock import AsyncMock
+
+    from mira.core.passes import self_critique
+    from mira.models import ReviewComment, Severity
+
+    model = AsyncMock()
+    model.complete_with_tools.return_value = '{"verdicts":[{"index":0,"evidence":"plausible","reason":"missing caller"},{"index":1,"evidence":"proven","reason":"direct evidence"},{"index":2,"evidence":"plausible","reason":"security"}]}'
+    draft = ReviewComment("a.ts", 1, None, Severity.WARNING, "logic", "claim", "why", 0.95)
+    proven = replace(draft, line=2)
+    security = replace(draft, line=3, source_pass="security")
+    held = []
+    audit = []
+    result = await self_critique(
+        model,
+        [draft, proven, security],
+        indexing_llm=model,
+        strict=True,
+        audit_verdicts=True,
+        held_back=held,
+        audit=audit,
+    )
+    assert result == [proven, security] and held == [draft]
+    assert len(audit) == 3
+
+
+async def test_finding_context_follows_wrapper_at_frozen_head_without_following_reply_urls():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from mira.core.finding_context import finding_context
+    from mira.models import PRInfo
+
+    pr = PRInfo("", "", "main", "dev", "url", 1, "org", "repo", head_sha="a" * 40)
+
+    async def lookup(owner, repo, sha, package, names):
+        assert (owner, repo, sha, package) == ("org", "repo", "a" * 40, "")
+        if "useData" in names:
+            return [
+                {
+                    "path": "ui/payment-cashier.tsx",
+                    "symbol": "useData",
+                    "kind": "consumer",
+                    "line": 20,
+                    "excerpt": "20: useData(currency)",
+                }
+            ]
+        assert "PaymentCashier" in names
+        return [
+            {
+                "path": "ui/wallet.tsx",
+                "symbol": "PaymentCashier",
+                "kind": "consumer",
+                "line": 12,
+                "excerpt": "12: <PaymentCashier key={currency} />",
+            }
+        ]
+
+    provider = SimpleNamespace(
+        find_consumer_uses=lookup,
+        get_file_content=AsyncMock(),
+        get_repo_tree=AsyncMock(return_value=["a/item.ts", "b/item.ts"]),
+    )
+    refs, status = await finding_context(
+        provider, pr, pr.head_sha, ["ui/use-data.ts"], "useData", reply="item.ts:4 and ../../.env:1"
+    )
+    assert status == "searched" and len(refs) == 2
+    assert refs[-1].path == "ui/wallet.tsx" and refs[-1].sha == pr.head_sha
+    provider.get_file_content.assert_not_awaited()

@@ -528,12 +528,15 @@ def managed_runtime(args, shared_database: str | None):
             return
 
         @asynccontextmanager
-        async def provider(self, connection, config, credential_id=None):
+        async def provider(self, connection, config, credential_id=None, *, parallel_slot=None):
             from mira.ai.runtime import classify
 
             await self.store.yield_to_claimable()
             try:
-                async with super().provider(connection, config, credential_id) as provider:
+                options = {"parallel_slot": parallel_slot} if parallel_slot is not None else {}
+                async with super().provider(
+                    connection, config, credential_id, **options
+                ) as provider:
                     yield provider
             except Exception as error:
                 if classify(error)[0] == "quota":
@@ -821,6 +824,7 @@ async def replay(args, cohort: dict, shared_database: str | None, work: Path) ->
     elif args.version == "candidate":
         raise ValueError("Candidate source does not expose adaptive audit")
     runtime, shared_store = managed_runtime(args, shared_database)
+    runtime.codex_parallel_requests = getattr(config.review, "codex_parallel_requests", 1)
     snapshot = runtime.snapshot()
     required = {"review", "indexing", "security", "walkthrough"}
     if not required.issubset(snapshot):

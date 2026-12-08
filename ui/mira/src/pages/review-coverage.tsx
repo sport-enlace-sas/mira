@@ -34,6 +34,10 @@ interface ReviewMeasurement {
 }
 
 interface CoverageGroup extends ReviewMeasurement {
+  reused?: boolean
+  reused_from_sha?: string
+  reused_from_job?: number
+  input_digest?: string
   id?: string | number
   flow?: string
   label?: string
@@ -90,6 +94,11 @@ interface CoverageManifest {
   groups: CoverageGroup[]
   related_context: RelatedReference[]
   verification_pending?: boolean
+  finding_verification?: {
+    status: string
+    sources: RelatedReference[]
+    verdicts: { stage: string; path: string; line: number; reason: string; evidence?: string }[]
+  } | null
   findings?: { path: string; line: number; severity: string; title: string; body: string }[]
   related_pending?: number
   metrics: ReviewMeasurement | null
@@ -186,6 +195,13 @@ export function ReviewCoveragePage() {
                 {manifest.groups.map((group, index) => (
                   <li key={group.id ?? index} className="flex flex-wrap gap-x-3 gap-y-1 py-1.5">
                     <span className="font-medium">{group.label || group.name || group.flow || group.id}</span>
+                    {group.reused && (
+                      <span className="break-all text-muted-foreground" title={group.input_digest}>
+                        {group.reused_from_sha
+                          ? `Reutilizado de ${group.reused_from_sha.slice(0, 10)} · Trabajo ${group.reused_from_job}`
+                          : "Reanudado en este SHA"}
+                      </span>
+                    )}
                     <span className="text-muted-foreground">Lote {index + 1}</span>
                     {group.status === "reviewed" && <span>Revisado</span>}
                     {group.status === "failed" && <span>Fallido</span>}
@@ -232,6 +248,26 @@ export function ReviewCoveragePage() {
                         </ul>
                       </details>
                     )}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
+          {!!manifest.finding_verification?.verdicts?.length && (
+            <details className="rounded-lg border bg-card p-3">
+              <summary className="cursor-pointer font-medium">
+                Verificación de hallazgos ({manifest.finding_verification.verdicts.length})
+              </summary>
+              <p className="my-2 text-sm text-muted-foreground">
+                {manifest.finding_verification.sources.length} referencias específicas del cambio.
+                {manifest.finding_verification.status === "partial" && " Búsqueda incompleta."}
+              </p>
+              <ul className="divide-y text-sm">
+                {manifest.finding_verification.verdicts.map((item, index) => (
+                  <li className="space-y-1 break-words py-2" key={index}>
+                    <strong>{item.stage === "self_critique_verified" ? "Conservado" : "Retenido"}</strong>
+                    <span className="ml-2 break-all">{item.path}:{item.line}</span>
+                    <p>{item.reason}</p>
                   </li>
                 ))}
               </ul>

@@ -604,6 +604,22 @@ function ThreadEvidence({ rule }: { rule: OrgLearnedRuleModel }) {
       </div>
       <p className="text-sm">{evidence.reason}</p>
       {evidence.fix_reason && <p className="text-sm text-muted-foreground">{evidence.fix_reason}</p>}
+      {evidence.context_status && (
+        <details className="rounded-md border p-3 text-sm">
+          <summary className="cursor-pointer font-medium">
+            Evidencia adicional del SHA original ({evidence.context_sources?.length ?? 0})
+          </summary>
+          {evidence.context_status === "partial" && <p>La búsqueda quedó incompleta.</p>}
+          {!evidence.context_sources?.length && <p>Sin referencias adicionales verificables.</p>}
+          <ul className="divide-y">
+            {evidence.context_sources?.map((item) => (
+              <li key={`${item.sha}/${item.path}/${item.line}`} className="break-all py-1">
+                {item.path}:{item.line} · {item.sha.slice(0, 10)}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       <dl className="grid gap-3 sm:grid-cols-2">
         <Meta label="SHA del hallazgo" value={evidence.sha || "No disponible"} />
         {evidence.reply_sha && <Meta label="SHA de la respuesta" value={evidence.reply_sha} />}
