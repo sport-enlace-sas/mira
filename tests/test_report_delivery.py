@@ -432,40 +432,70 @@ async def test_private_historical_delivery_uses_job_pair_and_honors_manual_cance
 
 
 @pytest.mark.asyncio
-async def test_v3_report_pages_resume_without_replacing_the_summary(tmp_path):
+@pytest.mark.parametrize("arm", ["v3", "v1", ""])
+async def test_large_report_pages_resume_without_replacing_the_summary(tmp_path, monkeypatch, arm):
     store, _, payload, _ = _setup(tmp_path)
+    monkeypatch.setattr(report_delivery, "_RETRY_SECONDS", (0, 0))
+    monkeypatch.setattr(
+        report_delivery,
+        "_flow_evidence",
+        lambda _, pending: {f["id"]: [{"lines": ["+changed()"]}] for f in pending},
+    )
     payload.update(
-        trial_arm="v3",
+        trial_arm=arm,
         comment_id=None,
-        flows=[{"id": str(i), "status": "pending", "examples": []} for i in range(6)],
+        flows=[{"id": str(i), "status": "pending", "examples": []} for i in range(10)],
     )
     store.enqueue_review_report(42, payload)
+
+    def page(number, ids):
+        return json.dumps(
+            {
+                "summary": str(number),
+                "sequence_diagram": "graph LR\nA --> B\n",
+                "flow_diagrams": [
+                    {"id": str(i), "cases": [], "reason": "Only metadata"} for i in ids
+                ],
+            }
+        )
+
     llm = SimpleNamespace(
         complete_with_tools=AsyncMock(
             side_effect=[
-                json.dumps(
-                    {
-                        "summary": str(page),
-                        "sequence_diagram": "graph LR\nA --> B\n",
-                        "flow_diagrams": [
-                            {"id": str(i), "cases": [], "reason": "Only metadata"} for i in ids
-                        ],
-                    }
-                )
-                for page, ids in [(1, range(4)), (2, range(4, 6))]
+                page(1, range(4)),
+                TimeoutError(),
+                page(2, range(4, 8)),
+                page(3, range(8, 10)),
             ]
         )
     )
-    await attempt_report_delivery(store, *store.claim_review_report(), None, llm)
-    second = store.claim_review_report()
-    assert second[2]["history"][0]["outcome"] == "next_flow_page"
-    assert second[2]["failures"] == 0
-    await attempt_report_delivery(store, *second, None, llm)
-    detail = store.review_report_detail(42)
-    assert detail["summary"] == "1"
+    for failures in (0, 0, 1, 0):
+        claim = store.claim_review_report()
+        assert claim[2].get("failures", 0) == failures
+        assert claim[2]["trial_arm"] == arm
+        await attempt_report_delivery(store, *claim, None, llm)
+    assert store.claim_review_report() is None
+    assert store.review_report_detail(42)["summary"] == "1"
     report = store.review_report_summaries([42])[42]
     assert report["status"] == "completed"
-    assert report["history"][-1]["flows_requested"] == ["4", "5"]
+    assert [h["outcome"] for h in report["history"]] == [
+        "next_flow_page",
+        "TimeoutError",
+        "next_flow_page",
+        "saved_to_dashboard",
+    ]
+    assert [h["flows_requested"] for h in report["history"]] == [
+        ["0", "1", "2", "3"],
+        ["4", "5", "6", "7"],
+        ["4", "5", "6", "7"],
+        ["8", "9"],
+    ]
+    calls = llm.complete_with_tools.await_args_list
+    assert len(calls) == 4
+    assert all(c.kwargs["tools"] == [report_delivery._COMPACT_TOOL] for c in calls)
+    assert "Summarize the flow." in str(calls[0].args)
+    assert "Summarize the flow." not in str(calls[-1].args)
+    assert "Leave sequence_diagram null" in str(calls[-1].args)
 
 
 @pytest.mark.asyncio

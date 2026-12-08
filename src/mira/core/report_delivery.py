@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _MAX_ATTEMPTS = 3
+_FLOWS_PER_PAGE = 4
 _RETRY_SECONDS = (30, 120)
 _REPORT_TIMEOUT_SECONDS = 300
 
@@ -69,7 +70,7 @@ _FLOW_REPORT_TOOL["function"]["parameters"]["properties"]["flow_diagrams"] = {
 
 
 # This delayed path never consumes per-file descriptions, ratings or effort.
-# Do not change the wire schema of inline walkthroughs or already queued work.
+# Inline walkthroughs and small non-compact deliveries retain their schema.
 _COMPACT_TOOL = deepcopy(_FLOW_REPORT_TOOL)
 _params = _COMPACT_TOOL["function"]["parameters"]
 _params["properties"] = {
@@ -194,12 +195,22 @@ async def _generate_report(llm: LLMProviderProtocol, report: dict, pending: list
         "representative paths: " + json.dumps(expected, ensure_ascii=False)
     )
     evidence = await asyncio.to_thread(_flow_evidence, report.get("patch_archive", ""), pending)
-    if not report.get("diagram_requested", True):
+    messages = report["messages"]
+    need_diagram = report.get("diagram_requested", True) and not (compact and report.get("diagram"))
+    if compact:
+        instruction += " Only return summary, sequence_diagram and the requested flow_diagrams."
+        # A completed page already established the global summary. Reuse it
+        # with the next page's evidence instead of resending the entire PR.
+        if report.get("summary") and pending and all(f["id"] in evidence for f in pending):
+            messages = compact_messages(
+                report["pr"]["title"], [{"summary": report["summary"]}], bool(need_diagram)
+            )
+    if not need_diagram:
         instruction = instruction.replace(
             "Keep the technical file/interaction diagram in sequence_diagram.",
             "Leave sequence_diagram null.",
         )
-    messages = [*report["messages"], {"role": "user", "content": instruction}]
+    messages = [*messages, {"role": "user", "content": instruction}]
     if evidence:
         messages.append(
             {
@@ -349,10 +360,13 @@ async def attempt_report_delivery(
         await cancel_delivery()
         return
 
-    v3 = report.get("trial_arm") == "v3"
+    large = len(flows) > _FLOWS_PER_PAGE
+    paged = large or report.get("trial_arm") == "v3"
+    if large:
+        report["compact_report"] = True
     requested_flows = _pending_flows(flows)
-    if v3:
-        requested_flows = requested_flows[:4]
+    if paged:
+        requested_flows = requested_flows[:_FLOWS_PER_PAGE]
     needs_generation = (
         not report.get("summary")
         or diagram_requested
@@ -366,18 +380,18 @@ async def attempt_report_delivery(
             generation = _generate_report(llm, report, requested_flows)
             # Managed nodes already have independent session and inference
             # deadlines. A five-minute outer timer used to cancel both in queue.
-            if v3 and isinstance(llm, FlowProvider):
+            if paged and isinstance(llm, FlowProvider):
                 raw = await generation
             else:
                 raw = await asyncio.wait_for(generation, _REPORT_TIMEOUT_SECONDS)
             narrative = parse_walkthrough_response(raw)
             summary = " ".join(narrative.summary.split())[:700]
-            if not v3 or not report.get("summary"):
+            if not paged or not report.get("summary"):
                 report["summary"] = summary or report.get("summary", "")
             if (
                 diagram_requested
                 and narrative.sequence_diagram
-                and not (v3 and report.get("diagram"))
+                and not (paged and report.get("diagram"))
             ):
                 diagram = harden_mermaid(narrative.sequence_diagram)
                 # Keep room for the summary and the audited comment scaffolding.
@@ -404,13 +418,19 @@ async def attempt_report_delivery(
     # Page large narratives and reset the retry budget only when the entire
     # requested page succeeded. A single faulty flow cannot loop indefinitely.
     page_done = (
-        v3
+        paged
         and reason == "missing_flow_diagrams"
         and bool(requested_flows)
         and not _pending_flows(requested_flows)
     )
-    failures = int(report.get("failures", 0)) + 1 if v3 else attempt
-    if v3 and reason and not page_done and failures >= _MAX_ATTEMPTS and not report.get("summary"):
+    failures = int(report.get("failures", 0)) + 1 if paged else attempt
+    if (
+        paged
+        and reason
+        and not page_done
+        and failures >= _MAX_ATTEMPTS
+        and not report.get("summary")
+    ):
         counts = report.get("technical_counts") or {}
         if counts:
             report["summary"] = (
@@ -494,7 +514,7 @@ async def attempt_report_delivery(
                 retrying = False
         report["publication"] = "github" if delivered else "failed"
 
-    if v3:
+    if paged:
         report["failures"] = 0 if page_done else failures
         if page_done:
             reason = "next_flow_page"
@@ -579,7 +599,8 @@ async def _consume_reports(store: AIStore, app_auth: GitHubAppAuth) -> None:
                     live_trial=report.get("trial_arm"),
                     adaptive_audit=True,
                     background=True,
-                    compact_report=bool(report.get("compact_report")),
+                    compact_report=bool(report.get("compact_report"))
+                    or len(report.get("flows") or []) > _FLOWS_PER_PAGE,
                     pr_key=f"{report['pr']['owner']}/{report['pr']['repo']}#{report['pr']['number']}",
                     audit_trace=meter,
                 )
