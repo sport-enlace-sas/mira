@@ -553,6 +553,48 @@ async def test_reachability_critic_holds_speculation_but_preserves_security_and_
     assert len(audit) == 3
 
 
+async def test_critic_requires_caller_only_for_application_specific_claims():
+    from unittest.mock import AsyncMock
+
+    from mira.core.passes import self_critique
+    from mira.llm.tool_schemas import SUBMIT_CRITIQUE_TOOL
+    from mira.models import ReviewComment, Severity
+
+    baseline = json.dumps(SUBMIT_CRITIQUE_TOOL)
+    model = AsyncMock()
+    cases = [
+        ("caller", 0.95, "plausible"),
+        ("public_contract", 0.95, "plausible"),
+        ("local", 0.95, "plausible"),
+        ("public_contract", 0.45, "plausible"),
+        ("local", 0.95, "unsupported"),
+    ]
+    verdicts = [
+        {"index": i, "basis": basis, "evidence": grade, "reason": "evidence"}
+        for i, (basis, _, grade) in enumerate(cases)
+    ]
+    model.complete_with_tools.return_value = json.dumps({"verdicts": verdicts})
+    drafts = [
+        ReviewComment("main.ts", i + 1, None, Severity.WARNING, "bug", "claim", "why", score)
+        for i, (_, score, _) in enumerate(cases)
+    ]
+    held, audit = [], []
+    kept = await self_critique(
+        model,
+        drafts,
+        indexing_llm=model,
+        strict=True,
+        audit_verdicts=True,
+        audit=audit,
+        held_back=held,
+    )
+    assert kept == drafts[1:3] and held == [drafts[0], drafts[3]]
+    assert [row["basis"] for row in audit] == [case[0] for case in cases]
+    schema = model.complete_with_tools.await_args.kwargs["tools"][0]["function"]["parameters"]
+    assert "basis" in schema["properties"]["verdicts"]["items"]["required"]
+    assert json.dumps(SUBMIT_CRITIQUE_TOOL) == baseline
+
+
 async def test_finding_context_follows_wrapper_at_frozen_head_without_following_reply_urls():
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -596,3 +638,56 @@ async def test_finding_context_follows_wrapper_at_frozen_head_without_following_
     assert status == "searched" and len(refs) == 2
     assert refs[-1].path == "ui/wallet.tsx" and refs[-1].sha == pr.head_sha
     provider.get_file_content.assert_not_awaited()
+
+
+def test_jsx_consumer_preserves_keys_from_distinct_mounts():
+    import re
+
+    from mira.core.symbol_consumers import _calls_in_file
+
+    source = (
+        "import { PaymentCashier } from './payment-cashier';\n"
+        "const component = PaymentCashier;\n"
+        "<PaymentCashier\n key={depositCurrency}\n operation='deposit'\n />\n"
+        + "\n" * 15
+        + "<PaymentCashier\n key={withdrawCurrency}\n operation='withdraw'\n />\n"
+    )
+    matches = list(_calls_in_file(source, "wallet.tsx", re.compile("(PaymentCashier)"), ""))
+    assert len(matches) == 1
+    symbol, _, line, excerpt = matches[0]
+    assert symbol == "PaymentCashier" and line == 3
+    assert "key={depositCurrency}" in excerpt and "key={withdrawCurrency}" in excerpt
+    assert "operation='withdraw'" in excerpt
+
+
+@pytest.mark.asyncio
+async def test_finding_context_reserves_parent_for_the_changed_hook():
+    from types import SimpleNamespace
+
+    from mira.core.finding_context import finding_context
+    from mira.models import PRInfo
+
+    pr = PRInfo("", "", "main", "dev", "url", 1, "org", "repo", head_sha="a" * 40)
+    lookups = []
+
+    async def lookup(owner, repo, sha, package, names):
+        lookups.append(names)
+        if "usePaymentData" in names:
+            path, symbol = "cashier/payment-cashier.tsx", "usePaymentData"
+        else:
+            assert "PaymentCashier" in names
+            path, symbol = "wallet/cartera.tsx", "PaymentCashier"
+        return [
+            {"path": path, "symbol": symbol, "kind": "consumer", "line": 1, "excerpt": "1: caller"}
+        ]
+
+    refs, status = await finding_context(
+        SimpleNamespace(find_consumer_uses=lookup),
+        pr,
+        pr.head_sha,
+        ["cashier/use-payment-data.ts", "api/route.ts"],
+        "keepPreviousData, httpStatus, placeholderData, usePreloadPayments and unrelatedCode",
+        symbols=["route", "usePaymentData", "POST"],
+    )
+    assert status == "searched" and [r.symbol for r in refs] == ["usePaymentData", "PaymentCashier"]
+    assert set(lookups[0]) == {"usePaymentData", "UsePaymentData", "usePreloadPayments"}

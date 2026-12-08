@@ -219,6 +219,7 @@ def _calls_in_file(source: str, path: str, symbols: re.Pattern, package: str):
         + r")(?![\w$])(?:\?\.|\.)([\w$]+)\s*\("
     )
     site = {}
+    jsx_sites: dict[str, list[int]] = {}
     domain_path = int(bool(re.search(r"(?:usecase|/jobs/|/handlers/|/consumers/)", path, re.I)))
     importance = int(
         bool(
@@ -237,6 +238,19 @@ def _calls_in_file(source: str, path: str, symbols: re.Pattern, package: str):
             (bindings[m[1]], 2 if re.match(r"\s*\(", line[m.end() :]) else 1, idx)
             for m in word.finditer(line)
         ]
+        if path.endswith((".tsx", ".jsx")) and "<" in line:
+            for match in word.finditer(line):
+                if (
+                    match.start()
+                    and line[match.start() - 1] == "<"
+                    and match[1][0].isupper()
+                    and (not line[match.end() :] or line[match.end()] in " />\t")
+                ):
+                    symbol = bindings[match[1]]
+                    sites = jsx_sites.setdefault(symbol, [])
+                    if len(sites) < 3:
+                        sites.append(idx)
+                    occurrences.append((symbol, 3, idx))
         for m in called.finditer(line):
             occurrences.append((call_names[m[1]], 4, anchors.get(m[1], idx)))
         for symbol, strength, anchor in occurrences:
@@ -255,5 +269,13 @@ def _calls_in_file(source: str, path: str, symbols: re.Pattern, package: str):
                 for i in range(max(0, center - 1), min(len(lines), center + 4))
             }
         )
+        if strength == 3 and symbol in jsx_sites:
+            # A parent can mount the same component in several modes. Include
+            # the keys and props of each opening, not just the first mode.
+            window = sorted(
+                {i for start in jsx_sites[symbol] for i in range(start, min(len(lines), start + 6))}
+            )
         excerpt = "\n".join(f"{i + 1}: {lines[i][:400]}" for i in window)
+        if strength == 3:
+            excerpt = excerpt[:1800]
         yield symbol, (strength, domain_path, importance), idx + 1, excerpt
