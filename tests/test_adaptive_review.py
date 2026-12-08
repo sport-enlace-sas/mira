@@ -553,6 +553,48 @@ async def test_reachability_critic_holds_speculation_but_preserves_security_and_
     assert len(audit) == 3
 
 
+async def test_critic_requires_caller_only_for_application_specific_claims():
+    from unittest.mock import AsyncMock
+
+    from mira.core.passes import self_critique
+    from mira.llm.tool_schemas import SUBMIT_CRITIQUE_TOOL
+    from mira.models import ReviewComment, Severity
+
+    baseline = json.dumps(SUBMIT_CRITIQUE_TOOL)
+    model = AsyncMock()
+    cases = [
+        ("caller", 0.95, "plausible"),
+        ("public_contract", 0.95, "plausible"),
+        ("local", 0.95, "plausible"),
+        ("public_contract", 0.45, "plausible"),
+        ("local", 0.95, "unsupported"),
+    ]
+    verdicts = [
+        {"index": i, "basis": basis, "evidence": grade, "reason": "evidence"}
+        for i, (basis, _, grade) in enumerate(cases)
+    ]
+    model.complete_with_tools.return_value = json.dumps({"verdicts": verdicts})
+    drafts = [
+        ReviewComment("main.ts", i + 1, None, Severity.WARNING, "bug", "claim", "why", score)
+        for i, (_, score, _) in enumerate(cases)
+    ]
+    held, audit = [], []
+    kept = await self_critique(
+        model,
+        drafts,
+        indexing_llm=model,
+        strict=True,
+        audit_verdicts=True,
+        audit=audit,
+        held_back=held,
+    )
+    assert kept == drafts[1:3] and held == [drafts[0], drafts[3]]
+    assert [row["basis"] for row in audit] == [case[0] for case in cases]
+    schema = model.complete_with_tools.await_args.kwargs["tools"][0]["function"]["parameters"]
+    assert "basis" in schema["properties"]["verdicts"]["items"]["required"]
+    assert json.dumps(SUBMIT_CRITIQUE_TOOL) == baseline
+
+
 async def test_finding_context_follows_wrapper_at_frozen_head_without_following_reply_urls():
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
