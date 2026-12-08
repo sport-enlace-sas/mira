@@ -248,9 +248,12 @@ class TestReviewEngine:
         mock_provider.post_review.assert_called_once()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("arm", ["v3", "v1", ""])
     async def test_adaptive_review_finishes_check_before_narrative_is_enqueued(
-        self, mock_llm, mock_provider, monkeypatch
+        self, mock_llm, mock_provider, monkeypatch, arm, sample_diff_text
     ):
+        from mira.core.review_snapshot import ChangedPath, ReviewSnapshot
+
         monkeypatch.setattr(engine_mod, "_load_review_lineage", lambda _info, **kwargs: ("", False))
         mock_provider.find_bot_comment.return_value = 7
         mock_provider.start_check_run.return_value = 19
@@ -269,7 +272,21 @@ class TestReviewEngine:
         )
         trace = ReviewTrace(SimpleNamespace(submit=MagicMock(), store=store), 42, 1, 1)
         config = MiraConfig()
-        config.review.adaptive_audit = True
+        config.review.adaptive_audit = arm == "v3"
+        config.review.exact_coverage = arm != "v3"
+        config.review.agentic_tools = False
+        mock_provider.get_file_content.return_value = ""
+        mock_provider.find_consumer_uses.return_value = []
+        mock_provider.get_repo_tree.return_value = []
+        mock_llm.review.return_value = (
+            '{"comments":[],"key_issues":[],"summary":"OK","metadata":{"reviewed_files":1}}'
+        )
+        mock_provider.get_review_snapshot.return_value = ReviewSnapshot(
+            sample_diff_text,
+            tuple(ChangedPath(f.path) for f in parse_diff(sample_diff_text).files),
+            (),
+            "c" * 40,
+        )
         engine = ReviewEngine(
             config=config,
             llm=mock_llm,
@@ -277,6 +294,7 @@ class TestReviewEngine:
             trace=trace,
             installation_id=91,
         )
+        engine.trial_arm = arm
         inline_overlap = AsyncMock(side_effect=AssertionError("Must be queued"))
         monkeypatch.setattr(engine, "_detect_overlaps_safe", inline_overlap)
         result = await engine.review_pr("https://github.com/test/repo/pull/1")
