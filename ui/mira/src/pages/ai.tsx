@@ -37,6 +37,7 @@ import { useDocumentTitle } from "@/lib/hooks"
 
 import { connectionState, effortNames, efforts, friendlyError, providerNames, selectClass, statusLabel } from "./ai-display"
 import { FlowEditor } from "./ai-flow-editor"
+import { SessionUsagePanel } from "./ai-session-usage"
 
 function Label({
   children,
@@ -340,6 +341,9 @@ function SessionCard({
           </Badge>
         </summary>
         <div className="space-y-4 border-t bg-background/40 p-4 sm:p-5">
+          {expanded && ["claude-cli", "codex-cli"].includes(connection.provider) && (
+            <SessionUsagePanel connectionId={connection.id} credentialId={session.id} />
+          )}
           <dl className="grid grid-cols-2 gap-3 rounded-lg border bg-muted/20 p-3 text-xs sm:grid-cols-3">
             <div>
               <dt className="text-muted-foreground">Guardada</dt>

@@ -10,6 +10,18 @@ export type Credential = {
   checked_at: number | null
   expires_at?: number | null
 }
+export type SessionUsage = {
+  email: string | null
+  weekly: { remaining_percent: number; resets_at: number | null } | null
+  checked_at: number | null
+  status: "ready" | "partial" | "api_key" | "unavailable" | "busy"
+  mira_tokens: {
+    input: number | null
+    output: number | null
+    attempts: number
+    reported: number
+  }
+}
 export type Connection = {
   id: string
   name: string
@@ -136,6 +148,10 @@ export const aiApi = {
       kind,
       secret,
     }),
+  sessionUsage: (connection: string, credential: string) =>
+    fetchJson<SessionUsage>(
+      `/api/ai/connections/${connection}/credentials/${credential}/usage`
+    ),
   activateCredential: (connection: string, credential: string) =>
     postJson(
       `/api/ai/connections/${connection}/credentials/${credential}/activate`,
