@@ -2052,3 +2052,222 @@ async def test_internal_queue_can_outlast_the_node_without_starting_fallback(sto
     assert step["turn_wait_ms"] >= 1000
     assert step["session_wait_ms"] == step["turn_wait_ms"] + step["credential_wait_ms"]
     assert not turns._admission
+
+
+def test_claude_account_usage_uses_saved_session_without_a_model_turn(store, tmp_path, monkeypatch):
+    cid, active = connection(store)
+    candidate = Vault(store).stage(
+        cid,
+        "session",
+        {
+            "claudeAiOauth": {
+                "accessToken": "old-access",
+                "refreshToken": "old-refresh",
+                "expiresAt": 1,
+            }
+        },
+        1,
+    )
+    fake = tmp_path / "claude"
+    fake.write_text(
+        """#!/usr/bin/env python3
+import json, os, pathlib, sys
+from datetime import datetime, timedelta, timezone
+path = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"]) / ".credentials.json"
+auth = json.loads(path.read_text())
+assert auth["claudeAiOauth"]["accessToken"] == "old-access"
+assert "CLAUDE_CODE_OAUTH_TOKEN" not in os.environ
+assert "stream-json" in sys.argv and "dontAsk" in sys.argv
+for line in sys.stdin:
+    msg = json.loads(line)
+    assert msg["type"] == "control_request"
+    request = msg["request"]
+    if request["subtype"] == "initialize":
+        result = {"account": {"email": "candidate@example.org", "private": "internal-only"}}
+    else:
+        assert request == {"subtype": "get_usage", "skip_behaviors": True}
+        auth["claudeAiOauth"].update(accessToken="renewed-access", refreshToken="renewed-refresh")
+        path.write_text(json.dumps(auth))
+        reset = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+        result = {"rate_limits_available": True, "rate_limits": {
+            "five_hour": {"utilization": 99}, "seven_day": {"utilization": 24.5, "resets_at": reset}}}
+    print(json.dumps({"type":"control_response","response":{
+        "subtype":"success","request_id":msg["request_id"],"response":result}}), flush=True)
+"""
+    )
+    fake.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "ambient")
+    with api_client(store, SimpleNamespace(id=2, is_admin=False)) as client:
+        path = f"/api/ai/connections/{cid}/credentials/{candidate}/usage"
+        assert client.get(path).status_code == 403
+        store.grant(2, ["ai.view"], 1)
+        other_cid, _ = connection(store)
+        assert client.get(path.replace(cid, other_cid)).status_code == 400
+        response = client.get(path)
+        assert response.status_code == 200 and "no-store" in response.headers["cache-control"]
+        result = response.json()
+        assert result["email"] == "candidate@example.org" and result["status"] == "ready"
+        assert result["weekly"]["remaining_percent"] == 75.5
+        assert result["weekly"]["resets_at"] > time.time()
+        assert all(
+            word not in response.text
+            for word in ("refreshToken", "old-access", "renewed-", "internal-only")
+        )
+        fake.unlink()
+        assert client.get(path).json()["checked_at"] == result["checked_at"]
+    assert (
+        Vault(store).read(candidate)[0]["auth"]["claudeAiOauth"]["refreshToken"]
+        == "renewed-refresh"
+    )
+    assert store.connection(cid)["active_credential"] == active
+    assert store.credential_metadata(candidate)["status"] == "pending"
+    store.delete_credential(cid, candidate, 1)
+    assert store.state(f"account-usage:{candidate}") is None
+
+
+async def test_codex_account_usage_selects_weekly_bucket_and_never_renews_a_shared_session(
+    store, tmp_path, monkeypatch
+):
+    from mira.ai.session_usage import session_usage
+
+    cid, key = connection(store, "codex-cli")
+    expiry = base64.urlsafe_b64encode(json.dumps({"exp": time.time() + 7200}).encode()).decode()
+    candidate = Vault(store).stage(
+        cid,
+        "session",
+        {
+            "tokens": {
+                "access_token": f"a.{expiry}.c",
+                "account_id": "workspace",
+                "refresh_token": "private-refresh",
+            }
+        },
+        1,
+    )
+    fake = tmp_path / "codex"
+    fake.write_text(
+        """#!/usr/bin/env python3
+import json, os, pathlib, sys, time
+assert sys.argv[1:] == ["app-server"]
+auth = json.loads((pathlib.Path(os.environ["CODEX_HOME"]) / "auth.json").read_text())
+assert auth["tokens"]["refresh_token"] == "" and "OPENAI_API_KEY" not in os.environ
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg["method"] == "initialized":
+        continue
+    if msg["method"] == "initialize":
+        result = {}
+    elif msg["method"] == "account/read":
+        assert msg["params"]["refreshToken"] is False
+        result = {"account": {"type": "chatgpt", "email": "codex@example.org"}}
+    else:
+        assert msg["method"] == "account/rateLimits/read"
+        result = {"accountId":"workspace", "rateLimits":{"secondary":{"usedPercent":1,"windowDurationMins":10080}},
+                  "rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":int(time.time()+3600)},
+                  "secondary":{"usedPercent":25,"windowDurationMins":300}}}}
+    print(json.dumps({"id":msg["id"],"result":result}), flush=True)
+"""
+    )
+    fake.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("OPENAI_API_KEY", "ambient")
+    before = Vault(store).read(candidate)
+    async with store.session_lock(candidate, shared=True):
+        result = await session_usage(store, cid, candidate)
+    assert result["email"] == "codex@example.org" and result["weekly"]["remaining_percent"] == 0
+    assert Vault(store).read(candidate) == before
+    assert (await session_usage(store, cid, key))["status"] == "api_key"
+
+
+@pytest.fixture(params=["sqlite", "postgres"])
+def usage_store(request, store, tmp_path):
+    if request.param == "sqlite":
+        yield store
+        return
+    url = os.getenv("MIRA_TEST_POSTGRES_URL")
+    if not url:
+        pytest.skip("Set MIRA_TEST_POSTGRES_URL to a disposable PostgreSQL database")
+    from uuid import uuid4
+
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    schema = "usage_" + uuid4().hex
+    with psycopg.connect(url, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        try:
+            scoped = make_conninfo(url, options=f"-csearch_path={schema}")
+            yield AIStore(SimpleNamespace(_backend="postgres", _url=scoped), tmp_path / schema)
+        finally:
+            admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+def test_session_usage_counts_only_measured_real_steps_in_seven_days(usage_store):
+    from mira.ai.session_usage import WEEK_MINUTES, _fresh, _weekly
+
+    store = usage_store
+    cid, credential = connection(store)
+    now = time.time()
+    week = WEEK_MINUTES * 60
+    step = {
+        "credential_id": credential,
+        "result": "success",
+        "usage": {"prompt_tokens": 30, "completion_tokens": 4, "cached_input_tokens": 10},
+    }
+    run = {"created_at": now - 1, "mode": "real", "steps": [step]}
+    store.save_runs(
+        [
+            {
+                **run,
+                "id": "usage-real",
+                "steps": [
+                    step,
+                    {**step, "result": "failed", "usage": {}},
+                    {**step, "result": "cancelled", "usage": {"prompt_tokens": 2}},
+                    {**step, "credential_id": "other"},
+                    {**step, "result": "skipped"},
+                ],
+            },
+            {**run, "id": "usage-simulation", "mode": "simulation"},
+            {**run, "id": "usage-old", "created_at": now - week - 1},
+            {**run, "id": "audit:aggregate"},
+            {**run, "id": "metrics:copy"},
+        ]
+    )
+    assert store.recorded_tokens(credential, now - week, now) == {
+        "input": 32,
+        "output": 4,
+        "attempts": 3,
+        "reported": 1,
+    }
+    assert store.recorded_tokens("unseen", now - week, now) == {
+        "input": None,
+        "output": None,
+        "attempts": 0,
+        "reported": 0,
+    }
+    assert _weekly(0, None) == {"remaining_percent": 100, "resets_at": None}
+    for invalid in (None, True, -1, 101, "40", float("nan")):
+        assert _weekly(invalid, None) is None
+    assert _weekly(99, now - 1) is None
+    assert not _fresh({"checked_at": now, "weekly": {"resets_at": now - 1}, "status": "ready"}, now)
+
+
+async def test_unavailable_session_quota_keeps_recorded_tokens_and_credential_health(
+    store, monkeypatch
+):
+    from mira.ai import session_usage as usage
+
+    cid, cred = connection(store)
+    monkeypatch.setattr(
+        usage, "_claude_account", AsyncMock(side_effect=OSError("secret-provider-error"))
+    )
+    before = store.credential_metadata(cred)
+    result = await usage.session_usage(store, cid, cred)
+    assert result["status"] == "unavailable" and result["weekly"] is None
+    assert result["mira_tokens"]["attempts"] == 0 and "secret-provider-error" not in json.dumps(
+        result
+    )
+    assert store.credential_metadata(cred) == before

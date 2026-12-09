@@ -7,7 +7,7 @@ import json
 from typing import Any
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
@@ -24,6 +24,7 @@ from mira.ai.models import (
     FlowNode,
 )
 from mira.ai.runtime import FlowExhaustedError, FlowProvider, configure
+from mira.ai.session_usage import session_usage
 from mira.ai.store import AIStore, ConflictError, Vault
 from mira.config import LLMConfig
 
@@ -158,6 +159,13 @@ def create_ai_router(db: Any) -> APIRouter:
                 store.delete_credential(connection_id, credential_id, user.id)
         except TimeoutError:
             raise ConflictError("La sesión está en uso. Intenta eliminarla al terminar.") from None
+
+    @router.get("/connections/{connection_id}/credentials/{credential_id}/usage")
+    async def credential_usage(
+        connection_id: str, credential_id: str, response: Response, user: Any = view
+    ) -> dict:
+        response.headers["Cache-Control"] = "private, no-store"
+        return await session_usage(store, connection_id, credential_id)
 
     @router.get("/connections/{connection_id}/models")
     def models(connection_id: str, credential_id: str | None = None, user: Any = view) -> dict:

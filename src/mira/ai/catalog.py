@@ -9,7 +9,8 @@ import os
 import re
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
@@ -57,12 +58,13 @@ async def maintain_codex_catalogs(store: AIStore) -> None:
         await asyncio.sleep(CODEX_CATALOG_POLL_INTERVAL)
 
 
-async def codex_models(secret: dict, persist: Callable[[dict], None]) -> list[dict]:
+@asynccontextmanager
+async def codex_app_server(
+    auth: dict, persist: Callable[[dict], None] | None, *, timeout: int = 45
+) -> AsyncIterator[Callable[[str, dict], Awaitable[dict]]]:
     with tempfile.TemporaryDirectory(prefix="mira-catalog-") as temporary:
         home = Path(temporary)
-        CodexCLIProvider._write_auth(
-            home / "auth.json", secret.get("auth") or {"OPENAI_API_KEY": secret["api_key"]}
-        )
+        CodexCLIProvider._write_auth(home / "auth.json", auth)
         env = {k: v for k, v in os.environ.items() if k in _SAFE_ENV_KEYS}
         env.update(HOME=temporary, CODEX_HOME=temporary)
         process = await asyncio.create_subprocess_exec(
@@ -74,12 +76,17 @@ async def codex_models(secret: dict, persist: Callable[[dict], None]) -> list[di
             cwd=temporary,
             env=env,
             start_new_session=True,
+            limit=4 * 1024 * 1024,
         )
 
         stdin, stdout = process.stdin, process.stdout
         assert stdin is not None and stdout is not None
 
-        async def request(identifier: int, method: str, params: dict) -> dict:
+        identifier = 0
+
+        async def request(method: str, params: dict) -> dict:
+            nonlocal identifier
+            identifier += 1
             stdin.write(
                 (json.dumps({"id": identifier, "method": method, "params": params}) + "\n").encode()
             )
@@ -88,14 +95,13 @@ async def codex_models(secret: dict, persist: Callable[[dict], None]) -> list[di
                 response = json.loads(line)
                 if response.get("id") == identifier:
                     if "error" in response:
-                        raise ValueError("No se pudo consultar el catálogo Codex")
+                        raise ValueError("Codex no pudo completar la consulta")
                     return response.get("result", {})
             raise ValueError("El cliente Codex terminó antes de responder")
 
         try:
-            async with asyncio.timeout(45):
+            async with asyncio.timeout(timeout):
                 await request(
-                    1,
                     "initialize",
                     {
                         "clientInfo": {"name": "mira", "version": "0.8.0"},
@@ -104,37 +110,42 @@ async def codex_models(secret: dict, persist: Callable[[dict], None]) -> list[di
                 )
                 stdin.write(b'{"method":"initialized","params":{}}\n')
                 await stdin.drain()
-                models, cursor, identifier = [], None, 2
-                while True:
-                    result = await request(
-                        identifier,
-                        "model/list",
-                        {"cursor": cursor, "limit": 100, "includeHidden": False},
-                    )
-                    for item in result.get("data", []):
-                        model_id = item.get("model") or item.get("id")
-                        if model_id:
-                            models.append(
-                                {
-                                    "id": model_id,
-                                    "name": item.get("displayName", model_id),
-                                    "reasoning_efforts": [
-                                        e["reasoningEffort"]
-                                        for e in item.get("supportedReasoningEfforts", [])
-                                    ],
-                                    "source": "codex:model/list",
-                                    "status": "listed",
-                                }
-                            )
-                    cursor = result.get("nextCursor")
-                    identifier += 1
-                    if not cursor:
-                        break
+                yield request
         finally:
             await CodexCLIProvider._terminate_process_tree(process)
-            refreshed = CodexCLIProvider._read_auth(home / "auth.json")
-            if refreshed and secret.get("auth") and refreshed != secret["auth"]:
-                persist(refreshed)
+            if persist is not None:
+                refreshed = CodexCLIProvider._read_auth(home / "auth.json")
+                if refreshed and refreshed != auth:
+                    persist(refreshed)
+
+
+async def codex_models(secret: dict, persist: Callable[[dict], None]) -> list[dict]:
+    auth = secret.get("auth") or {"OPENAI_API_KEY": secret["api_key"]}
+    async with codex_app_server(auth, persist if secret.get("auth") else None) as request:
+        models, cursor = [], None
+        while True:
+            result = await request(
+                "model/list",
+                {"cursor": cursor, "limit": 100, "includeHidden": False},
+            )
+            for item in result.get("data", []):
+                model_id = item.get("model") or item.get("id")
+                if model_id:
+                    models.append(
+                        {
+                            "id": model_id,
+                            "name": item.get("displayName", model_id),
+                            "reasoning_efforts": [
+                                e["reasoningEffort"]
+                                for e in item.get("supportedReasoningEfforts", [])
+                            ],
+                            "source": "codex:model/list",
+                            "status": "listed",
+                        }
+                    )
+            cursor = result.get("nextCursor")
+            if not cursor:
+                break
         return models
 
 

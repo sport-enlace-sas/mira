@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS ai_runs (
  data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ai_runs_job ON ai_runs(job_id, created_at);
+CREATE INDEX IF NOT EXISTS ai_runs_created_at ON ai_runs(created_at);
 CREATE TABLE IF NOT EXISTS ai_review_coverage (
  id TEXT PRIMARY KEY, created_at DOUBLE PRECISION NOT NULL, data TEXT NOT NULL
 );
@@ -290,9 +291,10 @@ class AIStore:
                 self.sql("DELETE FROM ai_session_aliases WHERE credential_id=?"), (credential_id,)
             )
             cur.execute(
-                self.sql("DELETE FROM ai_state WHERE id=? OR id LIKE ? OR id LIKE ?"),
+                self.sql("DELETE FROM ai_state WHERE id IN (?,?) OR id LIKE ? OR id LIKE ?"),
                 (
                     f"catalog:{credential_id}",
+                    f"account-usage:{credential_id}",
                     f"access:{credential_id}:%",
                     f"quota:{credential_id}:%",
                 ),
@@ -699,6 +701,36 @@ class AIStore:
         for job_id, data, metered in rows:
             traces.setdefault(int(job_id), []).append((json.loads(data), bool(metered)))
         return traces
+
+    def recorded_tokens(self, credential_id: str, start: float, end: float) -> dict:
+        """Aggregate original metered steps. Audit and metrics rows summarize the same runs."""
+        if self.db._backend == "sqlite":
+            data, steps = "r.data", "json_each(r.data, '$.steps') AS step"
+        else:
+            data = "CAST(r.data AS jsonb)"
+            steps = f"jsonb_array_elements({data}->'steps') AS step(value)"
+        row = self.rows(
+            f"""
+            WITH attempts AS (
+                SELECT step.value->'usage'->>'prompt_tokens' AS input_tokens,
+                       step.value->'usage'->>'completion_tokens' AS output_tokens
+                FROM ai_runs r CROSS JOIN {steps}
+                WHERE r.created_at BETWEEN ? AND ? AND r.id NOT LIKE ? AND r.id NOT LIKE ?
+                  AND {data}->>'mode' = 'real' AND step.value->>'credential_id' = ?
+                  AND step.value->>'result' IN ('success','failed','cancelled')
+            )
+            SELECT SUM(CAST(input_tokens AS BIGINT)), SUM(CAST(output_tokens AS BIGINT)),
+                   COUNT(*), COUNT(CASE WHEN input_tokens IS NOT NULL AND output_tokens IS NOT NULL THEN 1 END)
+            FROM attempts
+            """,
+            (start, end, "audit:%", "metrics:%", credential_id),
+        )[0]
+        return {
+            "input": int(row[0]) if row[0] is not None else None,
+            "output": int(row[1]) if row[1] is not None else None,
+            "attempts": row[2],
+            "reported": row[3],
+        }
 
     def runs(self, job_id: str | None = None, limit: int = 100) -> list[dict]:
         query = "SELECT data FROM ai_runs WHERE id NOT LIKE ? AND id NOT LIKE ?"
