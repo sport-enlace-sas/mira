@@ -11,6 +11,7 @@ import subprocess
 from functools import partial
 from pathlib import Path
 
+from mira.core.evidence_sources import _NON_CODE
 from mira.models import FileDiff
 
 _EXPORT = re.compile(
@@ -189,7 +190,7 @@ def consumer_uses(
     return [item for _, item in selected.values()]
 
 
-def _calls_in_file(source: str, path: str, symbols: re.Pattern, package: str):
+def _calls_in_file(source: str, path: str, symbols: re.Pattern, package: str, *, code_only=False):
     """Prefer invoked or injected calls over type annotations and wiring."""
     lines = source.splitlines()
     bindings = {}
@@ -215,11 +216,16 @@ def _calls_in_file(source: str, path: str, symbols: re.Pattern, package: str):
         bindings = {key: value for key, value in bindings.items() if value not in declared}
     if not bindings:
         return
+    # Preserve positions so a mention inside a string can still be shown as
+    # context, without treating it as an invoked import in a pinned verdict.
+    code_lines = (
+        [_NON_CODE.sub(lambda m: " " * len(m[0]), line) for line in lines] if code_only else lines
+    )
     word = re.compile(r"(?<![\w$])(" + "|".join(map(re.escape, bindings)) + r")(?![\w$])")
     # Resolve dependency-injected members back to their explicit type.
     alias_to_symbol = {}
     anchors = {}
-    for idx, line in enumerate(lines):
+    for idx, line in enumerate(code_lines):
         for m in re.finditer(r"(?:this\.)?([\w$]+)\s*[?:]+\s*([\w$]+)", line):
             if m[2] in bindings and m[1] not in {"return", "case"}:
                 alias_to_symbol[m[1]] = bindings[m[2]]
@@ -246,24 +252,31 @@ def _calls_in_file(source: str, path: str, symbols: re.Pattern, package: str):
             continue
         if stripped.startswith(("//", "/*", "*", "#")):
             continue
+        code = code_lines[idx]
         occurrences = [
-            (bindings[m[1]], 2 if re.match(r"\s*\(", line[m.end() :]) else 1, idx)
+            (
+                bindings[m[1]],
+                2
+                if code[m.start() : m.end()] == m[1] and re.match(r"\s*\(", code[m.end() :])
+                else 1,
+                idx,
+            )
             for m in word.finditer(line)
         ]
-        if path.endswith((".tsx", ".jsx")) and "<" in line:
-            for match in word.finditer(line):
+        if path.endswith((".tsx", ".jsx")) and "<" in code:
+            for match in word.finditer(code):
                 if (
                     match.start()
-                    and line[match.start() - 1] == "<"
+                    and code[match.start() - 1] == "<"
                     and match[1][0].isupper()
-                    and (not line[match.end() :] or line[match.end()] in " />\t")
+                    and (not code[match.end() :] or code[match.end()] in " />\t")
                 ):
                     symbol = bindings[match[1]]
                     sites = jsx_sites.setdefault(symbol, [])
                     if len(sites) < 3:
                         sites.append(idx)
                     occurrences.append((symbol, 3, idx))
-        for m in called.finditer(line):
+        for m in called.finditer(code):
             occurrences.append((call_names[m[1]], 4, anchors.get(m[1], idx)))
         for symbol, strength, anchor in occurrences:
             # Merely declaring a class/function in the defining file is not a consumer.

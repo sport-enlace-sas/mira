@@ -176,6 +176,272 @@ async def test_missing_runtime_input_remains_inconclusive_with_specific_reason(f
     assert any(r["path"] == CALLER for r in row["inspected_sources"])
 
 
+@pytest.mark.parametrize("property_literal", [False, True])
+async def test_followup_reads_named_helper_outcome_caller_and_contract_before_noisy_imports(
+    tmp_path, monkeypatch, property_literal
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    anchor = "src/entry.ts"
+    implementation = "src/units.ts"
+    contract = "contracts/result.ts"
+    imports = [f"import {{ auditPart{i} }} from './part{i}';" for i in range(9)]
+    parts = " + ".join(f"auditPart{i}(value)" for i in range(9))
+    lines = [
+        "export function allowedUnits(value: number) {",
+        *["  // Preserve the original units until validation finishes."] * 15,
+        "  return value > 0;",
+        "}",
+        *([""] * 12),
+        "export class InvoiceCalculator {",
+        "  scoreInvoice(value: number) {",
+        "    if (value === 0) return { accepted: 0 };",
+        *["    // Record each adjustment before calculating the result."] * 12,
+        "    if (!allowedUnits(value)) return 0;",
+        "    const accepted = value * 2;",
+        *["    // Record the calculation before returning the result."] * 12,
+        "    return { accepted };",
+        "  }",
+        "}",
+    ]
+    guard = "if (!allowedUnits(value)) return 0;"
+    sha = save_objects(
+        tmp_path,
+        OWN,
+        {
+            anchor: "\n".join(
+                [
+                    *imports,
+                    "export function dispatch_invoice(value: number) {",
+                    f"  return {parts};",
+                    "}",
+                ]
+            ),
+            **{
+                f"src/part{i}.ts": f"export function auditPart{i}(value: number) {{ return dispatch_invoice(value); }}\n"
+                for i in range(9)
+            },
+            implementation: "\n".join(lines),
+            contract: "export interface UnitResult {\n  accepted: number;\n}\n",
+        },
+    )
+    missing = (
+        f"The excerpts omit `allowedUnits`, the caller InvoiceCalculator.scoreInvoice "
+        f"and the response contract {contract}. How is `accepted` returned?"
+    )
+    if property_literal:
+        missing = (
+            f"The excerpts omit `allowedUnits` and InvoiceCalculator’s score-mode return. "
+            f"Can this response from {contract} reach accepted: 0?"
+        )
+    prompts = []
+    required = [
+        "export function allowedUnits",
+        "return value > 0;",
+        "export class InvoiceCalculator",
+        "scoreInvoice(value: number)",
+        guard,
+        "return { accepted: 0 };",
+        "return { accepted };",
+        "accepted: number",
+    ]
+
+    async def grade(*, messages, **kwargs):
+        prompt = messages[0]["content"]
+        prompts.append(prompt)
+        if len(prompts) == 1 or not all(fragment in prompt for fragment in required):
+            return decision("plausible", "missing_context", missing)
+        return decision(
+            "proven",
+            "supports",
+            "The calculator converts nonpositive inputs to zero.",
+            [(OWN, implementation, lines.index("    " + guard) + 1, guard)],
+        )
+
+    model = AsyncMock()
+    model.complete_with_tools.side_effect = grade
+    row = await verify(sha, candidate(anchor, len(imports) + 1), model)
+    assert len(prompts) == 2
+    assert not [fragment for fragment in required if fragment not in prompts[1]]
+    assert "return value > 0;" not in prompts[0] and "accepted: number" not in prompts[0]
+    assert row["disposition"] == "confirmed"
+    assert {ref["sha"] for ref in row["inspected_sources"]} == {sha}
+
+
+async def test_named_markdown_contract_is_resolved_only_inside_authorized_pins(frozen, tmp_path):
+    other = "acme/unit-contract"
+    path = "reference/unit-policy.md"
+    sha = save_objects(
+        tmp_path,
+        other,
+        {
+            path: "# Unit policy\n"
+            + "Overview of the unit service.\n" * 40
+            + "The unitScore field measures accepted units.\n"
+            + '{"unitScore": 7}\n',
+            **{
+                f"adapters/consumer{i}.ts": "import { unitScore } from '@acme/units';\nif (ready) unitScore();\n"
+                for i in range(9)
+            },
+            "other/general.md": "AMBIGUOUS_DOCUMENT_ONE\n",
+            "reference/general.md": "AMBIGUOUS_DOCUMENT_TWO\n",
+            "reference/local.md": "MACHINE_ONLY_DOCUMENT\n",
+            "reference/archive.md": "REMOTE_URL_DOCUMENT\n",
+            "vendor/internal.md": "EXCLUDED_DOCUMENT\n",
+        },
+    )
+    finding = candidate()
+    finding.body += " Check the documented field in unit-policy.md."
+    request = (
+        "What does the unitScore field mean? The prose lists general.md, /tmp/local.md, "
+        "https://manual.example.invalid/archive.md and vendor/internal.md."
+    )
+    model = AsyncMock()
+    model.complete_with_tools.return_value = decision("plausible", "missing_context", request)
+    row = await verify(
+        frozen,
+        finding,
+        model,
+        {"related": [{"repository": other, "sha": sha, "package": "@acme/units"}]},
+    )
+    prompt = model.complete_with_tools.await_args.kwargs["messages"][0]["content"]
+    assert "The unitScore field measures accepted units." in prompt and '{"unitScore": 7}' in prompt
+    assert all(
+        word not in prompt
+        for word in (
+            "AMBIGUOUS_DOCUMENT_",
+            "MACHINE_ONLY_DOCUMENT",
+            "REMOTE_URL_DOCUMENT",
+            "EXCLUDED_DOCUMENT",
+        )
+    )
+    assert any(
+        r["repository"] == other and r["sha"] == sha and r["path"] == path
+        for r in row["inspected_sources"]
+    )
+    assert all(r["repository"] == OWN for r in row["highlights"])
+
+
+@pytest.mark.parametrize("location", [":50", ":50-60", "#L50-L60"])
+async def test_pinned_source_range_uses_its_first_line_and_ignores_unsafe_paths(
+    tmp_path, monkeypatch, location
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    path = "src/module.ts"
+    sha = save_objects(
+        tmp_path,
+        OWN,
+        {
+            ANCHOR: "def dispatch_invoice(invoice):\n    return publish(invoice)\n",
+            path: "\n".join(
+                ["// Unrelated line."] * 49
+                + ["const recorded = 24;"]
+                + ["// No change."] * 9
+                + ["const distant = 31;"]
+            ),
+            "src/extra.ts": "\n".join(["// Unrelated line."] * 49 + ["const remoteOnly = 8;"]),
+            "policy.md": "Index\n" * 39 + "AMBIGUOUS_ROOT_POLICY\n",
+            "docs/policy.md": "Index\n" * 39 + "AMBIGUOUS_NESTED_POLICY\n",
+        },
+    )
+    finding = candidate()
+    finding.body += (
+        f" The source is at {path}{location}. Other records refer to "
+        "https://docs.example.invalid/src/extra.ts:50-60, /work/src/extra.ts#L50-L60, "
+        "archive/../src/extra.ts:50-60, src/extra.ts:1000000-1000001 and policy.md:40."
+    )
+    model = AsyncMock()
+    model.complete_with_tools.return_value = decision(
+        "plausible", "missing_context", "The external input is unknown."
+    )
+    await verify(sha, finding, model)
+    prompt = model.complete_with_tools.await_args_list[0].kwargs["messages"][0]["content"]
+    assert "50: const recorded = 24;" in prompt
+    assert "const distant" not in prompt and "const remoteOnly" not in prompt
+    assert "AMBIGUOUS_" not in prompt
+
+
+@pytest.mark.parametrize(
+    ("explicit", "expression", "cited_line", "expected"),
+    [
+        (True, "dispatch_invoice(value)", 3, "confirmed"),
+        (True, "dispatch_invoice(value)", 4, "inconclusive"),
+        (False, "dispatch_invoice(value)", 4, "inconclusive"),
+        (True, 'record_metric("dispatch_invoice")', 3, "inconclusive"),
+        (True, "record_metric(value, dispatch_invoice)", 3, "inconclusive"),
+    ],
+)
+async def test_caller_citation_uses_the_matched_call_line_in_a_grouped_file(
+    tmp_path, monkeypatch, explicit, expression, cited_line, expected
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    lines = [
+        "from src.ledger import dispatch_invoice",
+        "def run(value):",
+        f"    {expression}",
+        "    tick_metric()",
+    ]
+    sha = save_objects(
+        tmp_path,
+        OWN,
+        {
+            ANCHOR: "def dispatch_invoice(value):\n    return publish(value)\n",
+            CALLER: "\n".join(lines),
+        },
+    )
+    finding = candidate()
+    if explicit:
+        finding.body += f" See {CALLER}:2 for context."
+    model = AsyncMock()
+    model.complete_with_tools.return_value = decision(
+        "proven",
+        "supports",
+        "The dispatch call receives the input directly.",
+        [(OWN, CALLER, cited_line, lines[cited_line - 1].strip())],
+    )
+    result = await verify(sha, finding, model)
+    assert result["disposition"] == expected
+
+
+def test_generic_question_keeps_the_original_blob_reads_and_named_helper_returns_its_implementation(
+    tmp_path, monkeypatch
+):
+    from mira.core.saved_finding_verifier import _inspect, _pinned_trees
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    path = "src/units.py"
+    sha = save_objects(
+        tmp_path,
+        OWN,
+        {
+            ANCHOR: "def dispatch_invoice(amount):\n    return cents(amount)\n",
+            path: "def cents(value):\n"
+            + "    # Retain the input.\n" * 15
+            + "    return value * 100\n",
+            "docs/overview.md": "The data is not returned.\n",
+        },
+    )
+    trees = _pinned_trees(pull(sha), "", {})
+    tree = trees[0][1]
+    matches = tree.matches
+    opened = []
+
+    def track_matches(terms, explicit):
+        for filename, source in matches(terms, explicit):
+            opened.append(filename)
+            yield filename, source
+
+    monkeypatch.setattr(tree, "matches", track_matches)
+    finding = candidate()
+    finding.body += " Invoice data reaches the publisher."
+    _inspect(trees, finding, "")
+    initial = set(opened)
+    opened.clear()
+    _inspect(trees, finding, "What data is not returned by this helper?")
+    assert set(opened) == initial
+    refs, _ = _inspect(trees, finding, "How is cents computed?")
+    assert any(ref.path == path and "return value * 100" in ref.excerpt for ref in refs)
+
+
 @pytest.mark.parametrize(
     "explanation",
     [
@@ -435,23 +701,33 @@ async def test_secret_fixture_and_candidate_literals_are_redacted_before_grading
     assert "Static parser fixture literal" in prompt and result["disposition"] == "rejected"
 
 
-async def test_related_package_alias_is_followed_only_at_authorized_pin(frozen, tmp_path):
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("if (ready) postInvoice(invoice);", "confirmed"),
+        ("postInvoice(invoice);", "confirmed"),
+        ('recordMetric("postInvoice(invoice)");', "inconclusive"),
+        ("recordMetric(invoice, postInvoice);", "inconclusive"),
+    ],
+)
+async def test_related_package_alias_is_followed_only_at_authorized_pin(
+    frozen, tmp_path, expression, expected
+):
     other = "acme/consumer"
     path = "legacy/payments.ts"
     sha = save_objects(
         tmp_path,
         other,
         {
-            path: "import { dispatch_invoice as postInvoice } from '@acme/billing';\n"
-            "if (ready) postInvoice(invoice);\n",
+            path: f"import {{ dispatch_invoice as postInvoice }} from '@acme/billing';\n{expression}\n",
         },
     )
     model = AsyncMock()
     model.complete_with_tools.return_value = decision(
         "proven",
         "supports",
-        "The actual caller only checks readiness.",
-        [(other, path, 2, "if (ready) postInvoice(invoice);")],
+        "The consumer directly passes its invoice to the dispatcher.",
+        [(other, path, 2, expression)],
     )
     result = await verify(
         frozen,
@@ -459,7 +735,7 @@ async def test_related_package_alias_is_followed_only_at_authorized_pin(frozen, 
         model,
         {"related": [{"repository": other, "sha": sha, "package": "@acme/billing"}]},
     )
-    assert result["disposition"] == "confirmed"
+    assert result["disposition"] == expected
     assert result["sources"] == [{"repository": other, "sha": sha, "path": path, "line": 2}]
     assert all(h["repository"] == OWN for h in result["highlights"])
 

@@ -58,7 +58,7 @@ def anchor(reply_id=52, sha=SHA):
     )
 
 
-def _issue_finding_receipt():
+def _issue_finding_receipt(delivery=None, verifier=None):
     from mira.ai.api import get_store
 
     store = get_store(api._app_db)
@@ -83,7 +83,10 @@ def _issue_finding_receipt():
     )
     claim = store.claim_finding_verification()
     store.finish_finding_verification(
-        "issue-scope", "candidate", claim["claim_token"], {"status": "confirmed"}
+        "issue-scope",
+        "candidate",
+        claim["claim_token"],
+        {"status": "confirmed", **(verifier or {})},
     )
     store.attach_finding_delivery("issue-scope", comment_id=50)
     thread = store.claim_finding_thread()
@@ -91,7 +94,7 @@ def _issue_finding_receipt():
         "issue-scope",
         "candidate",
         thread["claim_token"],
-        {"status": "posted", "surface": "issue_comment", "comment_id": 51},
+        delivery or {"status": "posted", "surface": "issue_comment", "comment_id": 51},
     )
     return thread["marker"].split(":")[1].split()[0]
 
@@ -110,10 +113,20 @@ def _issue_finding_event(body, *, installation=10):
     }
 
 
+@pytest.mark.parametrize(
+    "surface,left", [("issue_comment", False), ("review_summary", False), ("review_summary", True)]
+)
 async def test_issue_finding_reply_reloads_canonical_evidence_and_stages_a_learning(
-    index, monkeypatch
+    index, monkeypatch, surface, left
 ):
-    ref = _issue_finding_receipt()
+    from mira.ai.api import get_store
+
+    review = surface == "review_summary"
+    # Review IDs can coincide with issue-comment IDs. They are separate GitHub resources.
+    ref = _issue_finding_receipt(
+        {"status": "posted", "surface": surface, "review_id": 52} if review else None,
+        {"anchor_side": "LEFT", "anchor_path": "old/email.ts"} if left else None,
+    )
     provider = SimpleNamespace(
         get_file_content=AsyncMock(return_value="try {\n  return amount\n}"),
         get_repo_permission=AsyncMock(return_value="write"),
@@ -134,6 +147,18 @@ async def test_issue_finding_reply_reloads_canonical_evidence_and_stages_a_learn
     provider.get_issue_comment_data = AsyncMock(
         side_effect=lambda pr, identifier: {51: root, 52: reply}[identifier]
     )
+    if review:
+        receipt = get_store(api._app_db).finding_feedback_receipt("acme/gannar", 8, 10, ref)
+        native = {
+            "id": 52,
+            "user": root["user"],
+            "state": "COMMENTED",
+            "commit_id": SHA,
+            "pull_request_url": scope.replace("/issues/", "/pulls/"),
+            "body": f"{receipt['review_marker']}\n<!-- mira-thread-revision:{'3' * 40}:{SHA} -->\n"
+            f"\n**Mira Review Summary**\n\n<!-- mira-finding-thread:{ref} -->\nFinding outside patch",
+        }
+        provider.get_pull_review_data = AsyncMock(return_value=native)
     auth = SimpleNamespace(
         get_bot_identity=AsyncMock(return_value="mira"),
         get_installation_token=AsyncMock(return_value="mock"),
@@ -171,12 +196,13 @@ async def test_issue_finding_reply_reloads_canonical_evidence_and_stages_a_learn
     assert not tasks.tasks
     job = api._app_db.claim_next_thread_feedback()
     assert job and not api._app_db.claim_next_thread_feedback()
+    assert job.finding_comment_id == (-52 if review else 51) and job.reply_comment_id == -52
     await thread_learning.process_thread_feedback_job(api._app_db, job, auth, "mira")
     with closing(IndexStore.open("acme", "gannar")) as rules_store:
         (rule,) = rules_store.list_learned_rules()
     assert (
         rule.status == "pending"
-        and rule.evidence["sha"] == SHA
+        and rule.evidence["sha"] == ("3" * 40 if left else SHA)
         and rule.evidence["anchor_line"] == 2
     )
     assert (
@@ -187,6 +213,16 @@ async def test_issue_finding_reply_reloads_canonical_evidence_and_stages_a_learn
         == "The precise line returns amount."
     )
     assert provider.get_repo_permission.await_args.args == ("acme", "gannar", "engineer")
+    assert rule.evidence["surface"] == surface
+    assert rule.evidence["finding_url"] == PR.url + (
+        "#pullrequestreview-52" if review else "#issuecomment-51"
+    )
+    if review:
+        if left:
+            provider.get_file_content.assert_awaited_once()
+            assert provider.get_file_content.await_args.args[1:] == ("old/email.ts", "3" * 40)
+        provider.get_pull_review_data.assert_awaited_once()
+        provider.get_issue_comment_data.assert_awaited_once()
 
 
 async def test_issue_finding_feedback_rejects_quoted_commands_foreign_receipts_and_unauthorized_replies(
@@ -201,6 +237,8 @@ async def test_issue_finding_feedback_rejects_quoted_commands_foreign_receipts_a
     for event in [
         _issue_finding_event(f"> @mira finding {ref} Quoted old evidence"),
         _issue_finding_event(f"@mira finding {ref} Wrong installation", installation=20),
+        _issue_finding_event(f"@mira finding {ref} <your evidence or correction>"),
+        _issue_finding_event(f"@mira finding {ref} <evidence or correction>"),
         _issue_finding_event(f"@mira finding {'f' * 64} Unknown"),
     ]:
         await dispatch_github_event("issue_comment", event, auth, "mira", tasks)
@@ -235,6 +273,86 @@ async def test_issue_finding_feedback_rejects_quoted_commands_foreign_receipts_a
     )
     with closing(IndexStore.open("acme", "gannar")) as rules_store:
         assert not rules_store.list_learned_rules()
+
+
+@pytest.mark.parametrize(
+    "invalid", ["scope", "sha", "bot", "reference", "manifest", "revision", "draft"]
+)
+async def test_grouped_finding_feedback_requires_canonical_published_review(
+    index, monkeypatch, invalid
+):
+    from mira.ai.api import get_store
+
+    ref = _issue_finding_receipt({"status": "posted", "surface": "review_summary", "review_id": 60})
+    receipt = get_store(api._app_db).finding_feedback_receipt("acme/gannar", 8, 10, ref)
+    payload = _issue_finding_event(f"@mira finding {ref} Check the amount.")
+    body = (
+        f"{receipt['review_marker']}\n<!-- mira-thread-revision:{'3' * 40}:{SHA} -->\n"
+        f"\n**Mira Review Summary**\n<!-- mira-finding-thread:{ref} -->\n"
+    )
+    parent = {
+        "id": 60,
+        "state": "COMMENTED",
+        "user": {"login": "mira[bot]", "type": "Bot"},
+        "commit_id": SHA,
+        "pull_request_url": "https://api.github.com/repos/acme/gannar/pulls/8",
+        "body": body,
+    }
+    if invalid in {"reference", "manifest", "revision"}:
+        marker = {"reference": ref, "manifest": receipt["review_marker"], "revision": "3" * 40}[
+            invalid
+        ]
+        parent["body"] = body.replace(marker, "unrelated", 1)
+    else:
+        parent.update(
+            {
+                "scope": {"pull_request_url": "https://api.github.com/repos/acme/gannar/pulls/80"},
+                "sha": {"commit_id": REPLY_SHA},
+                "bot": {"user": {"login": "someone[bot]", "type": "Bot"}},
+                "draft": {"state": "PENDING"},
+            }[invalid]
+        )
+    actor_reply = {
+        **payload["comment"],
+        "issue_url": "https://api.github.com/repos/acme/gannar/issues/8",
+    }
+    provider = SimpleNamespace(
+        get_pull_review_data=AsyncMock(return_value=parent),
+        get_issue_comment_data=AsyncMock(return_value=actor_reply),
+    )
+    auth = SimpleNamespace(
+        get_bot_identity=AsyncMock(return_value="mira"),
+        get_installation_token=AsyncMock(return_value="mock"),
+    )
+    authorized = AsyncMock()
+    monkeypatch.setattr(thread_learning, "create_provider", lambda *_: provider)
+    monkeypatch.setattr(thread_learning, "_assess_authorized_anchor", authorized)
+    assert thread_learning.enqueue_issue_finding_feedback(payload, api._app_db, ["mira"])
+    await thread_learning.process_thread_feedback_job(
+        api._app_db, api._app_db.claim_next_thread_feedback(), auth, "mira"
+    )
+    authorized.assert_not_awaited()
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_reply_to_a_deleted_native_line_uses_the_verified_base_path(valid):
+    base, reference, path = "3" * 40, "a" * 64, "src/old.ts"
+    footer = f"<!-- mira-finding-base-anchor:{base}:4:{path.encode().hex()} -->"
+    root = {
+        "id": 51,
+        "original_commit_id": SHA,
+        "side": "LEFT",
+        "original_line": 4,
+        "path": "src/new.ts",
+        "body": f"<!-- mira-finding-thread:{reference} -->\n"
+        f"<!-- mira-thread-revision:{base}:{SHA} -->\n\nFinding\n"
+        + (footer if valid else footer.replace(base, "4" * 40)),
+    }
+    actual = thread_learning._anchor(root, {"id": 54, "commit_id": REPLY_SHA})
+    if valid:
+        assert (actual.sha, actual.path, actual.line) == (base, path, 4)
+    else:
+        assert actual.line == 0
 
 
 async def test_thread_uses_original_sha_and_requires_verified_source_lines(index):

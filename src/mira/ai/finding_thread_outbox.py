@@ -30,6 +30,11 @@ CREATE TABLE IF NOT EXISTS ai_finding_thread_refs (
 """
 
 
+def _review_marker(repo: str, number: int, head: str, manifest: str) -> str:
+    identity = json.dumps((repo.casefold(), number, head, manifest), separators=(",", ":"))
+    return f"<!-- mira-finding-review:{hashlib.sha256(identity.encode()).hexdigest()} -->"
+
+
 class FindingThreadOutbox(FindingVerificationQueue):
     def _enqueue_finding_threads(self, cur: Any, manifest_id: str, key: str | None = None) -> None:
         scope = " AND c.candidate_key=?" if key is not None else ""
@@ -73,16 +78,26 @@ class FindingThreadOutbox(FindingVerificationQueue):
                 self._register_finding_thread_ref(cur, *identity)
 
     def _register_finding_thread_ref(self, cur, repo: str, number: int, head: str, key: str) -> str:
-        parts = (repo.casefold(), number, head, key)
-        reference = hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).hexdigest()
-        cur.execute(
+        return self._register_finding_thread_refs(cur, repo, number, head, [key])[key]
+
+    def _register_finding_thread_refs(
+        self, cur, repo: str, number: int, head: str, keys
+    ) -> dict[str, str]:
+        scope = repo.casefold(), number, head
+        references = {
+            key: hashlib.sha256(
+                json.dumps((*scope, key), separators=(",", ":")).encode()
+            ).hexdigest()
+            for key in keys
+        }
+        cur.executemany(
             self.sql(
                 "INSERT INTO ai_finding_thread_refs(reference,repository,pr_number,head_sha,candidate_key) "
                 "VALUES(?,?,?,?,?) ON CONFLICT(reference) DO NOTHING"
             ),
-            (reference, *parts),
+            [(ref, *scope, key) for key, ref in references.items()],
         )
-        return reference
+        return references
 
     def claim_finding_thread(self, *, lease_seconds: float = 120) -> dict | None:
         duration = _seconds(lease_seconds, positive=True)
@@ -157,11 +172,196 @@ class FindingThreadOutbox(FindingVerificationQueue):
                 "check_run_id": check_id,
             }
 
+    def claim_finding_review(self, *, lease_seconds: float = 300) -> dict | None:
+        """Lease every outstanding conversation of one fully adjudicated manifest together."""
+        duration = _seconds(lease_seconds, positive=True)
+        with self.transaction(write=True) as cur:
+            now = time.time()
+            cur.execute(
+                self.sql(
+                    "SELECT g.manifest_id,g.job_id,g.repository,g.pr_number,g.base_sha,g.head_sha,g.context_data "
+                    "FROM ai_finding_groups g WHERE g.attached=1 AND g.superseded_by='' "
+                    "AND g.finished_count=g.candidate_count AND "
+                    + _NOT_CANCELLED
+                    + " AND EXISTS (SELECT 1 FROM ai_finding_threads t WHERE t.manifest_id=g.manifest_id "
+                    "AND t.status IN ('queued','running')) "
+                    "AND NOT EXISTS (SELECT 1 FROM ai_finding_threads t WHERE t.manifest_id=g.manifest_id "
+                    "AND ((t.status='queued' AND t.available_at>?) OR (t.status='running' AND t.lease_until>?))) "
+                    "ORDER BY g.last_thread_claimed_at,g.created_at,g.manifest_id LIMIT 1"
+                    + self._finding_lock(" OF g SKIP LOCKED")
+                ),
+                (now, now),
+            )
+            group = cur.fetchone()
+            if group is None:
+                return None
+            manifest, job, repo, number, base, head, context = group
+            cur.execute(
+                self.sql(
+                    "SELECT t.candidate_key,c.candidate_data,c.status,c.verdict,t.attempt "
+                    "FROM ai_finding_threads t JOIN ai_finding_candidates c "
+                    "ON c.manifest_id=t.manifest_id AND c.candidate_key=t.candidate_key "
+                    "WHERE t.manifest_id=? AND c.status IN ('confirmed','inconclusive') "
+                    "AND ((t.status='queued' AND t.available_at<=?) OR (t.status='running' AND t.lease_until<=?)) "
+                    "ORDER BY c.position" + self._finding_lock(" OF t")
+                ),
+                (manifest, now, now),
+            )
+            rows = cur.fetchall()
+            if not rows:
+                return None
+            token = uuid4().hex
+            entries = []
+            references = self._register_finding_thread_refs(
+                cur, repo, number, head, [row[0] for row in rows]
+            )
+            for key, candidate, status, verdict, attempt in rows:
+                entries.append(
+                    {
+                        "candidate_key": key,
+                        "candidate": json.loads(candidate),
+                        "status": status,
+                        "verdict": json.loads(verdict),
+                        "attempt": attempt + 1,
+                        "marker": f"<!-- mira-finding-thread:{references[key]} -->",
+                    }
+                )
+            cur.executemany(
+                self.sql(
+                    "UPDATE ai_finding_threads SET status='running',claim_token=?,attempt=attempt+1,"
+                    "lease_until=?,started_at=?,error='' WHERE manifest_id=? AND candidate_key=?"
+                ),
+                [
+                    (token, now + duration, now, manifest, entry["candidate_key"])
+                    for entry in entries
+                ],
+            )
+            cur.execute(
+                self.sql(
+                    "UPDATE ai_finding_groups SET last_thread_claimed_at=? WHERE manifest_id=?"
+                ),
+                (now, manifest),
+            )
+            previous = self._previous_finding_threads(cur, repo, number, head)
+            return {
+                "manifest_id": manifest,
+                "job_id": job,
+                "repository": repo,
+                "pr_number": number,
+                "base_sha": base,
+                "head_sha": head,
+                "context": json.loads(context),
+                "entries": entries,
+                "claim_token": token,
+                "review_marker": _review_marker(repo, number, head, manifest),
+                "attempt": max(entry["attempt"] for entry in entries),
+                "previous_threads": previous,
+            }
+
+    def _previous_finding_threads(self, cur, repository: str, number: int, head: str) -> list[dict]:
+        cur.execute(
+            self.sql(
+                "SELECT c.status,t.delivery FROM ai_finding_threads t JOIN ai_finding_candidates c "
+                "ON c.manifest_id=t.manifest_id AND c.candidate_key=t.candidate_key "
+                "WHERE t.repository=LOWER(?) AND t.pr_number=? AND t.head_sha=? "
+                "AND t.status IN ('posted','existing') ORDER BY t.finished_at,t.candidate_key"
+            ),
+            (repository, number, head),
+        )
+        previous = {}
+        root = f"https://github.com/{repository}/pull/{number}"
+        for status, delivery in cur.fetchall():
+            receipt = json.loads(delivery or "{}")
+            surface = receipt.get("surface")
+            if surface == "review_summary":
+                anchor, ident = "pullrequestreview-", receipt.get("review_id")
+            elif surface == "issue_comment":
+                anchor, ident = "issuecomment-", receipt.get("comment_id")
+            elif surface in {"inline", "file"}:
+                anchor, ident = "discussion_r", receipt.get("comment_id")
+            else:
+                continue
+            if type(ident) is int and ident > 0:
+                url = f"{root}#{anchor}{ident}"
+                previous[url] = {"url": url, "status": status}
+        return list(previous.values())
+
+    def is_finding_review_current(self, manifest_id: str, token: str, size: int) -> bool:
+        rows = self.rows(
+            "SELECT count(*) FROM ai_finding_threads t JOIN ai_finding_groups g ON g.manifest_id=t.manifest_id "
+            "WHERE t.manifest_id=? AND t.claim_token=? AND t.status='running' AND t.lease_until>? "
+            "AND g.attached=1 AND g.superseded_by='' AND " + _NOT_CANCELLED,
+            (manifest_id, token, time.time()),
+        )
+        return size > 0 and rows[0][0] == size
+
+    def renew_finding_review(
+        self, manifest_id: str, token: str, *, lease_seconds: float = 300
+    ) -> None:
+        duration = _seconds(lease_seconds, positive=True)
+        with self.transaction(write=True) as cur:
+            now = time.time()
+            cur.execute(
+                self.sql(
+                    "UPDATE ai_finding_threads SET lease_until=? WHERE manifest_id=? AND claim_token=? "
+                    "AND status='running' AND lease_until>? AND EXISTS (SELECT 1 FROM ai_finding_groups g "
+                    "WHERE g.manifest_id=ai_finding_threads.manifest_id AND g.attached=1 AND g.superseded_by='' "
+                    "AND " + _NOT_CANCELLED + ")"
+                ),
+                (now + duration, manifest_id, token, now),
+            )
+
+    def finish_finding_review(
+        self, manifest_id: str, token: str, deliveries: dict[str, dict]
+    ) -> bool:
+        receipts = {key: self._finding_thread_receipt(value) for key, value in deliveries.items()}
+        with self.transaction(write=True) as cur:
+            now = time.time()
+            cur.execute(
+                self.sql(
+                    "SELECT t.candidate_key FROM ai_finding_threads t JOIN ai_finding_groups g ON g.manifest_id=t.manifest_id "
+                    "WHERE t.manifest_id=? AND t.claim_token=? AND t.status='running' AND t.lease_until>? "
+                    "AND g.attached=1 AND g.superseded_by=''" + self._finding_lock(" OF g,t")
+                ),
+                (manifest_id, token, now),
+            )
+            owned = {row[0] for row in cur.fetchall()}
+            if not owned:
+                return False
+            if owned != receipts.keys():
+                raise ValueError("Incomplete finding review receipts")
+            cur.executemany(
+                self.sql(
+                    "UPDATE ai_finding_threads SET status=?,delivery=?,error='',claim_token='',lease_until=0,"
+                    "finished_at=? WHERE manifest_id=? AND candidate_key=? AND claim_token=?"
+                ),
+                [
+                    (value["status"], json.dumps(value), now, manifest_id, key, token)
+                    for key, value in receipts.items()
+                ],
+            )
+            return True
+
+    def retry_finding_review(
+        self, manifest_id: str, token: str, reason: str, *, delay: float
+    ) -> bool:
+        delay = _seconds(delay)
+        with self.transaction(write=True) as cur:
+            now = time.time()
+            cur.execute(
+                self.sql(
+                    "UPDATE ai_finding_threads SET status='queued',error=?,claim_token='',lease_until=0,available_at=? "
+                    "WHERE manifest_id=? AND claim_token=? AND status='running' AND lease_until>?"
+                ),
+                (reason[:500], now + delay, manifest_id, token, now),
+            )
+            return bool(cur.rowcount)
+
     def finding_feedback_receipt(
         self, repository: str, pr_number: int, installation: int, reference: str
     ) -> dict | None:
         rows = self.rows(
-            "SELECT t.delivery,g.context_data,g.base_sha,t.head_sha,c.candidate_data FROM ai_finding_thread_refs r "
+            "SELECT t.delivery,g.context_data,g.base_sha,t.head_sha,c.candidate_data,t.manifest_id,c.verdict FROM ai_finding_thread_refs r "
             "JOIN ai_finding_threads t USING(repository,pr_number,head_sha,candidate_key) "
             "JOIN ai_finding_groups g ON g.manifest_id=t.manifest_id "
             "JOIN ai_finding_candidates c ON c.manifest_id=t.manifest_id AND c.candidate_key=t.candidate_key "
@@ -170,19 +370,30 @@ class FindingThreadOutbox(FindingVerificationQueue):
         )
         if not rows:
             return None
-        delivery, context, base, head, candidate = rows[0]
+        delivery, context, base, head, candidate, manifest, verdict = rows[0]
         receipt = json.loads(delivery)
-        if (
-            receipt.get("surface") != "issue_comment"
-            or json.loads(context).get("installation_id") != installation
-        ):
+        if json.loads(context).get("installation_id") != installation:
             return None
-        return {
-            "comment_id": receipt["comment_id"],
+        surface = receipt.get("surface")
+        source = {"issue_comment": "comment_id", "review_summary": "review_id"}.get(surface)
+        if not source or type(receipt.get(source)) is not int or receipt[source] <= 0:
+            return None
+        record = json.loads(candidate)
+        proof = json.loads(verdict or "{}")
+        result = {
+            "surface": surface,
+            source: receipt[source],
             "base_sha": base,
             "head_sha": head,
-            "candidate": json.loads(candidate),
+            "candidate": record,
+            "anchor_path": proof.get("anchor_path") or record.get("comment", record).get("path"),
+            "anchor_side": proof.get("anchor_side") or "RIGHT",
         }
+        if surface == "review_summary":
+            result["review_marker"] = receipt.get("review_marker") or _review_marker(
+                repository, pr_number, head, manifest
+            )
+        return result
 
     def is_finding_thread_current(
         self, manifest_id: str, candidate_key: str, claim_token: str
@@ -199,15 +410,31 @@ class FindingThreadOutbox(FindingVerificationQueue):
     def finish_finding_thread(
         self, manifest_id: str, candidate_key: str, claim_token: str, delivery: dict
     ) -> bool:
+        receipt = self._finding_thread_receipt(delivery)
+        return self._settle_finding_thread(
+            manifest_id, candidate_key, claim_token, receipt["status"], receipt
+        )
+
+    @staticmethod
+    def _finding_thread_receipt(delivery: dict) -> dict:
         status = delivery.get("status")
         if status not in {"posted", "existing", "superseded"}:
             raise ValueError("Invalid finding thread delivery status")
-        receipt = {
+        return {
             k: delivery[k]
-            for k in ("status", "comment_id", "thread_id", "url", "surface")
+            for k in (
+                "status",
+                "review_id",
+                "review_url",
+                "review_marker",
+                "comment_id",
+                "comment_node_id",
+                "thread_id",
+                "url",
+                "surface",
+            )
             if k in delivery
         }
-        return self._settle_finding_thread(manifest_id, candidate_key, claim_token, status, receipt)
 
     def retry_finding_thread(
         self, manifest_id: str, candidate_key: str, claim_token: str, reason: str, *, delay: float

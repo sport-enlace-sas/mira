@@ -21,6 +21,8 @@ class RelatedContext:
     kind: str = "contract"
     symbol: str = ""
     line: int = 0
+    # Matched call sites can share a file with references and definitions.
+    caller_lines: tuple[int, ...] = ()
 
     def evidence(self) -> dict:
         result = {"repository": self.repository, "sha": self.sha, "path": self.path}
