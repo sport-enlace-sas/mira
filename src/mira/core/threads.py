@@ -6,8 +6,10 @@ import asyncio
 import hashlib
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from contextlib import closing
 
+from mira.core.related_review_context import RelatedContext
 from mira.llm.prompts.verify_fixes import (
     _RESOLVABLE_STATUSES,
     build_verify_fixes_prompt,
@@ -15,7 +17,15 @@ from mira.llm.prompts.verify_fixes import (
     parse_verify_fixes_response,
 )
 from mira.llm.provider import LLMProvider
-from mira.models import BotThreadRecord, FixVerification, PRInfo, ThreadDecision, UnresolvedThread
+from mira.models import (
+    BotThreadRecord,
+    FixVerification,
+    PRInfo,
+    ReviewComment,
+    Severity,
+    ThreadDecision,
+    UnresolvedThread,
+)
 from mira.providers.base import BaseProvider
 
 logger = logging.getLogger(__name__)
@@ -155,9 +165,20 @@ def _approved_exact_thread_decisions(
         if _COMMIT_SHA.fullmatch(origin) and origin == pr_info.head_sha:
             seen.add(record.thread_id)
             if evidence.get("verdict") == "incorrect" and evidence.get("lines"):
-                decisions[record.thread_id] = FixVerification(
-                    record.thread_id, "rejected_false_positive", evidence["reason"]
+                sources = tuple(
+                    {
+                        "repository": f"{pr_info.owner}/{pr_info.repo}",
+                        "sha": origin,
+                        "path": record.path,
+                        "line": n,
+                    }
+                    for n in evidence["lines"]
+                    if type(n) is int and n > 0
                 )
+                if sources:
+                    decisions[record.thread_id] = FixVerification(
+                        record.thread_id, "rejected_false_positive", evidence["reason"], sources
+                    )
             elif evidence.get("verdict") == "correct" and evidence.get("lines"):
                 decisions[record.thread_id] = FixVerification(
                     record.thread_id, "still_present", evidence["reason"]
@@ -178,6 +199,74 @@ def _approved_exact_thread_decisions(
     return decisions
 
 
+RejectionLookup = Callable[[ReviewComment, str], Awaitable[tuple[list[RelatedContext], str]]]
+
+
+async def _verify_thread_rejections(llm, threads, verifications, lookup: RejectionLookup | None):
+    """Require inspected proof before a new model rejection can close an existing thread."""
+    from mira.core.passes import grade_finding_sources
+    from mira.llm.prompts.verify_fixes import _extract_issue_description
+
+    candidates = []
+    refs_by_candidate = []
+    reasons: list[str] = []
+    ids = []
+    deadline = asyncio.get_running_loop().time() + 25
+    attempts = 0
+    for thread in threads:
+        verdict = verifications.get(thread.thread_id)
+        if not verdict or verdict.status != "rejected_false_positive" or verdict.sources:
+            continue
+        reason = verdict.evidence
+        pending = FixVerification(
+            thread.thread_id,
+            "unverifiable",
+            f"Missing verified source for this prior finding. {reason}",
+        )
+        verifications[thread.thread_id] = pending
+        if not lookup or attempts >= 6 or asyncio.get_running_loop().time() >= deadline:
+            continue
+        attempts += 1
+        finding = ReviewComment(
+            path=thread.path,
+            line=thread.line,
+            end_line=None,
+            severity=Severity.WARNING,
+            category="prior finding",
+            title=short_thread_description(thread.body),
+            body=_extract_issue_description(thread.body),
+            confidence=1,
+        )
+        try:
+            async with asyncio.timeout_at(deadline):
+                sources, status = await lookup(finding, reason)
+        except Exception as exc:
+            logger.info("Prior finding proof unavailable (%s)", type(exc).__name__)
+            continue
+        if status != "searched" or not sources:
+            continue
+        candidates.append(finding)
+        refs_by_candidate.append(sources)
+        reasons.append(f"Finding {len(reasons)} was withheld because: {reason[:400]}")
+        ids.append(thread.thread_id)
+    if not candidates:
+        return
+    judgements = await grade_finding_sources(
+        llm,
+        candidates,
+        refs_by_candidate,
+        supporting_evidence="\n".join(reasons),
+        supplemental=True,
+    )
+    for thread_id, row in zip(ids, judgements, strict=True):
+        status = {"accepted": "still_present", "discarded": "rejected_false_positive"}.get(
+            row["disposition"], "unverifiable"
+        )
+        verifications[thread_id] = FixVerification(
+            thread_id, status, row["reason"], tuple(row["sources"])
+        )
+
+
 async def resolve_verified_threads(
     provider: BaseProvider,
     llm: LLMProvider,
@@ -188,6 +277,7 @@ async def resolve_verified_threads(
     adaptive_audit: bool = False,
     records: list[BotThreadRecord] | None = None,
     focused: bool = False,
+    rejection_lookup: RejectionLookup | None = None,
 ) -> tuple[int, int, list[UnresolvedThread], list[ThreadDecision]]:
     """Verify all historical bot threads and resolve eligible open threads.
 
@@ -295,6 +385,8 @@ async def resolve_verified_threads(
             logger.warning("Thread verification page unavailable (%s)", type(exc).__name__)
             continue
         verifications.update({key: value for key, value in fresh.items() if key in prompt_ids})
+    if focused:
+        await _verify_thread_rejections(llm, threads, verifications, rejection_lookup)
     allowed_ids = {thread.thread_id for thread in threads}
     verified_ids = [
         thread_id
@@ -327,6 +419,7 @@ async def resolve_verified_threads(
                 if t.thread_id in verifications
                 else "The verifier did not return a valid decision for this finding."
             ),
+            sources=verifications[t.thread_id].sources if t.thread_id in verifications else (),
         )
         for t in threads
     ]

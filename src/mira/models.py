@@ -525,6 +525,7 @@ class ThreadDecision:
     # a correction is never conflated with a rejected false positive.
     status: str = ""
     evidence: str = ""
+    sources: tuple[dict, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -534,6 +535,7 @@ class FixVerification:
     thread_id: str
     status: str
     evidence: str = ""
+    sources: tuple[dict, ...] = ()
 
 
 @dataclass

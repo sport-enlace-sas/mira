@@ -3,11 +3,23 @@
 from __future__ import annotations
 
 import enum
+import hashlib
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from urllib.parse import quote
 
 from mira.core.diff_parser import parse_diff
-from mira.models import FileDiff, OverlapFinding, ReviewComment, ThreadDecision, WalkthroughResult
+from mira.models import (
+    FileDiff,
+    KeyIssue,
+    OverlapFinding,
+    ReviewComment,
+    ReviewResult,
+    ThreadDecision,
+    WalkthroughConfidenceScore,
+    WalkthroughResult,
+)
+from mira.providers.formatting import parse_bot_comment_metadata
 
 _REPORT_KIND_RE = re.compile(r"[^a-z0-9_-]+")
 _SCOPE_RE = re.compile(r"[^a-z0-9._-]+")
@@ -26,6 +38,7 @@ def make_report_marker(kind: str, scope: str) -> str:
 _NARRATIVE_START = "<!-- mira-narrative:start -->"
 _NARRATIVE_END = "<!-- mira-narrative:end -->"
 _NARRATIVE_BYTES = 5_500
+_PRIVATE_EVIDENCE_NOTE = "The evidence from another repository is in the coverage manifest."
 _FLOW_LABELS = {
     "payments": "Payments",
     "registration": "Registration",
@@ -203,6 +216,9 @@ def _single_line(value: str, limit: int = 180) -> str:
 
 
 def _thread_title(body: str) -> str:
+    title = parse_bot_comment_metadata(body or "")["title"]
+    if title:
+        return title
     for line in (body or "").splitlines():
         value = line.strip()
         if not value or value.startswith(("⚠️", "🐛", "💡", "🔒", "⚡", "🛑")):
@@ -240,12 +256,26 @@ def _finding_key(path: str, title: str) -> tuple[str, str]:
     return path.replace("\\", "/").lower(), normalized_title
 
 
+def _public_thread_evidence(
+    decision: ThreadDecision, public_titles: dict[tuple[str, int, str], str] | None
+) -> tuple[str, int, str, str]:
+    title = _thread_title(decision.body)
+    public = (public_titles or {}).get(_decision_key(decision.path, decision.line, title))
+    return (
+        decision.path,
+        decision.line,
+        public or title,
+        _PRIVATE_EVIDENCE_NOTE if public else decision.evidence,
+    )
+
+
 def _group_evolution(
     *,
     decisions: list[ThreadDecision],
     new_findings: list[ReviewComment],
     unverifiable_threads: list[ThreadDecision],
     historical_resolved_threads: list[ThreadDecision] | None = None,
+    public_titles: dict[tuple[str, int, str], str] | None = None,
 ) -> dict[str, list[tuple[str, int, str, str]]]:
     grouped: dict[str, list[tuple[str, int, str, str]]] = {status: [] for status in _STATUS_LABELS}
     historical_by_key = {
@@ -254,25 +284,26 @@ def _group_evolution(
     }
     for finding in new_findings:
         key = _finding_key(finding.path, finding.title)
+        title = (public_titles or {}).get(
+            _decision_key(finding.path, finding.line, finding.title), finding.title
+        )
         previous = historical_by_key.pop(key, None)
+        if previous is None and title != finding.title:
+            previous = historical_by_key.pop(_finding_key(finding.path, title), None)
         status = "regressed" if previous else "new"
         evidence = (
             f"Matches previously resolved thread {previous.thread_id}."
             if previous
             else "current audit"
         )
-        grouped[status].append((finding.path, finding.line, finding.title, evidence))
+        grouped[status].append((finding.path, finding.line, title, evidence))
     for decision in [*decisions, *unverifiable_threads]:
         status = decision.status or ("fixed_by_code" if decision.fixed else "still_present")
         if status not in grouped:
             status = "unverifiable"
-        grouped[status].append(
-            (decision.path, decision.line, _thread_title(decision.body), decision.evidence)
-        )
+        grouped[status].append(_public_thread_evidence(decision, public_titles))
     for decision in historical_by_key.values():
-        grouped["resolved_before_audit"].append(
-            (decision.path, decision.line, _thread_title(decision.body), decision.evidence)
-        )
+        grouped["resolved_before_audit"].append(_public_thread_evidence(decision, public_titles))
     return grouped
 
 
@@ -469,6 +500,444 @@ def _coverage_path(path: str) -> str:
     path = path.replace("\r", "\\r").replace("\n", "\\n")
     fence = "`" * (max(map(len, re.findall(r"`+", path)), default=0) + 1)
     return f"{fence} {path} {fence}"
+
+
+def _github_source(repository: str, sha: str, path: str, line: int) -> str:
+    """Format a pinned file location. Incomplete references cannot certify a rejection."""
+    if not (
+        isinstance(repository, str)
+        and isinstance(sha, str)
+        and isinstance(path, str)
+        and re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", repository)
+        and repository.rsplit("/", 1)[1] not in {".", ".."}
+        and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha or "", re.I)
+        and path
+        and not any(part in {"", ".", ".."} for part in path.split("/"))
+        and type(line) is int
+        and line > 0
+    ):
+        return ""
+    label = _link_text(f"{repository}@{sha[:12]} · {path}:{line}")
+    return f"[{label}](https://github.com/{repository}/blob/{sha}/{quote(path)}#L{line})"
+
+
+def _decision_key(path: str, line: int, title: str) -> tuple[str, int, str]:
+    return path, line, " ".join(title.casefold().split())
+
+
+def mark_unanchorable_verdicts(verification: dict, dropped: list[ReviewComment]) -> None:
+    """Keep a proven finding actionable when GitHub cannot anchor its range."""
+    dropped_keys = {_decision_key(c.path, c.line, c.title): c for c in dropped}
+    for row in verification.get("verdicts") or []:
+        if not isinstance(row, dict) or not (
+            row.get("disposition") == "accepted"
+            or (not row.get("disposition") and row.get("stage") == "self_critique_verified")
+        ):
+            continue
+        comment = dropped_keys.get(
+            _decision_key(row.get("path", ""), row.get("line", 0), row.get("title") or "")
+        )
+        if comment is not None:
+            row["publication_status"] = "unanchorable"
+            row["publication_reason"] = (
+                "Verified, but GitHub cannot anchor this range in the PR diff."
+            )
+            row["severity"] = comment.severity.name.lower()
+            if comment.end_line:
+                row["end_line"] = comment.end_line
+
+
+@dataclass
+class _FindingDecision:
+    path: str
+    line: int
+    title: str
+    reason: str
+    severity: str = ""
+    sources: tuple[str, ...] = ()
+    display_title: str = ""
+    unanchorable: bool = False
+
+    @property
+    def key(self) -> tuple[str, int, str]:
+        return _decision_key(self.path, self.line, self.title)
+
+    def markdown(self, label: str, byte_budget: int) -> str:
+        location = f"{self.path}:{self.line}" if self.line > 0 else self.path
+        line = f"- **{label}** · {_link_text(self.display_title or self.title)} · `{_code_span(location)}`"
+        if self.reason:
+            line += " — " + _link_text(self.reason)
+        remaining = byte_budget - len(line.encode()) - 80
+        for index, source in enumerate(self.sources):
+            remaining -= len(source.encode()) + 4
+            if remaining < 0:
+                omitted = len(self.sources) - index
+                line += f" · {omitted} more source{'s' if omitted != 1 else ''} in the manifest"
+                break
+            line += (" · " if index == 0 else ", ") + source
+        return line
+
+
+_DECISION_LABELS = {
+    "new": "New findings",
+    "prior": "Open prior findings",
+    "pending": "Pending evidence",
+    "discarded": "Discarded with evidence",
+}
+
+
+def _finding_decisions(
+    manifest: dict,
+    comments: list[ReviewComment],
+    prior: list[ThreadDecision],
+    previously_resolved: set[str],
+    held: list[ReviewComment],
+) -> tuple[dict[str, list[_FindingDecision]], dict[tuple[str, int, str], str]]:
+    # The reviewer and the verifier can name the same candidate. Use its exact
+    # position as well as its title: distinct findings can share a line.
+    findings: dict[tuple[str, int, str], tuple[str, _FindingDecision]] = {}
+    for comment in held:
+        entry = _FindingDecision(
+            comment.path, comment.line, comment.title, "Additional evidence is needed."
+        )
+        findings[entry.key] = ("pending", entry)
+
+    accepted: dict[tuple[str, int, str], _FindingDecision] = {}
+    public_titles: dict[tuple[str, int, str], str] = {}
+    for row in (manifest.get("finding_verification") or {}).get("verdicts", []):
+        if not isinstance(row, dict) or not row.get("title") or not row.get("path"):
+            continue
+        sources = []
+        private_refs = []
+        pinned = False
+        for ref in row.get("sources") or []:
+            if not isinstance(ref, dict):
+                continue
+            repository = ref.get("repository") or ""
+            link = _github_source(
+                repository, ref.get("sha", ""), ref.get("path", ""), ref.get("line", 0)
+            )
+            pinned = pinned or bool(link)
+            if str(repository).casefold() != manifest["repository"].casefold():
+                private_refs.append(ref)
+            elif link and link not in sources:
+                sources.append(link)
+        reason = row.get("reason") or ""
+        entry = _FindingDecision(
+            row["path"], row.get("line") or 0, row["title"], reason, sources=tuple(sources)
+        )
+        if private_refs:
+            # The authenticated manifest retains the verdict verbatim. Its source
+            # coordinates, excerpts, and model rationale can disclose a private consumer.
+            entry.reason = _PRIVATE_EVIDENCE_NOTE
+            # Free-form titles can paraphrase a private source without mentioning
+            # its path. Distinguish separate claims posted to the same GitHub anchor.
+            reference = hashlib.sha256(entry.key[2].encode()).hexdigest()[:12]
+            entry.display_title = f"Cross-repository finding ({reference})"
+            public_titles[entry.key] = entry.display_title
+        disposition = row.get("disposition")
+        if disposition == "accepted" or (
+            not disposition and row.get("stage") == "self_critique_verified"
+        ):
+            accepted[entry.key] = entry
+            if row.get("publication_status") == "unanchorable":
+                publication_reason = (
+                    row.get("publication_reason")
+                    or "Verified, but GitHub cannot anchor the comment."
+                )
+                entry.reason = f"{publication_reason} {entry.reason}".strip()
+                entry.unanchorable = True
+                entry.severity = (row.get("severity") or "").lower()
+                findings[entry.key] = ("pending", entry)
+            else:
+                findings.pop(entry.key, None)
+        else:
+            # Older "unsupported" grades have no per-finding source. Neither
+            # those nor a failed lookup demonstrate that the claim was false.
+            group = (
+                "discarded"
+                if disposition == "discarded" and pinned and reason.strip()
+                else "pending"
+            )
+            findings[entry.key] = (group, entry)
+
+    for comment in comments:
+        entry = _FindingDecision(
+            comment.path, comment.line, comment.title, comment.body, comment.severity.name.lower()
+        )
+        if verdict := accepted.get(entry.key):
+            entry.reason = verdict.reason or entry.reason
+            entry.sources = verdict.sources
+            entry.display_title = verdict.display_title
+        findings[entry.key] = ("new", entry)
+
+    for thread in prior:
+        status = thread.status or ("fixed_by_code" if thread.fixed else "still_present")
+        if thread.thread_id in previously_resolved or status in {
+            "fixed_by_code",
+            "resolved_before_audit",
+        }:
+            continue
+        entry = _FindingDecision(
+            thread.path,
+            thread.line,
+            _thread_title(thread.body),
+            thread.evidence,
+            parse_bot_comment_metadata(thread.body)["severity"],
+        )
+        if entry.key in public_titles:
+            entry.display_title = public_titles[entry.key]
+            entry.reason = _PRIVATE_EVIDENCE_NOTE
+        group = "pending" if status == "unverifiable" else "prior"
+        if status == "rejected_false_positive":
+            if entry.key in findings and findings[entry.key][0] == "new":
+                continue
+            verified_sources = tuple(
+                link
+                for ref in thread.sources
+                if ref.get("repository") == manifest["repository"]
+                and ref.get("sha") == manifest["head_sha"]
+                if (
+                    link := _github_source(
+                        ref["repository"], ref["sha"], ref.get("path", ""), ref.get("line", 0)
+                    )
+                )
+            )
+            group = "discarded" if verified_sources and thread.evidence.strip() else "pending"
+            entry.sources = verified_sources
+        findings[entry.key] = (group, entry)
+
+    groups: dict[str, list[_FindingDecision]] = {key: [] for key in _DECISION_LABELS}
+    for group, item in findings.values():
+        groups[group].append(item)
+    return groups, public_titles
+
+
+def _technical_confidence(
+    manifest: dict,
+    groups: dict[str, list[_FindingDecision]],
+    *,
+    failed_chunks: int,
+    total_chunks: int,
+    security_failed: bool,
+    dependency_failed: bool,
+) -> tuple[int, str]:
+    counts = manifest["counts"]
+    reviewed = counts["reviewed"]
+    limits = []
+    if not reviewed:
+        limits.append((1, "No files were reviewed"))
+    if not manifest["inventory_complete"]:
+        limits.append((3, "the file inventory is incomplete"))
+    if counts["failed"] or counts["pending"]:
+        limits.append((3, f"{counts['pending']} files pending and {counts['failed']} failed"))
+    if failed_chunks:
+        limits.append((3, f"{failed_chunks} of {total_chunks} review chunks failed"))
+    if security_failed:
+        limits.append((3, "the security pass did not finish"))
+    if dependency_failed or manifest.get("related_pending"):
+        limits.append((3, "dependency or consumer evidence is incomplete"))
+    verification = manifest.get("finding_verification") or {}
+    if verification.get("prior_inventory") == "unavailable":
+        limits.append((3, "the inventory of prior PR threads could not be checked"))
+    elif manifest.get("verification_pending"):
+        limits.append((3, "the finding verifier did not finish"))
+    if verification.get("status") in {"partial", "unavailable", "budget_exhausted"} and not any(
+        row.get("disposition") for row in verification.get("verdicts", []) if isinstance(row, dict)
+    ):
+        limits.append((3, "the finding verifier's source lookup was incomplete"))
+    unanchorable = [item for item in groups["pending"] if item.unanchorable]
+    if unanchorable:
+        count = len(unanchorable)
+        limits.append(
+            (3, f"GitHub cannot anchor {count} verified finding{'s' if count != 1 else ''}")
+        )
+    count = len(groups["pending"]) - len(unanchorable)
+    if count:
+        limits.append(
+            (3, f"{count} {'candidate needs' if count == 1 else 'candidates need'} evidence")
+        )
+    if groups["prior"]:
+        count = len(groups["prior"])
+        limits.append(
+            (3, f"{count} prior {'finding remains' if count == 1 else 'findings remain'} open")
+        )
+    active = groups["new"] + groups["prior"] + unanchorable
+    blockers = sum(item.severity == "blocker" for item in active)
+    warnings = sum(item.severity == "warning" for item in active)
+    if blockers:
+        limits.append((2, f"{blockers} open blocker{'s' if blockers != 1 else ''}"))
+    elif warnings >= 3:
+        limits.append((3, f"{warnings} open warnings"))
+    elif groups["new"]:
+        count = len(groups["new"])
+        limits.append((4, f"{count} new finding{'s' if count != 1 else ''} to review"))
+    reasons = [text for score, text in limits]
+    if reviewed:
+        reasons.insert(0, f"{reviewed} file{'s' if reviewed != 1 else ''} reviewed")
+    if not limits:
+        reasons.append("no open findings")
+    return min((score for score, _ in limits), default=5), ", ".join(reasons) + "."
+
+
+@dataclass
+class TechnicalVerdict:
+    score: int
+    reason: str
+    groups: dict[str, list[_FindingDecision]]
+    public_titles: dict[tuple[str, int, str], str]
+
+    def record(self) -> dict:
+        return {
+            "score": self.score,
+            "reason": self.reason,
+            "counts": {key: len(items) for key, items in self.groups.items()},
+        }
+
+    def new_findings(self, comments: list[ReviewComment]) -> list[ReviewComment]:
+        keys = {item.key for item in self.groups["new"]}
+        unique = {}
+        for comment in comments:
+            key = _decision_key(comment.path, comment.line, comment.title)
+            if key in keys:
+                unique.setdefault(key, comment)
+        return list(unique.values())
+
+    def public_review(self, result: ReviewResult) -> ReviewResult:
+        if not self.public_titles:
+            return result
+        manifest = result.coverage_manifest or {}
+        link = (
+            f"[Open the full evidence]({manifest['url']})."
+            if manifest.get("url")
+            else f"See coverage manifest `{manifest.get('id', '')}` in the Mira dashboard."
+        )
+        comments = []
+        for comment in result.comments:
+            title = self.public_titles.get(_decision_key(comment.path, comment.line, comment.title))
+            if title is not None:
+                comment = replace(
+                    comment,
+                    title=title,
+                    body=f"The evidence is in another repository. {link}",
+                    agent_prompt=None,
+                    suggestion=None,
+                    existing_code="",
+                )
+            comments.append(comment)
+        # Summaries and key issues are independently generated text; they can
+        # repeat the same restricted evidence without naming its source.
+        summary = f"Technical approval confidence {self.score}/5. {self.reason} {link}"
+        issues = []
+        for issue in result.key_issues:
+            candidates = [c for c in comments if c.path == issue.path]
+            if candidates:
+                target = min(candidates, key=lambda c: abs(c.line - issue.line))
+                issues.append(KeyIssue(target.title, issue.path, issue.line))
+        return ReviewResult(
+            comments=comments,
+            key_issues=issues,
+            summary=summary if result.summary else "",
+            pr_summary_block=summary if result.pr_summary_block else "",
+        )
+
+
+def assess_technical_review(
+    manifest: dict,
+    *,
+    comments: list[ReviewComment],
+    prior: list[ThreadDecision],
+    previously_resolved: set[str],
+    held: list[ReviewComment],
+    failed_chunks: int,
+    total_chunks: int,
+    security_failed: bool,
+    dependency_failed: bool,
+    walkthrough_confidence: WalkthroughConfidenceScore | None,
+) -> TechnicalVerdict:
+    groups, public_titles = _finding_decisions(manifest, comments, prior, previously_resolved, held)
+    score, reason = _technical_confidence(
+        manifest,
+        groups,
+        failed_chunks=failed_chunks,
+        total_chunks=total_chunks,
+        security_failed=security_failed,
+        dependency_failed=dependency_failed,
+    )
+    if walkthrough_confidence is not None and walkthrough_confidence.score < score:
+        score = walkthrough_confidence.score
+        reason += (
+            " The walkthrough also identified concerns."
+            if public_titles
+            else " " + _single_line(walkthrough_confidence.reason, 450)
+        )
+    return TechnicalVerdict(score, reason, groups, public_titles)
+
+
+def prior_finding_records(
+    threads: list[ThreadDecision], previously_resolved: set[str]
+) -> list[dict]:
+    return [
+        {
+            "thread_id": t.thread_id,
+            "path": t.path,
+            "line": t.line,
+            "title": _thread_title(t.body),
+            "severity": parse_bot_comment_metadata(t.body)["severity"],
+            "status": t.status or ("fixed_by_code" if t.fixed else "still_present"),
+            "reason": t.evidence,
+            "sources": list(t.sources),
+            "previously_resolved": t.thread_id in previously_resolved,
+        }
+        for t in threads
+    ]
+
+
+def _decision_lines(
+    groups: dict[str, list[_FindingDecision]], manifest: dict, *, byte_budget: int
+) -> list[str]:
+    lines = [
+        "",
+        " · ".join(f"**{label}:** {len(groups[key])}" for key, label in _DECISION_LABELS.items()),
+    ]
+    if not any(groups.values()):
+        return lines
+    link = (
+        f"[All candidate verdicts and sources]({manifest['url']})"
+        if manifest["url"]
+        else f"Coverage manifest `{manifest['id']}` (Mira dashboard)"
+    )
+    if groups["prior"]:
+        link += f" · [PR review threads](https://github.com/{manifest['repository']}/pull/{manifest['pr_number']}/files)"
+    lines.extend(["", link, ""])
+    # Show one example from each category even when a large group overflows.
+    preview_budget = (byte_budget - len("\n".join(lines).encode()) - 500) // sum(
+        bool(items) for items in groups.values()
+    )
+    for key, items in groups.items():
+        if items:
+            lines.append(items[0].markdown(_DECISION_LABELS[key], preview_budget))
+    remaining = sum(max(0, len(items) - 1) for items in groups.values())
+    if remaining:
+        lines.extend(
+            ["", "<details>", f"<summary>More finding decisions ({remaining})</summary>", ""]
+        )
+        size = len("\n".join(lines).encode())
+        shown = 0
+        for key, items in groups.items():
+            for item in items[1:]:
+                line = item.markdown(_DECISION_LABELS[key], byte_budget - size)
+                size += len(line.encode()) + 1
+                if size > byte_budget:
+                    break
+                lines.append(line)
+                shown += 1
+        if remaining > shown:
+            lines.append(
+                f"\n{remaining - shown} additional decisions exceed the comment size limit. {link}"
+            )
+        lines.extend(["", "</details>"])
+    return lines
 
 
 def _coverage_manifest_lines(manifest: dict, *, byte_budget: int) -> list[str]:
@@ -832,6 +1301,7 @@ def build_compact_audit_report(
     failed_chunks: int = 0,
     total_chunks: int = 0,
     security_failed: bool = False,
+    dependency_failed: bool = False,
     failure_notice: str = "",
     unverified_findings: list[ReviewComment] | None = None,
     audit_progress: str = "",
@@ -840,6 +1310,8 @@ def build_compact_audit_report(
     narrative_flows: list[dict] | None = None,
     narrative_url: str = "",
     marker_base_sha: str = "",
+    previously_resolved_ids: set[str] | None = None,
+    technical_verdict: TechnicalVerdict | None = None,
 ) -> str:
     """Render one high-signal, immutable audit comment for a reviewed SHA."""
     parts = [
@@ -848,6 +1320,30 @@ def build_compact_audit_report(
         "",
         _single_line(walkthrough.summary, 700),
     ]
+    if coverage_manifest is not None:
+        if technical_verdict is None:
+            technical_verdict = assess_technical_review(
+                coverage_manifest,
+                comments=new_findings,
+                prior=[*decisions, *unverifiable_threads],
+                previously_resolved=previously_resolved_ids or set(),
+                held=unverified_findings or [],
+                failed_chunks=failed_chunks,
+                total_chunks=total_chunks,
+                security_failed=security_failed,
+                dependency_failed=dependency_failed,
+                walkthrough_confidence=walkthrough.confidence_score,
+            )
+        parts.extend(
+            [
+                "",
+                f"**Technical approval confidence:** {technical_verdict.score}/5 · {technical_verdict.reason}",
+            ]
+        )
+        new_findings = technical_verdict.new_findings(new_findings)
+        total_comments = len(new_findings)
+        existing_issues = len(technical_verdict.groups["prior"])
+    decision_position = len(parts)
 
     if pending_narrative_diagram is not None:
         parts.extend(
@@ -866,11 +1362,11 @@ def build_compact_audit_report(
             ]
         )
 
-    if walkthrough.confidence_score:
+    if coverage_manifest is None and walkthrough.confidence_score:
         confidence = walkthrough.confidence_score
         verdict = confidence.label or "Reviewed"
         parts.extend(["", f"**Verdict:** {verdict} · confidence {confidence.score}/5"])
-        if (failed_chunks or security_failed) and confidence.reason:
+        if confidence.reason:
             parts.append(_single_line(confidence.reason, 450))
     if failure_notice:
         parts.extend(["", "**Review failed**", "", failure_notice])
@@ -951,6 +1447,7 @@ def build_compact_audit_report(
         new_findings=new_findings,
         unverifiable_threads=unverifiable_threads,
         historical_resolved_threads=historical_resolved_threads,
+        public_titles=technical_verdict.public_titles if technical_verdict else None,
     )
     parts.extend(
         [
@@ -990,7 +1487,7 @@ def build_compact_audit_report(
             f"> {len(skipped_paths)} of {total} files were skipped. "
             f"Use `@{bot_name} review-rest` for the remainder."
         )
-    if unverified_findings:
+    if unverified_findings and coverage_manifest is None:
         parts.extend(["", "<details>", "<summary>Worth a look (not verified)</summary>", ""])
         parts.extend(
             f"- `{_code_span(finding.path)}:{finding.line}` · {_single_line(finding.title)}"
@@ -1024,6 +1521,12 @@ def build_compact_audit_report(
         # manifest contains the complete lists even when an inline copy won't fit.
         reserved_bytes = _NARRATIVE_BYTES if pending_narrative_diagram is not None else 0
         byte_budget = 58_000 - reserved_bytes - len("\n".join(parts).encode("utf-8"))
+        if technical_verdict is not None:
+            details = _decision_lines(
+                technical_verdict.groups, coverage_manifest, byte_budget=byte_budget - 1000
+            )
+            parts[decision_position:decision_position] = details
+            byte_budget -= len("\n".join(details).encode("utf-8")) + 1
         parts.extend(_coverage_manifest_lines(coverage_manifest, byte_budget=byte_budget))
     else:
         technical_evidence = impact.technical_evidence_lines()

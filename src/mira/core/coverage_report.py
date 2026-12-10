@@ -183,10 +183,16 @@ def _attach_trace(report: dict, trace: ReviewTrace) -> None:
 async def persist_coverage_manifest(
     pr: PRInfo, payload: dict, *, job_id: int | None = None, trace: ReviewTrace | None = None
 ) -> dict:
+    return await save_coverage_manifest(
+        build_coverage_manifest(pr, payload, job_id=job_id), trace=trace
+    )
+
+
+async def save_coverage_manifest(report: dict, *, trace: ReviewTrace | None = None) -> dict:
+    """Save the immutable inventory with the technical assessment of that same inventory."""
     from mira.ai.api import get_store
     from mira.dashboard.api import _app_db
 
-    report = build_coverage_manifest(pr, payload, job_id=job_id)
     store = get_store(_app_db)
     if trace is not None:
         _attach_trace(report, trace)

@@ -66,15 +66,53 @@ interface RelatedReference {
   line?: number
 }
 
+interface FindingVerdict {
+  stage: string
+  disposition?: "accepted" | "pending" | "discarded"
+  title?: string
+  publication_status?: string
+  publication_reason?: string
+  path: string
+  line: number
+  reason: string
+  sources?: RelatedReference[]
+}
+
+const priorStatuses = {
+  still_present: "Sigue presente",
+  unverifiable: "Pendiente de verificar",
+  outdated_or_moved: "Ubicación cambiada",
+  fixed_by_code: "Corregido en el código",
+  rejected_false_positive: "Descartado",
+  resolved_before_audit: "Resuelto antes de la auditoría",
+}
+
 function relatedSourceUrl(reference: RelatedReference) {
   const { repository, sha, path, line } = reference
   const segments = path.split("/")
   if (!/^[A-Za-z0-9-]+\/[A-Za-z0-9_.-]+$/.test(repository) ||
       repository.endsWith("/.") || repository.endsWith("/..") ||
-      !/^[a-f0-9]{40,64}$/i.test(sha) ||
+      !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sha) ||
       segments.some((segment) => !segment || segment === "." || segment === "..")) return null
   const encodedPath = segments.map(encodeURIComponent).join("/")
   return `https://github.com/${repository}/blob/${sha}/${encodedPath}${line ? "#L" + line : ""}`
+}
+
+function EvidenceLinks({ sources, platform }: { sources?: RelatedReference[]; platform?: string }) {
+  if (!sources?.length) return null
+  return (
+    <ul aria-label="Evidencia de la decisión" className="space-y-1">
+      {sources.map((ref) => {
+        const href = platform === "github" ? relatedSourceUrl(ref) : null
+        const location = `${ref.repository}@${ref.sha.slice(0, 9)} · ${ref.path}${ref.line ? ":" + ref.line : ""}`
+        return (
+          <li className="break-all text-xs" key={location}>
+            {href ? <a className="underline underline-offset-2" href={href} target="_blank" rel="noreferrer">{location}</a> : location}
+          </li>
+        )
+      })}
+    </ul>
+  )
 }
 
 interface CoverageManifest {
@@ -94,10 +132,13 @@ interface CoverageManifest {
   groups: CoverageGroup[]
   related_context: RelatedReference[]
   verification_pending?: boolean
+  validation?: { kind: string; original_manifest_id: string; app_revision: string; reused_review_batches: number }
+  technical_verdict?: { score: number; reason: string; counts: { new: number; prior: number; pending: number; discarded: number } }
   finding_verification?: {
     status: string
-    sources: RelatedReference[]
-    verdicts: { stage: string; path: string; line: number; reason: string; evidence?: string }[]
+    sources?: RelatedReference[]
+    verdicts: FindingVerdict[]
+    prior_findings?: { thread_id: string; path: string; line: number; title: string; status: keyof typeof priorStatuses; reason: string; sources?: RelatedReference[] }[]
   } | null
   findings?: { path: string; line: number; severity: string; title: string; body: string }[]
   related_pending?: number
@@ -169,7 +210,26 @@ export function ReviewCoveragePage() {
         <>
           <div className="space-y-2 rounded-lg border bg-card p-3">
             <p className="font-medium">{manifest.repository} #{manifest.pr_number}{manifest.strategy_revision === "v4" ? " · V4" : manifest.strategy_revision === "bounded" ? " · Lotes protegidos" : ""}</p>
+            {manifest.validation?.kind === "historical_replay" && (
+              <p className="text-sm">
+                Validación retrospectiva con MIRA <code>{manifest.validation.app_revision.slice(0, 12)}</code>
+                {" · "}{manifest.validation.reused_review_batches} lotes de revisión reutilizados.
+                { /^[a-f0-9]{32}$/.test(manifest.validation.original_manifest_id) && (
+                  <> <Link className="underline underline-offset-2" to={`/advisory-jobs/coverage/${manifest.validation.original_manifest_id}`}>Ver la auditoría original</Link></>
+                )}
+              </p>
+            )}
             <p className="text-sm">{manifest.complete ? "Cobertura completa" : "Cobertura incompleta"} · {formatDateTime(manifest.created_at)}</p>
+            {manifest.technical_verdict && (
+              <div className="space-y-1 rounded-md border px-3 py-2 text-sm">
+                <p className="font-medium">Certeza de aprobación · {manifest.technical_verdict.score}/5</p>
+                <p>{manifest.technical_verdict.reason}</p>
+                <p className="text-muted-foreground">
+                  Nuevos {manifest.technical_verdict.counts.new} · Previos abiertos {manifest.technical_verdict.counts.prior}
+                  {" · "}Pendientes de verificar {manifest.technical_verdict.counts.pending} · Descartados {manifest.technical_verdict.counts.discarded}
+                </p>
+              </div>
+            )}
             {!manifest.inventory_complete && <p className="text-sm">El inventario de cambios quedó incompleto.</p>}
             <dl className="grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
               <dt>SHA auditado</dt><dd className="break-all font-mono">{manifest.head_sha}</dd>
@@ -259,15 +319,38 @@ export function ReviewCoveragePage() {
                 Verificación de hallazgos ({manifest.finding_verification.verdicts.length})
               </summary>
               <p className="my-2 text-sm text-muted-foreground">
-                {manifest.finding_verification.sources.length} referencias específicas del cambio.
+                {manifest.finding_verification.sources?.length ?? 0} referencias específicas del cambio.
                 {manifest.finding_verification.status === "partial" && " Búsqueda incompleta."}
               </p>
               <ul className="divide-y text-sm">
-                {manifest.finding_verification.verdicts.map((item, index) => (
-                  <li className="space-y-1 break-words py-2" key={index}>
-                    <strong>{item.stage === "self_critique_verified" ? "Conservado" : "Retenido"}</strong>
-                    <span className="ml-2 break-all">{item.path}:{item.line}</span>
-                    <p>{item.reason}</p>
+                {manifest.finding_verification.verdicts.map((item, index) => {
+                  const disposition = item.disposition ?? (item.stage === "self_critique_verified" ? "accepted" : "pending")
+                  const label = item.publication_status === "unanchorable"
+                    ? "Verificado · Pendiente de publicar en la línea"
+                    : { accepted: "Verificado", pending: "Pendiente", discarded: "Descartado" }[disposition]
+                  return (
+                    <li className="space-y-1.5 break-words py-2" key={index}>
+                      <p><strong>{label}</strong>{item.title && ` · ${item.title}`}</p>
+                      <code className="block break-all text-xs text-muted-foreground">{item.path}:{item.line}</code>
+                      <p>{item.reason}</p>
+                      {item.publication_reason && <p>{item.publication_reason}</p>}
+                      <EvidenceLinks sources={item.sources} platform={manifest.platform} />
+                    </li>
+                  )
+                })}
+              </ul>
+            </details>
+          )}
+          {!!manifest.finding_verification?.prior_findings?.length && (
+            <details className="rounded-lg border bg-card p-3">
+              <summary className="cursor-pointer font-medium">Seguimiento de hilos previos ({manifest.finding_verification.prior_findings.length})</summary>
+              <ul className="mt-2 divide-y text-sm">
+                {manifest.finding_verification.prior_findings.map((item) => (
+                  <li className="space-y-1 break-words py-2" key={item.thread_id}>
+                    <p><strong>{priorStatuses[item.status] ?? item.status}</strong>{item.title && ` · ${item.title}`}</p>
+                    <code className="block break-all text-xs text-muted-foreground">{item.path}{item.line ? ":" + item.line : ""}</code>
+                    {item.reason && <p>{item.reason}</p>}
+                    <EvidenceLinks sources={item.sources} platform={manifest.platform} />
                   </li>
                 ))}
               </ul>

@@ -44,8 +44,11 @@ from mira.core.patch_archive import ArchivedPatch
 from mira.core.priority import rank_files
 from mira.core.review_reports import (
     analyze_pr_impact,
+    assess_technical_review,
     audit_comment_marker,
     build_compact_audit_report,
+    mark_unanchorable_verdicts,
+    prior_finding_records,
 )
 from mira.core.review_snapshot import ReviewSnapshot
 from mira.core.symbol_consumers import exported_symbols
@@ -1257,6 +1260,23 @@ class ReviewEngine:
                         self.bot_name,
                         **({"discussion": True} if self.trial_arm == "v3" else {}),
                     )
+                rejection_lookup = None
+                if self._defer_narrative and self._review_snapshot is not None:
+                    from mira.core.evidence_sources import FindingEvidenceReader
+                    from mira.core.finding_context import missing_finding_context
+
+                    reader = FindingEvidenceReader(
+                        self.provider,
+                        exclude_patterns=self.config.filter.exclude_patterns,
+                        ignored_path=self._review_snapshot.ignored_reason,
+                    )
+
+                    async def lookup(finding, reason):
+                        return await missing_finding_context(
+                            reader, pr_info, pr_info.head_sha, finding, reason
+                        )
+
+                    rejection_lookup = lookup
                 return await resolve_verified_threads(
                     self.provider,
                     self.llm,
@@ -1267,6 +1287,7 @@ class ReviewEngine:
                     adaptive_audit=self.config.review.adaptive_audit or self._defer_narrative,
                     records=frozen_threads,
                     focused=self._defer_narrative,
+                    rejection_lookup=rejection_lookup,
                 )
             except Exception as exc:
                 logger.warning("Thread resolution failed, continuing: %s", exc)
@@ -1291,11 +1312,11 @@ class ReviewEngine:
             return await self.provider.get_pr_diff(pr_info)
 
         diff_work = self._track_stage("ingestion", _fetch_review_diff())
-        if self._snapshot_guard is not None:
+        if self._snapshot_guard is not None or self._defer_narrative:
             # The GitHub pull diff endpoint follows the live branch. Check the
             # head again after fetching the diff, before any model or thread action.
             diff_text = await diff_work
-            if not await self._snapshot_guard():
+            if self._snapshot_guard is not None and not await self._snapshot_guard():
                 raise ReviewSnapshotChanged("The PR changed during ingestion")
             thread_result = await _resolve_threads()
         else:
@@ -1330,6 +1351,7 @@ class ReviewEngine:
         is_review_rest = getattr(self, "_review_only_paths", None) is not None
         resolved_thread_dicts: list[dict] = []
         all_bot_threads: list[BotThreadRecord] = []
+        prior_inventory_available = False
         try:
             if self.bot_name and self.provider is not None and self._can_publish():
                 all_bot_threads = (
@@ -1341,6 +1363,7 @@ class ReviewEngine:
                         **({"discussion": True} if self.trial_arm == "v3" else {}),
                     )
                 )
+                prior_inventory_available = True
                 self._prior_threads = all_bot_threads
                 if all_bot_threads and not is_review_rest:
                     review_round = 2
@@ -1571,16 +1594,6 @@ class ReviewEngine:
 
             raise
 
-        if result.coverage_manifest and not self.dry_run:
-            from mira.core.coverage_report import persist_coverage_manifest
-
-            result.coverage_manifest = await persist_coverage_manifest(
-                pr_info,
-                result.coverage_manifest,
-                job_id=self.trace.job_id if self.trace else None,
-                trace=self.trace,
-            )
-
         # The final walkthrough must land after the in-progress one, or it gets
         # overwritten on fast PRs and stays stuck on "in progress".
         notify_task = getattr(self, "_walkthrough_notify_task", None)
@@ -1591,6 +1604,7 @@ class ReviewEngine:
         # Inline comments must anchor to lines in the PR's diff vs base, or
         # GitHub 422s them at posting time and the key-issues table ends up
         # naming findings with no inline attached. Drop them here and re-sync.
+        unanchorable: list[ReviewComment] = []
         if result.comments:
             kept, unanchorable = _drop_unanchorable_comments(
                 result.comments, _diff_line_map(full_diff_text)
@@ -1647,16 +1661,101 @@ class ReviewEngine:
                 result.skipped_reason or "Walkthrough was not generated.",
             )
 
+        previously_resolved = {thread.thread_id for thread in all_bot_threads if thread.is_resolved}
+        decided_ids = {decision.thread_id for decision in thread_decisions}
+        unverifiable_threads: list[ThreadDecision] = []
+        historical_resolved_threads: list[ThreadDecision] = []
+        for thread in all_bot_threads:
+            if thread.thread_id in decided_ids:
+                continue
+            if thread.is_resolved:
+                status = "resolved_before_audit"
+                reason = "The review thread was already resolved before this audit; the cause was not re-adjudicated."
+                group = historical_resolved_threads
+            else:
+                status = "unverifiable"
+                reason = "Automatic verification did not complete for this finding."
+                group = unverifiable_threads
+            group.append(
+                ThreadDecision(
+                    thread.thread_id,
+                    thread.path,
+                    thread.line,
+                    thread.body,
+                    fixed=False,
+                    status=status,
+                    evidence=reason,
+                )
+            )
+
+        technical_verdict = None
+        public_result = result
+        if result.coverage_manifest and not self.dry_run:
+            from mira.core.coverage_report import build_coverage_manifest, save_coverage_manifest
+
+            manifest = build_coverage_manifest(
+                pr_info, result.coverage_manifest, job_id=self.trace.job_id if self.trace else None
+            )
+            prior_findings = [
+                *thread_decisions,
+                *unverifiable_threads,
+                *historical_resolved_threads,
+            ]
+            manifest["finding_verification"] = {
+                **(manifest["finding_verification"] or {}),
+                "prior_findings": prior_finding_records(prior_findings, previously_resolved),
+            }
+            if unanchorable:
+                mark_unanchorable_verdicts(manifest["finding_verification"], unanchorable)
+            if self._defer_narrative and not prior_inventory_available:
+                manifest["finding_verification"]["prior_inventory"] = "unavailable"
+            if self._defer_narrative and (
+                not prior_inventory_available
+                or any(
+                    t.status == "unverifiable" and t.thread_id not in previously_resolved
+                    for t in prior_findings
+                )
+            ):
+                result.verification_pending = manifest["verification_pending"] = True
+            technical_verdict = assess_technical_review(
+                manifest,
+                comments=result.comments,
+                prior=prior_findings,
+                previously_resolved=previously_resolved,
+                held=result.unverified_findings,
+                failed_chunks=len(result.failed_chunks),
+                total_chunks=result.total_chunks,
+                security_failed=bool(result.security_failures),
+                dependency_failed=bool(result.dependency_failures),
+                walkthrough_confidence=compact_walkthrough.confidence_score
+                if compact_walkthrough
+                else None,
+            )
+            manifest["technical_verdict"] = technical_verdict.record()
+            manifest["findings"] = [
+                {
+                    "path": c.path,
+                    "line": c.line,
+                    "severity": c.severity.name.lower(),
+                    "title": c.title,
+                    "body": c.body,
+                    "source_pass": c.source_pass,
+                }
+                for c in technical_verdict.new_findings(result.comments)
+            ]
+            result.coverage_manifest = await save_coverage_manifest(manifest, trace=self.trace)
+            public_result = technical_verdict.public_review(result)
+
         if (
             self.config.review.pr_summary != "disable"
             and not self.dry_run
-            and result.pr_summary_block
+            and public_result.pr_summary_block
             and self._can_publish()
         ):
             try:
                 block = (
                     f"{PR_SUMMARY_START}\n## Summary by Mira\n\n"
-                    f"{result.pr_summary_block}\n{PR_SUMMARY_END}"
+                    f"{public_result.pr_summary_block}\n{PR_SUMMARY_END}"
                 )
                 current_body = await self.provider.get_pr_description(pr_info)
                 new_body = compose_pr_description(
@@ -1690,7 +1789,8 @@ class ReviewEngine:
                 )
             elif self._can_publish():
                 posted_comment_ids = (
-                    await self.provider.post_review(pr_info, result, bot_name=self.bot_name) or []
+                    await self.provider.post_review(pr_info, public_result, bot_name=self.bot_name)
+                    or []
                 )
         elif result.failed_chunks:
             logger.warning(
@@ -1763,36 +1863,6 @@ class ReviewEngine:
             and compact_walkthrough is not None
             and (finalize_history or (self._can_publish() and not current_sha_already_recorded))
         ):
-            decided_ids = {decision.thread_id for decision in thread_decisions}
-            unverifiable_threads = [
-                ThreadDecision(
-                    thread_id=thread.thread_id,
-                    path=thread.path,
-                    line=thread.line,
-                    body=thread.body,
-                    fixed=False,
-                    status="unverifiable",
-                    evidence="Automatic verification did not complete for this finding.",
-                )
-                for thread in all_bot_threads
-                if not thread.is_resolved and thread.thread_id not in decided_ids
-            ]
-            historical_resolved_threads = [
-                ThreadDecision(
-                    thread_id=thread.thread_id,
-                    path=thread.path,
-                    line=thread.line,
-                    body=thread.body,
-                    fixed=False,
-                    status="resolved_before_audit",
-                    evidence=(
-                        "The review thread was already resolved before this audit; "
-                        "the cause was not re-adjudicated."
-                    ),
-                )
-                for thread in all_bot_threads
-                if thread.is_resolved and thread.thread_id not in decided_ids
-            ]
             blast_radius_paths: list[str] = []
             impact_store = None
             try:
@@ -1853,6 +1923,7 @@ class ReviewEngine:
                     failed_chunks=len(result.failed_chunks),
                     total_chunks=result.total_chunks,
                     security_failed=bool(result.security_failures),
+                    dependency_failed=bool(result.dependency_failures),
                     failure_notice=failure_notice,
                     unverified_findings=unverified,
                     audit_progress=self.trace.markdown(final=True) if self.trace else "",
@@ -1865,6 +1936,7 @@ class ReviewEngine:
                     narrative_flows=narrative_flows,
                     narrative_url=narrative_url,
                     marker_base_sha=marker_base_sha,
+                    technical_verdict=technical_verdict,
                 )
                 comment_id = placeholder_id
                 if comment_id is None and (self._can_publish() or finalize_history):
@@ -1919,6 +1991,20 @@ class ReviewEngine:
                 archive = self._review_snapshot.diff if self._review_snapshot else None
                 assert self.trace is not None
                 try:
+                    if (
+                        self.trial_arm == "v3"
+                        and technical_verdict
+                        and technical_verdict.public_titles
+                    ):
+                        from mira.core.report_delivery import compact_messages
+
+                        # The narrative worker can still read the exact PR patch.
+                        # Specialist notes may paraphrase a non-public consumer.
+                        messages = compact_messages(
+                            pr_info.title, [], self.config.review.walkthrough_sequence_diagram
+                        )
+                    else:
+                        messages = self._deferred_walkthrough()
                     await _asyncio.to_thread(
                         self.trace.writer.store.enqueue_review_report,
                         self.trace.job_id,
@@ -1970,7 +2056,7 @@ class ReviewEngine:
                             "diagram_requested": self.config.review.walkthrough_sequence_diagram,
                             "compact_report": self.trial_arm == "v3"
                             and self._review_snapshot is not None,
-                            "messages": self._deferred_walkthrough(),
+                            "messages": messages,
                             "summary_status": "pending",
                             "diagram_status": "pending"
                             if self.config.review.walkthrough_sequence_diagram
@@ -3523,8 +3609,10 @@ class ReviewEngine:
         # filter can't, since confidence scores are LLM-generated too. Pass
         # the team's documented preferences so the critic doesn't strip
         # findings that enforce them as "style nits".
+        from mira.core.related_review_context import RelatedContext
+
         verification_pending = False
-        verification_sources = []
+        verification_sources: list[RelatedContext] = []
         source_status = "not_required"
         if final_comments and self.config.review.self_critique:
             # A dependency finding can land on a manifest that lost the size
@@ -3533,11 +3621,17 @@ class ReviewEngine:
             # drops the finding. Add those manifests back as evidence only.
             _selected = {f.path for f in filtered}
             critique_files = filtered + [f for f in manifest_candidates if f.path not in _selected]
-            strict = bool(snapshot and (self.config.review.adaptive_audit or self._defer_narrative))
+            strict_snapshot = (
+                snapshot if self.config.review.adaptive_audit or self._defer_narrative else None
+            )
+            pr: PRInfo | None = getattr(self, "_pr_info", None)
+            managed_pr = (
+                pr if (v3 or self._defer_narrative) and pr and pr.platform == "github" else None
+            )
             candidates = final_comments
             context_evidence = ""
             grounded_suggestions = []
-            if strict:
+            if strict_snapshot is not None:
                 from collections import Counter
 
                 locations = Counter((c.path, c.line) for c in candidates)
@@ -3574,56 +3668,127 @@ class ReviewEngine:
                     from mira.core.finding_context import finding_context
 
                     paths = list(dict.fromkeys(c.path for c in candidates))
-                    verification_sources, source_status = await finding_context(
-                        self.provider,
-                        self._pr_info,
-                        self._pr_info.head_sha,
-                        paths,
-                        "\n".join(f"{c.title} {c.body[:700]}" for c in candidates),
-                        known=related_contexts,
-                        symbols=exported_symbols([f for f in critique_files if f.path in paths])[
-                            :16
-                        ],
-                    )
+                    try:
+                        verification_sources, source_status = await finding_context(
+                            self.provider,
+                            self._pr_info,
+                            self._pr_info.head_sha,
+                            paths,
+                            "\n".join(f"{c.title} {c.body[:700]}" for c in candidates),
+                            known=related_contexts,
+                            symbols=exported_symbols(
+                                [f for f in critique_files if f.path in paths]
+                            )[:16],
+                        )
+                    except Exception as exc:
+                        logger.info("Initial finding lookup unavailable (%s)", type(exc).__name__)
+                        source_status = "unavailable"
                 references = list(
                     dict.fromkeys(
                         verification_sources
                         + [r for r in related_contexts if r.kind in {"consumer", "test"}]
                     )
                 )
-                context_evidence = (
-                    "\nVerified consumer evidence (read-only source):\n"
-                    + "\n".join(
-                        f"{r.repository}@{r.sha} {r.path}:{r.line} {r.symbol}\n{r.excerpt}"
-                        for r in references
-                    )[:8000]
-                )
+                if managed_pr is None:
+                    context_evidence = (
+                        "\nVerified consumer evidence (read-only source):\n"
+                        + "\n".join(
+                            f"{r.repository}@{r.sha} {r.path}:{r.line} {r.symbol}\n{r.excerpt}"
+                            for r in references
+                        )[:8000]
+                    )
                 if v3 or self._defer_narrative:
                     context_evidence += review_evidence.comparison(
                         critique_files,
                         candidates,
                         self._prior_threads,
-                        snapshot.merge_base,
+                        strict_snapshot.merge_base,
                         getattr(getattr(self, "_pr_info", None), "head_sha", ""),
                     )
             try:
-                final_comments = await self_critique(
-                    self.llm,
-                    candidates,
-                    learned_rules=learned_rules or None,
-                    custom_rules=custom_rules or None,
-                    indexing_llm=self.indexing_llm,
-                    diff_files=critique_files,
-                    audit=audit,
-                    held_back=held_back,
-                    **({"strict": True, "supporting_evidence": context_evidence} if strict else {}),
-                    **({"audit_verdicts": True} if v3 or self._defer_narrative else {}),
-                )
+                if managed_pr is not None and strict_snapshot is not None:
+                    from mira.core.evidence_sources import FindingEvidenceReader
+                    from mira.core.finding_context import missing_finding_context
+                    from mira.core.passes import verify_managed_findings
+
+                    reader = FindingEvidenceReader(
+                        self.provider,
+                        exclude_patterns=self.config.filter.exclude_patterns,
+                        ignored_path=strict_snapshot.ignored_reason,
+                    )
+                    repository, head_sha = (
+                        f"{managed_pr.owner}/{managed_pr.repo}",
+                        managed_pr.head_sha,
+                    )
+
+                    def permitted(ref):
+                        return reader.allowed(
+                            ref.path, own=ref.repository.casefold() == repository.casefold()
+                        )
+
+                    verification_sources = [r for r in verification_sources if permitted(r)]
+                    references = [r for r in references if permitted(r)]
+                    known = list(dict.fromkeys(related_contexts + verification_sources))
+
+                    async def lookup(finding, reason):
+                        refs, status = await missing_finding_context(
+                            reader,
+                            managed_pr,
+                            head_sha,
+                            finding,
+                            reason,
+                            known=known,
+                        )
+                        verification_sources.extend(refs)
+                        return refs, status
+
+                    verdicts = await verify_managed_findings(
+                        self.llm,
+                        candidates,
+                        repository=repository,
+                        sha=head_sha,
+                        diff_files=critique_files,
+                        references=references,
+                        lookup=lookup,
+                        learned_rules=learned_rules,
+                        custom_rules=custom_rules,
+                        indexing_llm=self.indexing_llm,
+                        supporting_evidence=context_evidence,
+                    )
+                    final_comments = []
+                    for candidate, verdict in zip(candidates, verdicts, strict=True):
+                        audit.append(verdict)
+                        if verdict["disposition"] == "accepted":
+                            final_comments.append(candidate)
+                        elif verdict["disposition"] == "pending":
+                            verification_pending = True
+                            held_back.append(candidate)
+                else:
+                    final_comments = await self_critique(
+                        self.llm,
+                        candidates,
+                        learned_rules=learned_rules or None,
+                        custom_rules=custom_rules or None,
+                        indexing_llm=self.indexing_llm,
+                        diff_files=critique_files,
+                        audit=audit,
+                        held_back=held_back,
+                        strict=strict_snapshot is not None,
+                        supporting_evidence=context_evidence,
+                        audit_verdicts=v3 or self._defer_narrative,
+                    )
             except Exception as exc:
-                if strict:
+                if strict_snapshot is not None:
                     verification_pending = True
                     held_back.extend(candidates)
                     final_comments = []
+                    if managed_pr is not None:
+                        from mira.core.passes import pending_finding_verdict
+
+                        audit.extend(
+                            pending_finding_verdict(c, "Finding verification did not finish.")
+                            for c in candidates
+                        )
                     audit.append({"stage": "verification_pending", "reason": type(exc).__name__})
                 logger.warning("Self-critique could not finish (%s)", type(exc).__name__)
             final_comments.extend(grounded_suggestions)
@@ -3640,6 +3805,11 @@ class ReviewEngine:
                     len(chunk_results),
                     original_summary,
                     self._mention(),
+                )
+            elif verification_pending:
+                summary = (
+                    f"{len(final_comments)} findings verified. "
+                    f"Verification pending for {len(held_back)} findings."
                 )
             elif self._defer_narrative:
                 summary = (
@@ -3735,7 +3905,9 @@ class ReviewEngine:
                     else [],
                     "finding_verification": {
                         "status": source_status,
-                        "sources": [item.evidence() for item in verification_sources],
+                        "sources": [
+                            item.evidence() for item in dict.fromkeys(verification_sources)
+                        ],
                         "verdicts": [
                             item
                             for item in audit
