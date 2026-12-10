@@ -705,6 +705,12 @@ def test_consumer_contracts_and_conditions_keep_their_meaning_on_the_cover():
         "Members can submit requests online. The shared schema rejects requests without approval.",
         "Members can submit requests online. The adapter exposes the approval form when a request is eligible.",
         "Members can submit requests online. The schema adds an appeal option for customers.",
+        "Merchants can request refunds. The shared contract defines a daily refund limit of $100.",
+        "Members can apply for benefits. The schema defines which customers qualify.",
+        "Merchants can request refunds. The schema adds response types for refunds above $100.",
+        "The operator notes were updated. The adapter exposes a refund endpoint.",
+        "Staff can approve refunds. 1. The adapter exposes entry points. 2. Clients get a receipt.",
+        "Staff can approve refunds. The adapter adds support for Acme Inc. Canada.",
         "The payment facade adds token fields. To verify the client, check its request.",
         "Staff can open alerts. The mapper adds v1.2 support in payments.facade.ts, e.g. U.S. accounts.",
         "The back office opens the item's details, e.g. on mobile. Previously it opened the overview.",
@@ -716,7 +722,7 @@ def test_consumer_contracts_and_conditions_keep_their_meaning_on_the_cover():
 @pytest.mark.parametrize("deferred", [True, False])
 def test_long_mixed_story_keeps_its_final_action_and_full_evidence(deferred):
     first = "Staff can open a provider alert from the back office."
-    internal = "Shared contracts add " + ", ".join(f"sample{n}" for n in range(100)) + "."
+    internal = "Shared contracts add " + ", ".join(["sample response types"] * 50) + "."
     action = "To verify it, open an alert with an error and no higher-priority operation."
     story = " ".join((first, internal, action))
     assert len(story) > 700
@@ -728,3 +734,19 @@ def test_long_mixed_story_keeps_its_final_action_and_full_evidence(deferred):
     report = _render(**options)
     assert action in _visible_comment(report) and internal not in _visible_comment(report)
     assert story in report
+
+
+def test_optional_description_preserves_inline_diagrams_without_a_report_link():
+    outcome = "Staff can open an alert directly from the notification center. "
+    narrative = outcome + "Shared contracts add " + ", ".join(["sample response types"] * 20) + "."
+    diagram = "graph LR\n" + "source-->target\n" * 92
+    flows = [
+        {"id": name, "cases": [{"title": "Open alert", "diagram": diagram}]}
+        for name in ("api", "gateway", "apps")
+    ]
+    body = "\n".join(
+        narrative_status_lines(narrative, None, diagram_requested=True, retrying=False, flows=flows)
+    )
+    assert body.count("```mermaid") == 3
+    assert "Ready in the full report" not in body
+    assert narrative in body and len(body.encode()) <= 5_500
