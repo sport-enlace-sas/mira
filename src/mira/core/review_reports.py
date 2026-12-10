@@ -1639,6 +1639,11 @@ def build_compact_audit_report(
             cover.append(
                 "🛡️ **Confirmed security concern** · " + _public_prose(security_finding.title, 160)
             )
+    if failed_chunks:
+        command_bot = _code_span((bot_name or "miracodeai").removesuffix("[bot]"), 80)
+        cover.extend(
+            ["", f"To retry the unfinished files on this PR, comment `@{command_bot} review-rest`."]
+        )
     if failure_notice:
         parts.extend(["", "**Review failed**", "", failure_notice])
     elif failed_chunks and coverage_manifest is not None:

@@ -1844,7 +1844,8 @@ class TestCheckRunLifecycle:
         hint = "`@review-bot review-rest`"
         assert hint in mock_provider.finish_check_run.await_args.kwargs["summary"]
         final = mock_provider.update_comment.call_args_list[-1][0][2]
-        assert final.count(hint) >= 2  # the verdict reason and the failure notice
+        assert hint in final.split("<details>")[0]  # the first screen gives the retry command
+        assert final.count(hint) >= 2  # the cover and the detailed failure notice
         assert "Comment `review-rest`" not in final
 
     @pytest.mark.asyncio
