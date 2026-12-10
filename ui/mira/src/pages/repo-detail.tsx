@@ -42,7 +42,7 @@ function formatRelativeTime(iso: string | null): string {
   if (hours < 24) return `Indexed ${hours}h ago`
   const days = Math.floor(hours / 24)
   if (days < 7) return `Indexed ${days}d ago`
-  return `Indexed on ${new Date(iso).toLocaleDateString()}`
+  return `Indexed on ${new Date(iso).toLocaleDateString("en-US")}`
 }
 
 export function RepoDetailPage() {
@@ -295,7 +295,7 @@ function RepoDetailPageContent({
           <CardHeader className="pb-2">
             <CardDescription>Lines of code</CardDescription>
             <CardTitle className="text-4xl tabular-nums">
-              {data.lines_count.toLocaleString()}
+              {data.lines_count.toLocaleString("en-US")}
             </CardTitle>
           </CardHeader>
         </Card>

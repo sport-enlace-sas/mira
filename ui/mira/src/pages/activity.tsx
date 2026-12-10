@@ -229,11 +229,11 @@ function relativeTime(epochSeconds: number) {
   if (hours < 24) return `${hours}h ago`
   const days = Math.floor(hours / 24)
   if (days < 30) return `${days}d ago`
-  return new Date(epochSeconds * 1000).toLocaleDateString()
+  return new Date(epochSeconds * 1000).toLocaleDateString("en-US")
 }
 
 function formatTimestamp(epochSeconds: number) {
-  return new Date(epochSeconds * 1000).toLocaleString()
+  return new Date(epochSeconds * 1000).toLocaleString("en-US")
 }
 
 function plural(n: number, word: string) {
@@ -837,8 +837,8 @@ export function ActivityPage() {
                 <Stat label="Reviews" value={selected.reviewCount} />
                 <Stat label="Comments posted" value={selected.totalComments} />
                 <Stat label="Files reviewed" value={selected.latest.files_reviewed} />
-                <Stat label="Lines changed" value={selected.latest.lines_changed.toLocaleString()} />
-                <Stat label="Tokens used" value={selected.totalTokens.toLocaleString()} />
+                <Stat label="Lines changed" value={selected.latest.lines_changed.toLocaleString("en-US")} />
+                <Stat label="Tokens used" value={selected.totalTokens.toLocaleString("en-US")} />
                 <Stat label="Total time" value={`${(selected.totalDurationMs / 1000).toFixed(1)}s`} />
               </dl>
 
@@ -1076,8 +1076,8 @@ function ReviewEntry({
       )}
 
       <div className="mt-2 text-xs text-muted-foreground">
-        {plural(review.comments_posted, "comment")} · {review.lines_changed.toLocaleString()} lines ·{" "}
-        {review.tokens_used.toLocaleString()} tokens · {(review.duration_ms / 1000).toFixed(1)}s
+        {plural(review.comments_posted, "comment")} · {review.lines_changed.toLocaleString("en-US")} lines ·{" "}
+        {review.tokens_used.toLocaleString("en-US")} tokens · {(review.duration_ms / 1000).toFixed(1)}s
       </div>
       {review.head_sha && (
         <div className="mt-1 font-mono text-[10px] text-muted-foreground">

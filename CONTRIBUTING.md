@@ -91,6 +91,8 @@ Use the feature-request template. Lead with the problem, not the solution.
 We're more likely to merge a feature when we understand what you're trying
 to accomplish than when we get a fully-specified design with no context.
 
+See the [review summary contract](docs/review-summary.md) when changing audit comments, review prompts or product copy.
+
 ## Code style
 
 - Follow existing patterns in the file you're editing — Mira values

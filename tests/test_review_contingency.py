@@ -141,6 +141,7 @@ def test_draft_tests_do_not_prepare_source(monkeypatch):
             replace(TARGET, draft=True), "request", "", "mira:1", "token"
         )
     assert error.value.status_code == 409
+    assert "ready for review" in str(error.value)
     snapshot.assert_not_called()
 
 

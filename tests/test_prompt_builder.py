@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+
 from mira.config import MiraConfig
 from mira.llm.prompts.review import (
     build_dependency_review_prompt,
     build_review_prompt,
+    build_security_review_prompt,
 )
-from mira.models import FileChangeType, FileDiff, HunkInfo
+from mira.models import FileChangeType, FileDiff, HunkInfo, UnresolvedThread
 
 
 def _system_text(messages: list[dict]) -> str:
@@ -16,6 +19,31 @@ def _system_text(messages: list[dict]) -> str:
 
 
 class TestBuildReviewPrompt:
+    def test_discussion_is_user_data_and_review_rules_keep_their_system_role(self):
+        open_thread = UnresolvedThread("thread", "src/router.py", 7, "Open thread evidence")
+        messages = build_review_prompt(
+            [],
+            MiraConfig(),
+            existing_comments=[open_thread],
+            review_round=2,
+            resolved_threads=[
+                {"path": "src/router.py", "line": 3, "description": "Resolved thread evidence"}
+            ],
+            custom_rules=[{"title": "Operations", "content": "Check documented ownership"}],
+            learned_rules=["Respect service naming"],
+        )
+        system = _system_text(messages)
+        assert (
+            "follow-up review" in system
+            and "Already Flagged Issues" in system
+            and "Already addressed" in system
+        )
+        assert "Check documented ownership" in system and "Respect service naming" in system
+        assert "Open thread evidence" not in system and "Resolved thread evidence" not in system
+        data = json.loads(messages[-1]["content"])
+        assert data["existing_comments"][0]["description"] == "Open thread evidence"
+        assert data["resolved_threads"][0]["description"] == "Resolved thread evidence"
+
     def test_returns_two_messages(self):
         files = [
             FileDiff(
@@ -50,6 +78,7 @@ class TestBuildReviewPrompt:
         assert "Mira" in system
         assert "submit_review" in system
         assert "blocker" in system
+        assert "Name the specific action" in system
 
     def test_test_coverage_instruction_distinguishes_absent_from_incomplete_tests(self):
         files = [
@@ -88,8 +117,11 @@ class TestBuildReviewPrompt:
         config = MiraConfig()
         messages = build_review_prompt(files, config)
         system = _system_text(messages)
-        assert "src/app.py" in system
-        assert "src/utils.py" in system
+        assert "src/app.py" not in system and "src/utils.py" not in system
+        assert json.loads(messages[-1]["content"].split("\n\n")[0])["file_paths"] == [
+            "src/app.py",
+            "src/utils.py",
+        ]
 
     def test_includes_pr_info(self):
         files = [
@@ -109,8 +141,13 @@ class TestBuildReviewPrompt:
             pr_description="This PR adds feature X",
         )
         system = _system_text(messages)
-        assert "Add feature X" in system
-        assert "This PR adds feature X" in system
+        assert "Add feature X" not in system and "This PR adds feature X" not in system
+        data = json.loads(messages[-1]["content"].split("\n\n")[0])
+        assert (
+            data["pr_title"] == "Add feature X"
+            and data["pr_description"] == "This PR adds feature X"
+        )
+        assert messages[-1]["content"].count("This PR adds feature X") == 1
 
     def test_user_message_contains_diffs(self):
         files = [
@@ -224,7 +261,8 @@ class TestBuildDependencyReviewPrompt:
         assert len(messages) == 2
         assert messages[0]["role"] == "system"
         assert messages[1]["role"] == "user"
-        assert "package.json" in messages[0]["content"]
+        data = json.loads(messages[1]["content"].split("\n\n")[0])
+        assert data["file_paths"] == ["package.json"]
         assert "submit_review" in messages[0]["content"]
 
     def test_injects_existing_package_names(self):
@@ -232,10 +270,24 @@ class TestBuildDependencyReviewPrompt:
             self._manifest(), existing_packages=["react-table", "lodash"]
         )
         system = messages[0]["content"]
-        assert "react-table" in system
-        assert "lodash" in system
+        assert json.loads(messages[1]["content"].split("\n\n")[0])["existing_packages"] == [
+            "react-table",
+            "lodash",
+        ]
         # The pass must tag its findings so they're recognised downstream.
         assert "dependency" in system
+
+    def test_security_and_dependency_keep_author_fields_in_user_role(self):
+        files = self._manifest()
+        files[0].path = "inert-author-supplied-file.json"
+        title = "Title provided by a contributor"
+        for build in (build_security_review_prompt, build_dependency_review_prompt):
+            messages = build(files, pr_title=title)
+            system = _system_text(messages)
+            assert title not in system and files[0].path not in system
+            data = json.loads(messages[-1]["content"].split("\n\n")[0])
+            assert data["pr_title"] == title and data["file_paths"] == [files[0].path]
+            assert messages[-1]["content"].count(title) == 1
 
     def test_handles_no_existing_packages(self):
         """Unindexed repo (empty list) must still render without error."""

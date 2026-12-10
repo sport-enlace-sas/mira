@@ -370,8 +370,6 @@ async def test_failed_paths_are_retryable_through_review_rest(monkeypatch, tmp_p
     monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
     _force_one_chunk_per_file(monkeypatch)
     engine = _engine(_ReviewLLM({"src/bad.py"}))
-    engine._agentic_source_fetcher = _FakeFetcher()
-    engine._agentic_repo_tree = ["src/good.py", "src/bad.py"]
 
     progress_updates: list = []
 
@@ -400,6 +398,7 @@ async def test_failed_paths_are_retryable_through_review_rest(monkeypatch, tmp_p
     provider.get_unresolved_bot_threads.return_value = []
     provider.get_file_history.return_value = {}
     provider.get_repo_tree.return_value = ["src/good.py", "src/bad.py"]
+    provider.get_file_content.return_value = "x" * 800 + "\n"
     provider.post_review = AsyncMock()
     provider.post_comment = AsyncMock()
     provider.update_comment = AsyncMock()
@@ -408,8 +407,9 @@ async def test_failed_paths_are_retryable_through_review_rest(monkeypatch, tmp_p
     engine.provider = provider
     engine.dry_run = True
 
-    await engine.review_pr("https://github.com/test/repo/pull/1")
+    result = await engine.review_pr("https://github.com/test/repo/pull/1")
 
+    assert result.failed_paths == ["src/bad.py"]
     assert progress_updates
     progress = progress_updates[0]
     assert "src/bad.py" in progress.skipped_paths

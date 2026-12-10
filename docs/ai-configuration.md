@@ -1,6 +1,6 @@
 # AI connections and fallback flows
 
-Administrators and delegated users configure AI at **Settings → IA**. Connection
+Administrators and delegated users configure AI at **Settings → AI connections and fallbacks**. Connection
 secrets are write-only and encrypted with AES-256-GCM. The database contains
 credential versions, immutable flow versions, scenario assignments, diagnostic
 runs and administrative events. Prompts, output bodies and provider error bodies
@@ -8,7 +8,7 @@ are deliberately absent from diagnostic history.
 
 ## Connect, test and rotate
 
-Create a connection, then choose **Conectar cuenta** for Claude/Codex. MIRA runs
+Create a connection, then choose **Open provider sign-in** for Claude/Codex. MIRA runs
 the provider's native login in a new temporary home. Complete the official
 provider's verification in your browser; paste the returned Claude authorization
 code only if requested by that client. Login state belongs to the initiating
@@ -19,7 +19,7 @@ the encrypted database; it does not replace a working connection automatically.
 API keys, compatible session JSON and AWS credentials can also be imported.
 Static tokens require manual replacement; renewable sessions persist the native
 client's updated authentication file under a distributed lock with revision CAS.
-Use **Validar / rotar credencial**: only a valid real inference activates the
+Use **Test and activate**: only a valid real inference activates the
 candidate. A failed check preserves the previous active credential. Diagnostic
 and model-discovery operations use the same per-credential lock as production.
 Imports of an already known renewable session are rejected, including stale
@@ -45,9 +45,9 @@ evidence. Claude's API namespace and dotted CLI aliases share one catalog row,
 while access remains scoped to the active credential version.
 
 Connection cards distinguish authorization, a successful probe and activation.
-**Probar modelo** tests without switching credentials; **Probar y activar** tests
+**Test model** tests without switching credentials; **Test and activate** tests
 a candidate and activates it only on success. Results stay beside the account;
-the full sequence is available through **Ver recorrido**. Login links and device
+the full sequence is available through **View trace**. Login links and device
 codes disappear from the card after authorization completes.
 
 The flow context budget includes the complete request and reserved output, not
@@ -120,13 +120,13 @@ latency only across comparable jobs and observation windows.
 ## Phased migration
 
 1. Deploy the module; the existing provider configuration remains active.
-2. In IA choose **Importar configuración actual**. This stages existing secrets
+2. In AI settings, choose **Import current configuration**. This stages existing secrets
    and creates visible migrated flows and the Fable → alternate Claude → Codex
    Sol/max template. It does not activate imported credentials. Connect new
    sessions owned exclusively by MIRA, rather than copying a workstation session.
 3. Select models, test each model/effort, activate valid credentials, and assign
    every scenario. Test the published chains with simulated and real failures.
-4. Back up the key and database, then choose **Activar configuración de BD**.
+4. Back up the key and database, then choose **Activate MIRA configuration**.
    Activation requires checked model/effort access and at least one available model per flow. A checked quota-limited primary may remain first while another verified node serves the request.
    A protected volume latch prevents reactivating old configuration on a database
    error or incomplete restore. This cutover is intentionally one-way in the UI.

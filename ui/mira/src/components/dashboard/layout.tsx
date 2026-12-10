@@ -75,7 +75,7 @@ const navItems = [
   {
     to: "/advisory-jobs",
     icon: ClipboardList,
-    label: "Revisiones de PR",
+    label: "PR reviews",
     adminOnly: true,
   },
   { to: "/repos", icon: Database, label: "Repositories" },
@@ -91,7 +91,7 @@ const navItems = [
 // Settings is rendered as a collapsible group (admin-only) with these
 // children rather than a flat nav item.
 const settingsSubItems = [
-  { to: "/settings/ai", label: "IA · conexiones y fallbacks" },
+  { to: "/settings/ai", label: "AI connections and fallbacks" },
   { to: "/settings/models", label: "Models" },
   { to: "/settings/review", label: "Review" },
   { to: "/settings/webhooks", label: "Webhooks" },
@@ -99,7 +99,7 @@ const settingsSubItems = [
 
 const PAGE_LABELS: Record<string, string> = {
   activity: "Activity",
-  "advisory-jobs": "Revisiones de PR",
+  "advisory-jobs": "PR reviews",
   repos: "Repositories",
   contributors: "Reviewers",
   packages: "Packages",
@@ -114,7 +114,7 @@ const PAGE_LABELS: Record<string, string> = {
   account: "Account",
   password: "Password",
   models: "Models",
-  ai: "IA",
+  ai: "AI",
   review: "Review",
   webhooks: "Webhooks",
 }

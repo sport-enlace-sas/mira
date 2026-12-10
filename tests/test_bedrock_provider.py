@@ -126,6 +126,7 @@ class TestBedrockComplete:
 
         parsed = json.loads(result)
         assert parsed["result"] == "ok"
+        assert "in English" in mock_client.converse.call_args.kwargs["system"][0]["text"]
         assert provider.total_prompt_tokens == 200
         assert provider.total_completion_tokens == 100
 

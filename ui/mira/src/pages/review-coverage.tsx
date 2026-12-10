@@ -79,12 +79,12 @@ interface FindingVerdict {
 }
 
 const priorStatuses = {
-  still_present: "Sigue presente",
-  unverifiable: "Pendiente de verificar",
-  outdated_or_moved: "Ubicación cambiada",
-  fixed_by_code: "Corregido en el código",
-  rejected_false_positive: "Descartado",
-  resolved_before_audit: "Resuelto antes de la auditoría",
+  still_present: "Still present",
+  unverifiable: "Pending verification",
+  outdated_or_moved: "Location changed",
+  fixed_by_code: "Fixed in code",
+  rejected_false_positive: "Dismissed",
+  resolved_before_audit: "Resolved before this audit",
 }
 
 function relatedSourceUrl(reference: RelatedReference) {
@@ -101,7 +101,7 @@ function relatedSourceUrl(reference: RelatedReference) {
 function EvidenceLinks({ sources, platform }: { sources?: RelatedReference[]; platform?: string }) {
   if (!sources?.length) return null
   return (
-    <ul aria-label="Evidencia de la decisión" className="space-y-1">
+    <ul aria-label="Decision evidence" className="space-y-1">
       {sources.map((ref) => {
         const href = platform === "github" ? relatedSourceUrl(ref) : null
         const location = `${ref.repository}@${ref.sha.slice(0, 9)} · ${ref.path}${ref.line ? ":" + ref.line : ""}`
@@ -147,14 +147,14 @@ interface CoverageManifest {
 }
 
 const LABELS: Record<CoverageStatus, string> = {
-  reviewed: "Archivos analizados",
-  ignored: "Archivos ignorados",
-  pending: "Archivos pendientes",
-  failed: "Archivos con fallos",
+  reviewed: "Reviewed files",
+  ignored: "Ignored files",
+  pending: "Pending files",
+  failed: "Files with errors",
 }
 
 function linesLabel(start: number, count: number) {
-  if (count === 0) return "sin líneas"
+  if (count === 0) return "no lines"
   return count === 1 ? String(start) : `${start}–${start + count - 1}`
 }
 
@@ -165,28 +165,26 @@ function Usage({ measurement }: { measurement: ReviewMeasurement }) {
   return (
     <span>
       {TOKEN_FORMATTER.format(tokens)} tokens
-      {partial && ` · Uso de ${measurement.calls_with_usage} de ${measurement.calls} llamadas`}
+      {partial && ` · Usage reported for ${measurement.calls_with_usage} of ${measurement.calls} calls`}
     </span>
   )
 }
 
-function CoveragePaths({ rows, status }: { rows: CoverageEntry[]; status: CoverageStatus }) {
-  if (!rows.length && (status === "pending" || status === "failed")) return null
+export function CoveragePaths({ rows, status }: { rows: CoverageEntry[]; status: CoverageStatus }) {
+  if (!rows.length) return null
   return (
     <details className="rounded-lg border bg-card p-3" open={status === "pending" || status === "failed"}>
       <summary className="cursor-pointer font-medium">{LABELS[status]} ({rows.length})</summary>
-      {rows.length ? (
-        <ul className="mt-2 divide-y text-sm">
-          {rows.map((row) => (
-            <li key={row.path} className="flex flex-wrap gap-x-3 gap-y-1 py-1.5">
-              <code className="break-all">{row.path}</code>
-              {row.reason && <span className="text-muted-foreground">{row.reason}</span>}
-              {row.flow && <span className="text-muted-foreground">Flujo {row.flow}</span>}
-              {row.previous_path && <span className="break-all text-muted-foreground">Anteriormente {row.previous_path}</span>}
-            </li>
-          ))}
-        </ul>
-      ) : <p className="mt-2 text-sm text-muted-foreground">Sin archivos en esta categoría.</p>}
+      <ul className="mt-2 divide-y text-sm">
+        {rows.map((row) => (
+          <li key={row.path} className="flex flex-wrap gap-x-3 gap-y-1 py-1.5">
+            <code className="break-all">{row.path}</code>
+            {row.reason && <span className="text-muted-foreground">{row.reason}</span>}
+            {row.flow && <span className="text-muted-foreground">Flow {row.flow}</span>}
+            {row.previous_path && <span className="break-all text-muted-foreground">Previously {row.previous_path}</span>}
+          </li>
+        ))}
+      </ul>
     </details>
   )
 }
@@ -196,61 +194,61 @@ export function ReviewCoveragePage() {
   const endpoint = "/api/review-coverage/" + encodeURIComponent(reportId)
   const { data, loading, error } = useAsync(() => fetchJson<CoverageManifest>(endpoint), [endpoint])
   const manifest = data?.id === reportId ? data : null
-  useDocumentTitle("Cobertura de revisión")
+  useDocumentTitle("Review coverage")
 
   return (
     <section className="mx-auto max-w-5xl space-y-4 p-3 sm:p-6">
       <Link to="/advisory-jobs" className="inline-flex items-center gap-2 text-sm font-medium hover:underline">
-        <ArrowLeft className="size-4" aria-hidden="true" /> Revisiones de PR
+        <ArrowLeft className="size-4" aria-hidden="true" /> PR reviews
       </Link>
-      <h1 className="text-xl font-semibold">Cobertura de revisión</h1>
-      {loading && !manifest && <p role="status">Cargando cobertura…</p>}
-      {error && <p role="alert" className="text-destructive">No se pudo cargar el manifiesto.</p>}
+      <h1 className="text-xl font-semibold">Review coverage</h1>
+      {loading && !manifest && <p role="status">Loading coverage…</p>}
+      {error && <p role="alert" className="text-destructive">Couldn't load the manifest.</p>}
       {manifest && (
         <>
           <div className="space-y-2 rounded-lg border bg-card p-3">
-            <p className="font-medium">{manifest.repository} #{manifest.pr_number}{manifest.strategy_revision === "v4" ? " · V4" : manifest.strategy_revision === "bounded" ? " · Lotes protegidos" : ""}</p>
+            <p className="font-medium">{manifest.repository} #{manifest.pr_number}{manifest.strategy_revision === "v4" ? " · V4" : manifest.strategy_revision === "bounded" ? " · Protected batches" : ""}</p>
             {manifest.validation?.kind === "historical_replay" && (
               <p className="text-sm">
-                Validación retrospectiva con MIRA <code>{manifest.validation.app_revision.slice(0, 12)}</code>
-                {" · "}{manifest.validation.reused_review_batches} lotes de revisión reutilizados.
+                Retrospective validation with MIRA <code>{manifest.validation.app_revision.slice(0, 12)}</code>
+                {" · "}{manifest.validation.reused_review_batches} review batches reused.
                 { /^[a-f0-9]{32}$/.test(manifest.validation.original_manifest_id) && (
-                  <> <Link className="underline underline-offset-2" to={`/advisory-jobs/coverage/${manifest.validation.original_manifest_id}`}>Ver la auditoría original</Link></>
+                  <> <Link className="underline underline-offset-2" to={`/advisory-jobs/coverage/${manifest.validation.original_manifest_id}`}>View the original audit</Link></>
                 )}
               </p>
             )}
-            <p className="text-sm">{manifest.complete ? "Cobertura completa" : "Cobertura incompleta"} · {formatDateTime(manifest.created_at)}</p>
+            <p className="text-sm">{manifest.complete ? "File coverage complete" : "File coverage incomplete"} · {formatDateTime(manifest.created_at)}</p>
             {manifest.technical_verdict && (
               <div className="space-y-1 rounded-md border px-3 py-2 text-sm">
-                <p className="font-medium">Certeza de aprobación · {manifest.technical_verdict.score}/5</p>
+                <p className="font-medium">Technical approval confidence · {manifest.technical_verdict.score}/5</p>
                 <p>{manifest.technical_verdict.reason}</p>
                 <p className="text-muted-foreground">
-                  Nuevos {manifest.technical_verdict.counts.new} · Previos abiertos {manifest.technical_verdict.counts.prior}
-                  {" · "}Pendientes de verificar {manifest.technical_verdict.counts.pending} · Descartados {manifest.technical_verdict.counts.discarded}
+                  New {manifest.technical_verdict.counts.new} · Previously reported and still open {manifest.technical_verdict.counts.prior}
+                  {" · "}Pending verification {manifest.technical_verdict.counts.pending} · Dismissed {manifest.technical_verdict.counts.discarded}
                 </p>
               </div>
             )}
-            {!manifest.inventory_complete && <p className="text-sm">El inventario de cambios quedó incompleto.</p>}
+            {!manifest.inventory_complete && <p className="text-sm">The change inventory is incomplete.</p>}
             <dl className="grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[auto_minmax(0,1fr)]">
-              <dt>SHA auditado</dt><dd className="break-all font-mono">{manifest.head_sha}</dd>
-              <dt>SHA de base</dt><dd className="break-all font-mono">{manifest.base_sha}</dd>
-              {manifest.merge_base_sha && <><dt>Ancestro común</dt><dd className="break-all font-mono">{manifest.merge_base_sha}</dd></>}
-              {manifest.policy_digest && <><dt>Huella de la política</dt><dd className="break-all font-mono">{manifest.policy_digest}</dd></>}
+              <dt>Audited SHA</dt><dd className="break-all font-mono">{manifest.head_sha}</dd>
+              <dt>Base SHA</dt><dd className="break-all font-mono">{manifest.base_sha}</dd>
+              {manifest.merge_base_sha && <><dt>Merge base</dt><dd className="break-all font-mono">{manifest.merge_base_sha}</dd></>}
+              {manifest.policy_digest && <><dt>Policy digest</dt><dd className="break-all font-mono">{manifest.policy_digest}</dd></>}
             </dl>
             {manifest.estimate?.message && <p className="text-sm">{manifest.estimate.message}</p>}
             {manifest.metrics && (
               <div className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-muted-foreground">
                 {manifest.metrics.worker != null && <span>Worker {manifest.metrics.worker}</span>}
-                {manifest.metrics.observed_queue_ms != null && <span>Espera observada {formatDuration(manifest.metrics.observed_queue_ms)}</span>}
-                {manifest.metrics.analysis_duration_ms != null && <span>Duración del análisis {formatDuration(manifest.metrics.analysis_duration_ms)}</span>}
+                {manifest.metrics.observed_queue_ms != null && <span>Observed wait {formatDuration(manifest.metrics.observed_queue_ms)}</span>}
+                {manifest.metrics.analysis_duration_ms != null && <span>Analysis duration {formatDuration(manifest.metrics.analysis_duration_ms)}</span>}
                 <Usage measurement={manifest.metrics} />
               </div>
             )}
-            <a href={endpoint} className="text-sm underline">Ver manifiesto JSON</a>
+            <a href={endpoint} className="text-sm underline">View JSON manifest</a>
           </div>
           {manifest.groups.length > 0 && (
             <details className="rounded-lg border bg-card p-3">
-              <summary className="cursor-pointer font-medium">Lotes por flujo ({manifest.groups.length})</summary>
+              <summary className="cursor-pointer font-medium">Batches by flow ({manifest.groups.length})</summary>
               <ul className="mt-2 divide-y text-sm">
                 {manifest.groups.map((group, index) => (
                   <li key={group.id ?? index} className="flex flex-wrap gap-x-3 gap-y-1 py-1.5">
@@ -258,49 +256,49 @@ export function ReviewCoveragePage() {
                     {group.reused && (
                       <span className="break-all text-muted-foreground" title={group.input_digest}>
                         {group.reused_from_sha
-                          ? `Reutilizado de ${group.reused_from_sha.slice(0, 10)} · Trabajo ${group.reused_from_job}`
-                          : "Reanudado en este SHA"}
+                          ? `Reused from ${group.reused_from_sha.slice(0, 10)} · Job ${group.reused_from_job}`
+                          : "Resumed at this SHA"}
                       </span>
                     )}
-                    <span className="text-muted-foreground">Lote {index + 1}</span>
-                    {group.status === "reviewed" && <span>Revisado</span>}
-                    {group.status === "failed" && <span>Fallido</span>}
+                    <span className="text-muted-foreground">Batch {index + 1}</span>
+                    {group.status === "reviewed" && <span>Reviewed</span>}
+                    {group.status === "failed" && <span>Failed</span>}
                     {group.models?.length ? <span>{group.models.join(", ")}</span> : null}
                     {group.duration_ms != null && <span>{formatDuration(group.duration_ms)}</span>}
                     <Usage measurement={group} />
                     {group.input_tokens == null && group.output_tokens == null && group.estimated_input_tokens != null && (
-                      <span>{TOKEN_FORMATTER.format(group.estimated_input_tokens)} tokens de entrada estimados</span>
+                      <span>{TOKEN_FORMATTER.format(group.estimated_input_tokens)} estimated input tokens</span>
                     )}
-                    {group.findings != null && <span>{group.findings} hallazgos</span>}
+                    {group.findings != null && <span>{group.findings} findings</span>}
                     {group.reason && <span className="text-muted-foreground">{group.reason}</span>}
-                    {group.session_wait_ms != null && <span>Espera de IA {formatDuration(group.session_wait_ms)}</span>}
-                    {group.inference_ms != null && <span>Inferencia {formatDuration(group.inference_ms)}</span>}
+                    {group.session_wait_ms != null && <span>AI wait {formatDuration(group.session_wait_ms)}</span>}
+                    {group.inference_ms != null && <span>Inference {formatDuration(group.inference_ms)}</span>}
                     {group.context_estimates?.diff_budget != null && (
                       <details className="basis-full rounded border px-3 py-2">
-                        <summary className="cursor-pointer">Contexto y consumo de IA</summary>
+                        <summary className="cursor-pointer">AI context and usage</summary>
                         <div className="mt-2 grid gap-1 sm:grid-cols-2">
-                          <span>Diff estimado · {TOKEN_FORMATTER.format(group.context_estimates.diff_budget)} tokens</span>
-                          <span>Archivos eliminados · {group.context_estimates.deletions}</span>
-                          <span>Contexto de código · {TOKEN_FORMATTER.format(group.context_estimates.code_context)}</span>
-                          <span>Discusión · {TOKEN_FORMATTER.format(group.context_estimates.discussion)}</span>
-                          <span>Instrucciones y reglas · {TOKEN_FORMATTER.format(group.context_estimates.instructions_and_rules)}</span>
-                          {!!group.estimated_request_tokens && <span>Solicitud estimada · {TOKEN_FORMATTER.format(group.estimated_request_tokens)}</span>}
-                          <span>Caché incluida en la entrada · {group.cached_input_tokens == null ? "Sin medición" : TOKEN_FORMATTER.format(group.cached_input_tokens)}</span>
-                          {group.turn_wait_ms != null && <span>Espera del turno · {formatDuration(group.turn_wait_ms)}</span>}
+                          <span>Estimated diff · {TOKEN_FORMATTER.format(group.context_estimates.diff_budget)} tokens</span>
+                          <span>Deleted files · {group.context_estimates.deletions}</span>
+                          <span>Code context · {TOKEN_FORMATTER.format(group.context_estimates.code_context)}</span>
+                          <span>Discussion · {TOKEN_FORMATTER.format(group.context_estimates.discussion)}</span>
+                          <span>Instructions and rules · {TOKEN_FORMATTER.format(group.context_estimates.instructions_and_rules)}</span>
+                          {!!group.estimated_request_tokens && <span>Estimated request · {TOKEN_FORMATTER.format(group.estimated_request_tokens)}</span>}
+                          <span>Cached input tokens · {group.cached_input_tokens == null ? "Not measured" : TOKEN_FORMATTER.format(group.cached_input_tokens)}</span>
+                          {group.turn_wait_ms != null && <span>Turn wait · {formatDuration(group.turn_wait_ms)}</span>}
                         </div>
-                        <p className="mt-1 text-muted-foreground">Las estimaciones por componente pueden diferir del consumo real del proveedor.</p>
+                        <p className="mt-1 text-muted-foreground">Estimates for individual components may differ from actual provider usage.</p>
                       </details>
                     )}
                     {!!group.blocks?.length && (
                       <details className="basis-full rounded border px-3 py-2">
-                        <summary className="cursor-pointer">Archivos y líneas de este lote ({group.blocks.length})</summary>
+                        <summary className="cursor-pointer">Files and lines in this batch ({group.blocks.length})</summary>
                         <ul className="mt-2 space-y-2">
                           {group.blocks.map((block) => (
                             <li key={block.path}>
                               <code className="break-all text-xs">{block.path}</code>
                               {block.ranges.map(([oldLine, oldCount, newLine, newCount], offset) => (
                                 <div key={offset} className="text-xs text-muted-foreground">
-                                  Base {linesLabel(oldLine, oldCount)} · cambio {linesLabel(newLine, newCount)}
+                                  Base {linesLabel(oldLine, oldCount)} · change {linesLabel(newLine, newCount)}
                                 </div>
                               ))}
                             </li>
@@ -316,18 +314,18 @@ export function ReviewCoveragePage() {
           {!!manifest.finding_verification?.verdicts?.length && (
             <details className="rounded-lg border bg-card p-3">
               <summary className="cursor-pointer font-medium">
-                Verificación de hallazgos ({manifest.finding_verification.verdicts.length})
+                Finding verification ({manifest.finding_verification.verdicts.length})
               </summary>
               <p className="my-2 text-sm text-muted-foreground">
-                {manifest.finding_verification.sources?.length ?? 0} referencias específicas del cambio.
-                {manifest.finding_verification.status === "partial" && " Búsqueda incompleta."}
+                {manifest.finding_verification.sources?.length ?? 0} change-specific references.
+                {manifest.finding_verification.status === "partial" && " Search incomplete."}
               </p>
               <ul className="divide-y text-sm">
                 {manifest.finding_verification.verdicts.map((item, index) => {
                   const disposition = item.disposition ?? (item.stage === "self_critique_verified" ? "accepted" : "pending")
                   const label = item.publication_status === "unanchorable"
-                    ? "Verificado · Pendiente de publicar en la línea"
-                    : { accepted: "Verificado", pending: "Pendiente", discarded: "Descartado" }[disposition]
+                    ? "Verified · inline publication pending"
+                    : { accepted: "Verified", pending: "Pending", discarded: "Dismissed" }[disposition]
                   return (
                     <li className="space-y-1.5 break-words py-2" key={index}>
                       <p><strong>{label}</strong>{item.title && ` · ${item.title}`}</p>
@@ -343,7 +341,7 @@ export function ReviewCoveragePage() {
           )}
           {!!manifest.finding_verification?.prior_findings?.length && (
             <details className="rounded-lg border bg-card p-3">
-              <summary className="cursor-pointer font-medium">Seguimiento de hilos previos ({manifest.finding_verification.prior_findings.length})</summary>
+              <summary className="cursor-pointer font-medium">Follow-up on previous threads ({manifest.finding_verification.prior_findings.length})</summary>
               <ul className="mt-2 divide-y text-sm">
                 {manifest.finding_verification.prior_findings.map((item) => (
                   <li className="space-y-1 break-words py-2" key={item.thread_id}>
@@ -358,19 +356,19 @@ export function ReviewCoveragePage() {
           )}
           {manifest.related_context?.length > 0 && (
             <details className="rounded-lg border bg-card p-3">
-              <summary className="cursor-pointer font-medium">Consumidores y pruebas consultados ({manifest.related_context.length})</summary>
+              <summary className="cursor-pointer font-medium">Consumers and tests checked ({manifest.related_context.length})</summary>
               <ul className="mt-2 divide-y text-sm">
                 {manifest.related_context.map((reference) => {
                   const source = manifest.platform === "github" ? relatedSourceUrl(reference) : null
                   const anchor = reference.path + (reference.line ? ":" + reference.line : "")
-                  const kind = reference.kind === "test" ? "Prueba" : reference.kind === "consumer" ? "Consumidor" : null
+                  const kind = reference.kind === "test" ? "Test" : reference.kind === "consumer" ? "Consumer" : null
                   return (
                     <li key={`${reference.repository}/${reference.sha}/${reference.path}/${reference.line ?? ""}/${reference.symbol ?? ""}`} className="space-y-1 py-1.5">
                       <p className="break-all font-medium">
                         {reference.repository}{kind && <span className="ml-2 text-xs font-normal text-muted-foreground">{kind}</span>}
                       </p>
                       {reference.kind === "pending" ? (
-                        <p className="text-muted-foreground">Cobertura de consumidor pendiente{reference.sha ? " · " + reference.sha : ""}</p>
+                        <p className="text-muted-foreground">Consumer coverage pending{reference.sha ? " · " + reference.sha : ""}</p>
                       ) : (
                         <>
                           <code className="block break-all">
@@ -388,15 +386,15 @@ export function ReviewCoveragePage() {
               </ul>
             </details>
           )}
-          {manifest.verification_pending && <p role="status">La verificación de los hallazgos quedó pendiente.</p>}
+          {manifest.verification_pending && <p role="status">Finding verification is pending.</p>}
           {Boolean(manifest.findings?.length) && (
             <details className="rounded-lg border bg-card p-3">
-              <summary className="cursor-pointer font-medium">Hallazgos de esta versión ({manifest.findings?.length})</summary>
+              <summary className="cursor-pointer font-medium">Findings for this revision ({manifest.findings?.length})</summary>
               <ul className="mt-2 space-y-3">
                 {manifest.findings?.map((finding, index) => (
                   <li key={index} className="border-t pt-2 text-sm">
                     <div className="break-words font-medium">{finding.title}</div>
-                    <code className="break-all text-xs">{finding.path} · línea {finding.line} · {finding.severity}</code>
+                    <code className="break-all text-xs">{finding.path} · line {finding.line} · {finding.severity}</code>
                     <p className="mt-1 whitespace-pre-wrap break-words">{finding.body}</p>
                   </li>
                 ))}

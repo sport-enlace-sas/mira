@@ -46,7 +46,7 @@ function sortRows<T>(
     if (av == null) return 1 // nulls always sort last
     if (bv == null) return -1
     if (typeof av === "string" || typeof bv === "string") {
-      return dir * String(av).localeCompare(String(bv))
+      return dir * String(av).localeCompare(String(bv), "en-US")
     }
     return dir * (av - bv)
   })

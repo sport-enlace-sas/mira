@@ -21,6 +21,7 @@ from mira.ai.review_turns import ReviewTurns
 from mira.ai.store import AIStore, new_id
 from mira.config import LLMConfig, load_config
 from mira.exceptions import LLMError
+from mira.llm.utils import OUTPUT_LANGUAGE
 
 _runtime: AIRuntime | None = None
 
@@ -72,13 +73,13 @@ def quota_key(provider: str, model: str) -> str:
 def classify(error: Exception) -> tuple[str, str]:
     """Return only fixed codes/actions; upstream text can contain tokens."""
     if isinstance(error, _SessionTimeoutError):
-        return "session_timeout", "Revisar la espera por la sesión o elegir otra conexión"
+        return "session_timeout", "Check the session wait time or choose another connection"
     if isinstance(error, TimeoutError):
-        return "timeout", "Revisar timeout o proveedor"
+        return "timeout", "Check the timeout and provider status"
     if isinstance(error, (json.JSONDecodeError, SchemaValidationError)) or str(error).startswith(
         "invalid_response"
     ):
-        return "invalid", "Elegir un modelo compatible con el contrato"
+        return "invalid", "Choose a model that supports the required response format"
     chain: list[str] = []
     seen: set[int] = set()
     cursor: BaseException | None = error
@@ -88,7 +89,7 @@ def classify(error: Exception) -> tuple[str, str]:
             "bedrock_access_denied",
             "bedrock_model_not_found",
         }:
-            return "access", "Elegir un modelo disponible para esta cuenta"
+            return "access", "Choose a model this account can access"
         if getattr(cursor, "code", "") in {
             "codex_malformed_json",
             "codex_non_object_json",
@@ -96,14 +97,14 @@ def classify(error: Exception) -> tuple[str, str]:
             "codex_empty_response",
             "no_tool_call",
         }:
-            return "invalid", "Elegir un modelo compatible con el contrato"
+            return "invalid", "Choose a model that supports the required response format"
         chain.extend(
             (str(cursor).lower(), str(getattr(cursor, "code", "")), type(cursor).__name__.lower())
         )
         cursor = cursor.__cause__ or cursor.__context__
     text = " ".join(chain)
     if any(word in text for word in ("almacén", "recuperación", "vault")):
-        return "vault", "Restaurar la clave y el respaldo del almacén"
+        return "vault", "Restore the vault key and backup"
     if any(
         code in text
         for code in (
@@ -113,9 +114,9 @@ def classify(error: Exception) -> tuple[str, str]:
             "signaturedoesnotmatch",
         )
     ):
-        return "auth", "Reconectar o rotar la credencial"
+        return "auth", "Reconnect the account or rotate the credential"
     if any(x in text for x in ("auth", "401", "403", "token_expired", "credential", "no_api_key")):
-        return "auth", "Reconectar o rotar la credencial"
+        return "auth", "Reconnect the account or rotate the credential"
     if any(
         x in text
         for x in (
@@ -128,12 +129,12 @@ def classify(error: Exception) -> tuple[str, str]:
             "throttl",
         )
     ):
-        return "quota", "Esperar el reinicio de cuota o elegir otro modelo"
+        return "quota", "Wait for the quota to reset or choose another model"
     if "timeout" in text or "timed out" in text:
-        return "timeout", "Revisar timeout o proveedor"
+        return "timeout", "Check the timeout and provider status"
     if any(x in text for x in ("json", "schema", "invalid_response", "validationerror")):
-        return "invalid", "Elegir un modelo compatible con el contrato"
-    return "provider", "Revisar el proveedor y la configuración"
+        return "invalid", "Choose a model that supports the required response format"
+    return "provider", "Check the provider and configuration"
 
 
 @dataclass
@@ -163,7 +164,7 @@ class AIRuntime:
         latched = (self.store.root / "managed").exists()
         mode = self.store.state("mode", "legacy")  # Fail closed on DB errors.
         if latched and mode != "managed":
-            raise ValueError("MIRA está en modo BD; restaura su configuración")
+            raise ValueError("MIRA uses database-managed mode. Restore its configuration")
         return mode == "managed" or latched
 
     def snapshot(self) -> dict[str, dict]:
@@ -239,13 +240,13 @@ class AIRuntime:
     def activate(self, actor: int) -> None:
         snapshot = self.snapshot()
         if set(snapshot) != set(SCENARIOS):
-            raise ValueError("Asigna un flujo para cada escenario")
+            raise ValueError("Assign a flow to each scenario")
         for flow in snapshot.values():
             available = False
             for node in flow["nodes"]:
                 connection = self.store.connection(node["connection_id"])
                 if not connection["enabled"] or not connection["active_credential"]:
-                    raise ValueError("Hay conexiones sin una credencial activa")
+                    raise ValueError("Some connections have no active credential")
                 credential = self.store.credential_metadata(connection["active_credential"])
                 access = self.store.state(
                     f"access:{credential['id']}:{node['model']}:{node['reasoning_effort']}", {}
@@ -254,10 +255,12 @@ class AIRuntime:
                     "verified",
                     "quota",
                 }:
-                    raise ValueError("Comprueba todos los modelos y esfuerzos antes de activar")
+                    raise ValueError(
+                        "Verify all models and reasoning effort levels before activation"
+                    )
                 available |= access.get("status") == "verified"
             if not available:
-                raise ValueError("Cada flujo debe tener al menos un modelo con acceso comprobado")
+                raise ValueError("Each flow needs at least one model with verified access")
         self.store._private_dir()
         path = self.store.root / "managed"
         with path.open("w") as handle:
@@ -606,7 +609,9 @@ class FlowProvider:
         self.last_run_id = run["id"]
         self._publish_run(run)
         request_size = self.count_tokens(
-            json.dumps(messages, ensure_ascii=False) + json.dumps(kwargs.get("tools", []))
+            OUTPUT_LANGUAGE
+            + json.dumps(messages, ensure_ascii=False)
+            + json.dumps(kwargs.get("tools", []))
         )
         worker = self.shared.get("worker") if mode == "real" else None
         node_order = list(enumerate(nodes))
@@ -695,14 +700,14 @@ class FlowProvider:
                             result="skipped",
                             cause=incompatible or "connection_disabled",
                             action=(
-                                f"La solicitud requiere aproximadamente {request_size + output_budget} "
-                                f"tokens y el nodo admite {context_limit}. Ajusta el contexto o elige otro modelo"
+                                f"The request needs about {request_size + output_budget} "
+                                f"tokens and the node supports {context_limit}. Reduce the context or choose another model"
                                 if incompatible == "context_incompatible"
-                                else "Dividir el lote antes de enviarlo a Codex"
+                                else "Split the batch before sending it to Codex"
                                 if incompatible == "input_too_large"
-                                else "Esperar un turno de la sesión ocupada"
+                                else "Wait for the busy session to become available"
                                 if incompatible == "session_timeout"
-                                else "Editar el nodo o habilitar la conexión"
+                                else "Edit the node or enable the connection"
                             ),
                         )
                         break
@@ -713,7 +718,7 @@ class FlowProvider:
                         step.update(
                             result="skipped",
                             cause="auth",
-                            action="Reconectar o rotar la credencial",
+                            action="Reconnect the account or rotate the credential",
                         )
                         break
                     quota_scope = quota_key(connection["provider"], node.model)
@@ -722,7 +727,7 @@ class FlowProvider:
                         step.update(
                             result="skipped",
                             cause="quota",
-                            action="Esperar el reinicio de cuota",
+                            action="Wait for the quota to reset",
                             retry_at=cooldown["until"],
                             reset_at=cooldown.get("reset_at"),
                         )
@@ -742,7 +747,7 @@ class FlowProvider:
                         step.update(
                             result="skipped",
                             cause="capacity_busy",
-                            action="Probar el siguiente nodo del mismo flujo",
+                            action="Try the next node in this flow",
                         )
                         # If the other nodes fail, revisit this node under its normal
                         # timeout, including the wait for its connection.

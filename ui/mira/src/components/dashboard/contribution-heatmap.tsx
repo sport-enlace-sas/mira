@@ -117,7 +117,7 @@ export function ContributionHeatmap({ days }: { days: HeatmapDay[] }) {
       </div>
 
       <div className="flex items-center justify-between text-xs text-muted-foreground">
-        <span>{total.toLocaleString()} contributions in the last year</span>
+        <span>{total.toLocaleString("en-US")} contributions in the last year</span>
         <span className="flex items-center gap-1">
           Less
           {LEVEL_CLASS.map((cls, i) => (

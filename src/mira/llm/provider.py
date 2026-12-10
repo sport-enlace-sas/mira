@@ -20,7 +20,7 @@ from mira.llm.base import (
     _strip_model_prefix,
 )
 from mira.llm.prompt_cache import apply_cache_control, caching_enabled
-from mira.llm.utils import _ensure_json_hint
+from mira.llm.utils import OUTPUT_LANGUAGE, _ensure_json_hint
 
 logger = logging.getLogger(__name__)
 
@@ -38,8 +38,18 @@ class LLMProvider(OpenAICompatibleProvider):
     def _chat_url(self) -> str:
         return f"{self.config.base_url.rstrip('/')}/chat/completions"
 
-    def _apply_prompt_caching(self, body: dict, *, conversation: bool = False) -> None:
-        """Add Anthropic cache breakpoints when this endpoint and model support them."""
+    def _prepare_prompt(self, body: dict, *, conversation: bool = False) -> None:
+        """Keep the output policy in the stable system prefix before applying cache breakpoints."""
+        messages = body["messages"]
+        if (
+            messages
+            and messages[0].get("role") == "system"
+            and isinstance(messages[0].get("content"), str)
+        ):
+            first = {**messages[0], "content": OUTPUT_LANGUAGE + "\n\n" + messages[0]["content"]}
+            body["messages"] = [first, *messages[1:]]
+        else:
+            body["messages"] = [{"role": "system", "content": OUTPUT_LANGUAGE}, *messages]
         if caching_enabled(self.config, self.profile, body["model"]):
             apply_cache_control(body, conversation=conversation)
 
@@ -73,7 +83,7 @@ class LLMProvider(OpenAICompatibleProvider):
             body["messages"] = _ensure_json_hint(messages)
         self._cap_output_budget(body)
         self._apply_reasoning(body)
-        self._apply_prompt_caching(body)
+        self._prepare_prompt(body)
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
             resp = await client.post(
@@ -165,7 +175,7 @@ class LLMProvider(OpenAICompatibleProvider):
         }
         self._cap_output_budget(body)
         self._apply_reasoning(body)
-        self._apply_prompt_caching(body)
+        self._prepare_prompt(body)
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
             started = time.monotonic()
@@ -299,7 +309,7 @@ class LLMProvider(OpenAICompatibleProvider):
         }
         self._cap_output_budget(body)
         self._apply_reasoning(body)
-        self._apply_prompt_caching(body, conversation=True)
+        self._prepare_prompt(body, conversation=True)
 
         async with httpx.AsyncClient(timeout=self.config.request_timeout) as client:
             resp = await client.post(

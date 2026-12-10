@@ -8,7 +8,7 @@ import { Input } from "@/components/ui/input"
 import { aiApi, type Connection, type Flow, type FlowNode, type Model } from "@/lib/api/ai"
 import { cn } from "@/lib/utils"
 
-import { connectionState, effortNames, efforts, friendlyError, selectClass, statusLabel } from "./ai-display"
+import { connectionLabels, connectionState, effortNames, efforts, friendlyError, selectClass, statusLabel } from "./ai-display"
 
 function orderedSteps(flow: Flow) {
   const incoming = new Set(flow.edges.map((edge) => edge.target))
@@ -24,12 +24,12 @@ function orderedSteps(flow: Flow) {
 }
 
 function defaultStep(connections: Connection[], index: number, now: number): FlowNode {
-  const connection = connections.find((item) => connectionState(item, now) === "Lista para usar")
+  const connection = connections.find((item) => connectionState(item, now) === "ready")
     ?? connections.find((item) => item.enabled)
     ?? connections[0]
   return {
     id: crypto.randomUUID(),
-    name: index === 0 ? "Modelo principal" : "Alternativa " + index,
+    name: index === 0 ? "Primary model" : "Fallback " + index,
     connection_id: connection?.id ?? "",
     model: "",
     reasoning_effort: "off",
@@ -86,30 +86,30 @@ function StepSettings({
     <fieldset disabled={!editable} className="min-w-0 space-y-3 border-t bg-muted/15 p-3 sm:p-4">
       <div className="grid min-w-0 gap-3 md:grid-cols-2">
         <div className="min-w-0 space-y-1">
-          <label htmlFor={id + "-connection"} className="text-sm font-medium">Conexión</label>
+          <label htmlFor={id + "-connection"} className="text-sm font-medium">Connection</label>
           <select id={id + "-connection"} className={selectClass} value={step.connection_id}
             onChange={(event) => {
               setCustomModel(false)
               onChange({ connection_id: event.target.value, model: "", reasoning_effort: "off" })
             }}>
-            <option value="">Elige una conexión</option>
-            {!currentConnection && step.connection_id && <option value={step.connection_id}>Conexión guardada sin acceso</option>}
+            <option value="">Choose a connection</option>
+            {!currentConnection && step.connection_id && <option value={step.connection_id}>Saved connection unavailable</option>}
             {connections.map((connection) => (
-              <option key={connection.id} value={connection.id}>{connection.name} · {connectionState(connection, now)}</option>
+              <option key={connection.id} value={connection.id}>{connection.name} · {connectionLabels[connectionState(connection, now)]}</option>
             ))}
           </select>
         </div>
         <div className="min-w-0 space-y-1">
-          <label htmlFor={id + "-model"} className="text-sm font-medium">{manual ? "Identificador del modelo" : "Modelo"}</label>
+          <label htmlFor={id + "-model"} className="text-sm font-medium">{manual ? "Model ID" : "Model"}</label>
           {manual ? (
             <Input className="h-9 font-mono text-sm" id={id + "-model"} value={step.model} maxLength={200}
-              autoComplete="off" spellCheck={false} placeholder="Identificador del proveedor…"
+              autoComplete="off" spellCheck={false} placeholder="Provider model ID…"
               onChange={(event) => selectModel(event.target.value)} />
           ) : (
             <select id={id + "-model"} className={selectClass} value={step.model} disabled={!step.connection_id}
               onChange={(event) => selectModel(event.target.value)}>
-              <option value="">{!step.connection_id ? "Selecciona una conexión primero" : catalog ? "Elige un modelo" : "Cargando catálogo…"}</option>
-              {step.model && !model && <option value={step.model}>{step.model} · Selección guardada</option>}
+              <option value="">{!step.connection_id ? "Choose a connection first" : catalog ? "Choose a model" : "Loading catalog…"}</option>
+              {step.model && !model && <option value={step.model}>{step.model} · Saved selection</option>}
               {catalog?.map((entry) => (
                 <option key={entry.id} value={entry.id}>{entry.id} · {statusLabel[entry.status] ?? entry.status}</option>
               ))}
@@ -117,38 +117,38 @@ function StepSettings({
           )}
           {editable && !!step.connection_id && (
             catalogFailed || catalog?.length === 0
-              ? <p className="text-xs text-muted-foreground">Catálogo no disponible. Puedes introducir el identificador del proveedor.</p>
+              ? <p className="text-xs text-muted-foreground">The catalog is unavailable. Enter the provider's model ID.</p>
               : <button type="button" className="rounded text-xs font-medium text-sky-800 underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-ring dark:text-sky-300"
                   onClick={() => setCustomModel(!customModel)}>
-                  {manual ? "Elegir del catálogo" : "Ingresar un modelo manualmente"}
+                  {manual ? "Choose from catalog" : "Enter a model ID manually"}
                 </button>
           )}
         </div>
       </div>
       <details className="group/advanced rounded-md border bg-card p-2.5 sm:px-3">
         <summary className="flex min-h-7 list-none cursor-pointer items-center gap-2 rounded text-sm font-medium focus-visible:outline-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
-          <ChevronDown aria-hidden="true" className="size-4 transition-transform group-open/advanced:rotate-180 motion-reduce:transition-none" />Ajustes avanzados
+          <ChevronDown aria-hidden="true" className="size-4 transition-transform group-open/advanced:rotate-180 motion-reduce:transition-none" />Advanced settings
         </summary>
         <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <div className="space-y-1">
-            <label htmlFor={id + "-name"} className="text-sm font-medium">Nombre del paso</label>
+            <label htmlFor={id + "-name"} className="text-sm font-medium">Step name</label>
             <Input id={id + "-name"} className="h-9" maxLength={120} value={step.name}
               onChange={(event) => onChange({ name: event.target.value })} />
           </div>
           <div className="space-y-1">
-            <label htmlFor={id + "-effort"} className="text-sm font-medium">Razonamiento</label>
+            <label htmlFor={id + "-effort"} className="text-sm font-medium">Reasoning</label>
             <select id={id + "-effort"} className={selectClass} value={step.reasoning_effort}
               onChange={(event) => onChange({ reasoning_effort: event.target.value })}>
               {!permittedEfforts.includes(step.reasoning_effort) && (
-                <option value={step.reasoning_effort}>{effortNames[step.reasoning_effort] ?? step.reasoning_effort} · Guardado</option>
+                <option value={step.reasoning_effort}>{effortNames[step.reasoning_effort] ?? step.reasoning_effort} · Saved</option>
               )}
               {permittedEfforts.map((effort) => <option key={effort} value={effort}>{effortNames[effort]}</option>)}
             </select>
           </div>
           {([
-            ["timeout", "Tiempo límite (s)", 1, 7200],
-            ["retries", "Reintentos", 0, 10],
-            ["context_window", "Contexto (tokens)", 1024, undefined],
+            ["timeout", "Timeout (s)", 1, 7200],
+            ["retries", "Retries", 0, 10],
+            ["context_window", "Context window (tokens)", 1024, undefined],
           ] as const).map(([key, label, min, max]) => (
             <div key={key} className="space-y-1">
               <label htmlFor={id + "-" + key} className="text-sm font-medium">{label}</label>
@@ -157,7 +157,7 @@ function StepSettings({
               {key === "context_window" && model?.context_window && (
                 <button type="button" className="rounded text-xs text-sky-800 hover:underline focus-visible:outline-2 focus-visible:outline-ring dark:text-sky-300"
                   onClick={() => onChange({ context_window: model.context_window })}>
-                  Usar {model.context_window.toLocaleString("es-VE")} tokens anunciados
+                  Use {model.context_window.toLocaleString("en-US")} advertised tokens
                 </button>
               )}
             </div>
@@ -225,27 +225,27 @@ export function FlowEditor({
   }
 
   return (
-    <form aria-label="Editor de flujo" className="min-w-0 space-y-4 rounded-xl border bg-card p-3 shadow-xs sm:p-5"
+    <form aria-label="Flow editor" className="min-w-0 space-y-4 rounded-xl border bg-card p-3 shadow-xs sm:p-5"
       onSubmit={(event) => { event.preventDefault(); void publish() }}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <h3 className="flex items-center gap-2 text-base font-semibold"><GitBranch aria-hidden="true" className="size-4 text-sky-700 dark:text-sky-300" />Orden de ejecución</h3>
-          <p className="mt-1 text-sm text-muted-foreground">MIRA empieza por el modelo principal y prueba la siguiente alternativa cuando hace falta.</p>
+          <h3 className="flex items-center gap-2 text-base font-semibold"><GitBranch aria-hidden="true" className="size-4 text-sky-700 dark:text-sky-300" />Execution order</h3>
+          <p className="mt-1 text-sm text-muted-foreground">MIRA starts with the primary model and tries the next fallback when needed.</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Badge variant="outline">{flow.version ? "Versión " + flow.version : "Nuevo flujo"}</Badge>
-          {dirty && <Badge variant="secondary">Cambios sin publicar</Badge>}
+          <Badge variant="outline">{flow.version ? "Version " + flow.version : "New flow"}</Badge>
+          {dirty && <Badge variant="secondary">Unpublished changes</Badge>}
         </div>
       </div>
       <div className="max-w-lg space-y-1">
-        <label htmlFor="ai-flow-name" className="text-sm font-medium">Nombre del flujo</label>
+        <label htmlFor="ai-flow-name" className="text-sm font-medium">Flow name</label>
         <Input id="ai-flow-name" className="h-9" value={name} maxLength={120} required disabled={!canEdit}
-          placeholder="Revisión de PR…" onChange={(event) => setName(event.target.value)} />
+          placeholder="PR review…" onChange={(event) => setName(event.target.value)} />
       </div>
-      <ol className="min-w-0 space-y-2" aria-label="Modelos en orden de ejecución">
+      <ol className="min-w-0 space-y-2" aria-label="Models in execution order">
         {steps.map((step, index) => {
           const connection = connections.find((item) => item.id === step.connection_id)
-          const label = index === 0 ? "Principal" : "Alternativa " + index
+          const label = index === 0 ? "Primary" : "Fallback " + index
           return (
             <li key={step.id} className="min-w-0">
               <Collapsible open={expanded === step.id} onOpenChange={(open) => setExpanded(open ? step.id : "")}
@@ -258,24 +258,24 @@ export function FlowEditor({
                       <span className="min-w-0 flex-1 wrap-anywhere">
                         <span className="block text-sm font-semibold">{label}</span>
                         <span className="block text-xs text-muted-foreground">
-                          {step.model || "Modelo por elegir"}
+                          {step.model || "Choose a model"}
                           {connection && " · " + connection.name}
                         </span>
                         {connection && !connection.enabled && (
-                          <span className="block text-xs text-amber-800 dark:text-amber-300">Conexión desactivada</span>
+                          <span className="block text-xs text-amber-800 dark:text-amber-300">Connection disabled</span>
                         )}
                       </span>
                       <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-muted-foreground transition-transform group-data-[state=open]/step:rotate-180 motion-reduce:transition-none" />
                     </button>
                   </CollapsibleTrigger>
                   {editable && (
-                    <div className="flex shrink-0 flex-wrap gap-1" role="group" aria-label={"Orden de " + label.toLowerCase()}>
+                    <div className="flex shrink-0 flex-wrap gap-1" role="group" aria-label={"Order of " + label.toLowerCase()}>
                       <Button type="button" variant="outline" size="icon" className="size-8" disabled={!canEdit || index === 0}
-                        title="Subir" aria-label={"Subir " + label.toLowerCase()} onClick={() => move(index, -1)}><ArrowUp aria-hidden="true" /></Button>
+                        title="Move up" aria-label={"Move up " + label.toLowerCase()} onClick={() => move(index, -1)}><ArrowUp aria-hidden="true" /></Button>
                       <Button type="button" variant="outline" size="icon" className="size-8" disabled={!canEdit || index === steps.length - 1}
-                        title="Bajar" aria-label={"Bajar " + label.toLowerCase()} onClick={() => move(index, 1)}><ArrowDown aria-hidden="true" /></Button>
+                        title="Move down" aria-label={"Move down " + label.toLowerCase()} onClick={() => move(index, 1)}><ArrowDown aria-hidden="true" /></Button>
                       <Button type="button" variant="outline" size="icon" className="size-8 text-destructive" disabled={!canEdit || steps.length === 1}
-                        title="Quitar paso" aria-label={"Quitar " + label.toLowerCase()} onClick={() => {
+                        title="Remove step" aria-label={"Remove " + label.toLowerCase()} onClick={() => {
                           setSteps((previous) => previous.filter((value) => value.id !== step.id))
                           if (expanded === step.id) setExpanded("")
                           addButton.current?.focus()
@@ -294,7 +294,7 @@ export function FlowEditor({
       </ol>
       {connections.length === 0 && (
         <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-950 dark:text-amber-200">
-          Añade una cuenta en Conexiones para elegir un modelo.
+          Add an account under Connections to choose a model.
         </p>
       )}
       {error && <p role="alert" className="text-sm text-destructive wrap-anywhere">{error}</p>}
@@ -306,11 +306,11 @@ export function FlowEditor({
               setSteps((previous) => [...previous, added])
               setExpanded(added.id)
               window.requestAnimationFrame(() => document.getElementById("ai-flow-step-" + added.id)?.focus())
-            }}><Plus aria-hidden="true" />Añadir alternativa</Button>
+            }}><Plus aria-hidden="true" />Add fallback</Button>
           <div className="flex flex-wrap items-center gap-2">
-            {incomplete && <span className="text-xs text-muted-foreground">Completa el nombre, la conexión y el modelo de cada paso.</span>}
+            {incomplete && <span className="text-xs text-muted-foreground">Enter a name, connection, and model for each step.</span>}
             <Button type="submit" className="h-9 px-3" disabled={!canEdit || !name.trim() || incomplete || (!!flow.id && !dirty)}>
-              {saving ? "Publicando…" : flow.id ? "Publicar cambios" : "Publicar flujo"}
+              {saving ? "Publishing…" : flow.id ? "Publish changes" : "Publish flow"}
             </Button>
           </div>
         </div>

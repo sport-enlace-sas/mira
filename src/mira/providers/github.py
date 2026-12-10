@@ -80,6 +80,20 @@ def _normalize_login(login: str) -> str:
     return login.removesuffix("[bot]").lower()
 
 
+_AUDIT_MARKER = re.compile(r"<!-- mira-report:walkthrough:[a-z0-9._-]+ -->")
+_AUDIT_COMMENTS_QUERY = """
+query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      comments(first: 100, after: $cursor) {
+        nodes { body viewerDidAuthor fullDatabaseId }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+  }
+}
+"""
+
 _REVIEW_THREADS_QUERY = """
 query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
   viewer { login }
@@ -830,12 +844,38 @@ class GitHubProvider(BaseProvider):
         if resp.status_code != 200:
             raise ProviderError(f"GitHub PATCH {url} → {resp.status_code}: {resp.text[:300]}")
 
-    async def find_bot_comment(self, pr_info: PRInfo, marker: str) -> int | None:
-        token = await self._resolve_token()
-        gh = self._make_client(token)
+    async def _find_audit_comment(self, pr_info: PRInfo, marker: str) -> int | None:
+        """Look up only audit records written by this installation or CLI identity."""
+        cursor = None
+        while True:
+            data = await self._graphql_request(
+                _AUDIT_COMMENTS_QUERY,
+                {
+                    "owner": pr_info.owner,
+                    "repo": pr_info.repo,
+                    "number": pr_info.number,
+                    "cursor": cursor,
+                },
+            )
+            page = data["repository"]["pullRequest"]["comments"]
+            for comment in page["nodes"]:
+                if (
+                    comment
+                    and comment["viewerDidAuthor"]
+                    and comment["body"].partition("\n")[0] == marker
+                    and comment["fullDatabaseId"] is not None
+                ):
+                    return int(comment["fullDatabaseId"])
+            info = page["pageInfo"]
+            if not info["hasNextPage"]:
+                return None
+            if not info["endCursor"] or info["endCursor"] == cursor:
+                raise ProviderError("GitHub audit comment pagination did not advance")
+            cursor = info["endCursor"]
 
+    async def find_bot_comment(self, pr_info: PRInfo, marker: str) -> int | None:
         @_retry_transient
-        def _find() -> int | None:
+        def _find(gh: Github) -> int | None:
             gh_repo = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}")
             issue = gh_repo.get_issue(pr_info.number)
             for comment in issue.get_comments():
@@ -844,7 +884,10 @@ class GitHubProvider(BaseProvider):
             return None
 
         try:
-            return await asyncio.to_thread(_find)
+            if _AUDIT_MARKER.fullmatch(marker):
+                return await self._find_audit_comment(pr_info, marker)
+            gh = self._make_client(await self._resolve_token())
+            return await asyncio.to_thread(_find, gh)
         except ProviderError:
             raise
         except Exception as e:

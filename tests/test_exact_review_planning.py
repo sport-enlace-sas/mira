@@ -34,6 +34,9 @@ async def test_snapshot_pins_pr_merge_base_and_excludes_only_trusted_generated_p
     artifact = snapshots / "0001_snapshot.json"
     artifact.write_text("{}\n")
     (repo / "payments.ts").write_text("const old = true\n")
+    page = repo / "apps/web/app/providers/page.tsx"
+    page.parent.mkdir(parents=True)
+    page.write_text("export default function Page() {}\n")
     (repo / ".mira.yaml").write_text(
         "coverage:\n"
         "  exclude:\n"
@@ -87,6 +90,12 @@ async def test_snapshot_pins_pr_merge_base_and_excludes_only_trusted_generated_p
     monkeypatch.setattr(asyncio, "create_subprocess_exec", offline)
     replay = await fetch_review_snapshot(pr, "test-token", archive=True)
     assert parse_diff(replay.diff) == parse_diff(snapshot.diff)
+    assert (
+        snapshot.route_files
+        == stored.route_files
+        == replay.route_files
+        == ("apps/web/app/providers/page.tsx",)
+    )
     assert replay.paths == snapshot.paths and replay.merge_base == snapshot.merge_base
     assert snapshot.merge_base == merge_base
     assert {item.path for item in snapshot.paths} == {

@@ -95,9 +95,9 @@ async def codex_app_server(
                 response = json.loads(line)
                 if response.get("id") == identifier:
                     if "error" in response:
-                        raise ValueError("Codex no pudo completar la consulta")
+                        raise ValueError("Codex could not complete the request")
                     return response.get("result", {})
-            raise ValueError("El cliente Codex terminó antes de responder")
+            raise ValueError("The Codex client exited before sending a response")
 
         try:
             async with asyncio.timeout(timeout):
@@ -209,7 +209,7 @@ def _catalog_connection(
 ) -> tuple[dict, str]:
     connection = store.connection(connection_id)
     if credential_id and store.credential_metadata(credential_id)["connection_id"] != connection_id:
-        raise ValueError("La sesión no pertenece a esta conexión")
+        raise ValueError("This session does not belong to this connection")
     return connection, credential_id or connection["active_credential"]
 
 

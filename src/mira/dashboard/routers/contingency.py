@@ -53,7 +53,7 @@ async def _resolve(link: str) -> PullTarget:
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(502, "GitHub no pudo entregar el PR. Vuelve a intentarlo.") from exc
+        raise HTTPException(502, "GitHub could not return the PR. Try again.") from exc
 
 
 @router.post("/api/review-jobs/manual", status_code=202)
@@ -77,7 +77,7 @@ def enqueue_resolved_review(
     config = load_config()
     freeze = config.review.adaptive_audit and config.review.exact_coverage
     if target.closed or (target.draft and (config.review.skip_draft_prs or freeze)):
-        raise HTTPException(409, "La revisión requiere un PR abierto y listo para revisión")
+        raise HTTPException(409, "The PR must be open and ready for review")
     names = mention_names(dashboard._app_db.get_setting("bot_name") or "miracodeai", None)
     if (
         PAUSE_LABEL in target.labels
@@ -89,7 +89,7 @@ def enqueue_resolved_review(
             for name in names
         )
     ):
-        raise HTTPException(409, "La política de revisión excluye este PR")
+        raise HTTPException(409, "The review policy excludes this PR")
     snapshot = {}
     trial = configured_trial()
     if trial and not target.draft:
@@ -148,7 +148,7 @@ def enqueue_resolved_review(
     if not queued:
         raise HTTPException(
             409,
-            "Ya existe una revisión de este SHA o cambió el PR. Actualiza la lista o elige Reauditar.",
+            "A review already exists for this SHA or the PR changed. Refresh the list or choose Re-audit.",
         )
     return {"url": target.url, "head_sha": target.head}
 
@@ -173,13 +173,13 @@ async def start_test_run(body: TestRequest, request: Request) -> dict:
     except TestRunnerError as exc:
         raise HTTPException(exc.status_code, str(exc)) from exc
     if runner is None:
-        raise HTTPException(503, "El ejecutor de tests está sin configurar")
+        raise HTTPException(503, "The test runner has not been configured")
     target = await _resolve(body.url)
     try:
         token = await dashboard._build_app_auth().get_installation_token(target.installation)
     except Exception as exc:
         raise HTTPException(
-            502, "No se pudo leer el código del PR con la conexión de MIRA"
+            502, "MIRA could not read the PR source using its GitHub connection"
         ) from exc
     try:
         return await asyncio.to_thread(

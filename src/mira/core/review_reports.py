@@ -5,10 +5,16 @@ from __future__ import annotations
 import enum
 import hashlib
 import re
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from urllib.parse import quote
 
 from mira.core.diff_parser import parse_diff
+from mira.core.review_surfaces import (
+    app_root_for_path,
+    changed_navigation_targets,
+    navigation_helpers_by_app,
+)
 from mira.models import (
     FileDiff,
     KeyIssue,
@@ -111,6 +117,7 @@ def narrative_status_lines(
     report_url: str = "",
     overlaps: list[dict] | None = None,
     overlap_status: str = "",
+    product_summary: str = "",
 ) -> list[str]:
     """Render the replaceable portion of a completed technical comment."""
     summary_status = (
@@ -127,66 +134,65 @@ def narrative_status_lines(
         if retrying
         else "Pending"
     )
+    product = summary or product_summary
+    if product:
+        intro = _public_prose(product, 700)
+    elif failed:
+        intro = "The behavior summary is unavailable for this revision."
+    else:
+        intro = "The behavior summary is being prepared."
     technical_label = "Technical diagram" if flows else "Flow diagram"
-    lines = [
+    label = "🗺️ Flow diagrams and report status" if diagram or flows else "📝 Report status"
+    start = [
+        intro,
+        "",
+        "<details>",
+        f"<summary>{label}</summary>",
+        "",
         f"**Narrative:** {summary_status} · **{technical_label}:** {diagram_status}",
     ]
-    if summary:
-        lines.extend(["", _single_line(summary, 700)])
+    if overlaps or overlap_status in {"failed", "pending"}:
+        start.extend(["", "> ⚠️ **Potential overlap with other open PRs:**"])
+        if overlap_status == "failed":
+            start.append("> Comparison unavailable.")
+        elif overlap_status == "pending":
+            start.append("> Comparison retry scheduled.")
+        for item in (overlaps or [])[:3]:
+            start.append(f"> - #{int(item['number'])} · {_public_prose(item['reason'], 180)}")
+    end = ["", "</details>"]
+    if report_url:
+        end[0:0] = ["", f"[Open the full narrative report]({report_url})"]
+
+    def fits(extra: list[str]) -> bool:
+        return len("\n".join([*start, *extra, *end]).encode()) <= _NARRATIVE_BYTES
+
     if diagram:
-        lines.extend(
-            [
-                "",
-                "<details>",
-                "<summary>Flow diagram</summary>",
-                "",
-                "```mermaid",
-                diagram,
-                "```",
-                "",
-                "</details>",
-            ]
-        )
+        technical = [
+            "",
+            "<details>",
+            "<summary>Flow diagram</summary>",
+            "",
+            "```mermaid",
+            diagram,
+            "```",
+            "",
+            "</details>",
+        ]
+        if fits(technical):
+            start.extend(technical)
     if flows:
-        flow_lines = _flow_diagrams_lines(flows, retrying=retrying, failed=failed, url=report_url)
-        if len("\n".join(lines + flow_lines).encode("utf-8")) <= _NARRATIVE_BYTES:
-            lines.extend(flow_lines)
+        cases = _flow_diagrams_lines(flows, retrying=retrying, failed=failed, url="")
+        if fits(cases):
+            start.extend(cases)
         else:
             statuses = [
-                {
-                    **flow,
-                    "cases": [],
-                    "ready_in_view": bool(flow.get("cases")),
-                }
-                for flow in flows
+                {**f, "cases": [], "ready_in_view": bool(f.get("cases") or f.get("ready_in_view"))}
+                for f in flows
             ]
-            flow_lines = _flow_diagrams_lines(
-                statuses, retrying=retrying, failed=failed, url=report_url
-            )
-            # Try names and states first. The authenticated report is exhaustive.
-            if len("\n".join(lines + flow_lines).encode("utf-8")) <= _NARRATIVE_BYTES:
-                lines.extend(flow_lines)
-            elif report_url:
-                lines.extend(
-                    ["", f"[See the status and diagrams for all {len(flows)} flows]({report_url})"]
-                )
-    if overlaps or overlap_status in {"failed", "pending"}:
-        extra = ["", "> ⚠️ **Potential overlap with other open PRs:**"]
-        if overlap_status == "failed":
-            extra.append("> Comparison unavailable.")
-        elif overlap_status == "pending":
-            extra.append("> Comparison retry scheduled.")
-        for item in (overlaps or [])[:3]:
-            extra.append(f"> - #{int(item['number'])} · {_single_line(item['reason'], 180)}")
-        if overlaps and len("\n".join(lines + extra).encode()) > _NARRATIVE_BYTES:
-            extra = [
-                "",
-                "> Overlap: "
-                + ", ".join(f"#{int(item['number'])}" for item in (overlaps or [])[:3]),
-            ]
-        if len("\n".join(lines + extra).encode()) <= _NARRATIVE_BYTES:
-            lines.extend(extra)
-    return lines
+            cases = _flow_diagrams_lines(statuses, retrying=retrying, failed=failed, url="")
+            if fits(cases):
+                start.extend(cases)
+    return [*start, *end]
 
 
 def replace_narrative_section(
@@ -213,6 +219,17 @@ def _single_line(value: str, limit: int = 180) -> str:
     text = " ".join((value or "").split())
     text = text.replace("<", "&lt;").replace(">", "&gt;").replace("|", "\\|")
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def _public_prose(value: str, limit: int) -> str:
+    """Render generated prose as text. Only the renderer supplies links and controls."""
+    value = _single_line(value, limit)
+    # GitHub also autolinks bare addresses, issue references and account mentions.
+    value = re.sub(
+        r"(?i)\b(?:https?|ftp)(?=://)|\bwww(?=\.)|#(?=\d)", lambda m: m[0] + "\u200b", value
+    )
+    escapes = "\\`*_![]~"
+    return "".join("\\" + ch if ch in escapes else ch for ch in value).replace("@", "@\u200b")
 
 
 def _thread_title(body: str) -> str:
@@ -312,6 +329,7 @@ def _render_evolution_section(
     head_sha: str,
     previous_sha: str,
     grouped: dict[str, list[tuple[str, int, str, str]]],
+    manifest_url: str = "",
 ) -> list[str]:
     parts = ["### Finding evolution", ""]
     if previous_sha:
@@ -333,15 +351,21 @@ def _render_evolution_section(
         detailed.extend((status, entry) for entry in entries)
     if detailed:
         parts.extend(["", "<details>", "<summary>Finding evidence</summary>", ""])
-        for status, (path, line, title, evidence) in detailed[:5]:
+        size = 0
+        for index, (status, (path, line, title, evidence)) in enumerate(detailed):
             location = f"{path}:{line}" if line > 0 else path
             suffix = f" — {_single_line(evidence)}" if evidence else ""
-            parts.append(
-                f"- {_STATUS_ICONS[status]} `{_code_span(location)}` — "
-                f"{_single_line(title)}{suffix}"
-            )
-        if len(detailed) > 5:
-            parts.append(f"- _…and {len(detailed) - 5} more findings_")
+            row = f"- {_STATUS_ICONS[status]} `{_code_span(location)}` — {_single_line(title)}{suffix}"
+            size += len(row.encode()) + 1
+            if size > 5500:
+                destination = (
+                    f"[full review]({manifest_url})" if manifest_url else "PR review threads"
+                )
+                parts.append(
+                    f"- {len(detailed) - index} additional finding records are in the {destination}."
+                )
+                break
+            parts.append(row)
         parts.extend(["", "</details>"])
     return parts
 
@@ -402,6 +426,7 @@ class ImpactReport:
     visual_routes: list[str] = field(default_factory=list)
     route_evidence: dict[str, str] = field(default_factory=dict)
     route_urls: dict[str, str] = field(default_factory=dict)
+    changed_pages: list[tuple[str, str]] = field(default_factory=list)
     endpoints: list[str] = field(default_factory=list)
     external_integrations: list[str] = field(default_factory=list)
     background_processes: list[str] = field(default_factory=list)
@@ -557,6 +582,7 @@ class _FindingDecision:
     sources: tuple[str, ...] = ()
     display_title: str = ""
     unanchorable: bool = False
+    category: str = ""
 
     @property
     def key(self) -> tuple[str, int, str]:
@@ -604,7 +630,18 @@ def _finding_decisions(
 
     accepted: dict[tuple[str, int, str], _FindingDecision] = {}
     public_titles: dict[tuple[str, int, str], str] = {}
-    for row in (manifest.get("finding_verification") or {}).get("verdicts", []):
+    verification = manifest.get("finding_verification") or {}
+    own_repository = manifest["repository"].casefold()
+
+    def restrict_public_prose(entry: _FindingDecision, label: str, reason: str) -> None:
+        # Preserve the original title and rationale in the authenticated manifest.
+        # Different claims at the same anchor need distinct public references.
+        reference = hashlib.sha256(entry.key[2].encode()).hexdigest()[:12]
+        entry.display_title = f"{label} ({reference})"
+        entry.reason = reason
+        public_titles[entry.key] = entry.display_title
+
+    for row in verification.get("verdicts", []):
         if not isinstance(row, dict) or not row.get("title") or not row.get("path"):
             continue
         sources = []
@@ -618,23 +655,21 @@ def _finding_decisions(
                 repository, ref.get("sha", ""), ref.get("path", ""), ref.get("line", 0)
             )
             pinned = pinned or bool(link)
-            if str(repository).casefold() != manifest["repository"].casefold():
+            if str(repository).casefold() != own_repository:
                 private_refs.append(ref)
             elif link and link not in sources:
                 sources.append(link)
         reason = row.get("reason") or ""
         entry = _FindingDecision(
-            row["path"], row.get("line") or 0, row["title"], reason, sources=tuple(sources)
+            row["path"],
+            row.get("line") or 0,
+            row["title"],
+            reason,
+            sources=tuple(sources),
+            category=str(row.get("category") or ""),
         )
         if private_refs:
-            # The authenticated manifest retains the verdict verbatim. Its source
-            # coordinates, excerpts, and model rationale can disclose a private consumer.
-            entry.reason = _PRIVATE_EVIDENCE_NOTE
-            # Free-form titles can paraphrase a private source without mentioning
-            # its path. Distinguish separate claims posted to the same GitHub anchor.
-            reference = hashlib.sha256(entry.key[2].encode()).hexdigest()[:12]
-            entry.display_title = f"Cross-repository finding ({reference})"
-            public_titles[entry.key] = entry.display_title
+            restrict_public_prose(entry, "Cross-repository finding", _PRIVATE_EVIDENCE_NOTE)
         disposition = row.get("disposition")
         if disposition == "accepted" or (
             not disposition and row.get("stage") == "self_critique_verified"
@@ -663,13 +698,39 @@ def _finding_decisions(
 
     for comment in comments:
         entry = _FindingDecision(
-            comment.path, comment.line, comment.title, comment.body, comment.severity.name.lower()
+            comment.path,
+            comment.line,
+            comment.title,
+            comment.body,
+            comment.severity.name.lower(),
+            category=comment.category,
         )
         if verdict := accepted.get(entry.key):
             entry.reason = verdict.reason or entry.reason
             entry.sources = verdict.sources
             entry.display_title = verdict.display_title
         findings[entry.key] = ("new", entry)
+
+    # An interrupted verifier may leave no citations for a draft that already
+    # saw private source. A pending lookup without source never exposed that data.
+    foreign_context_read = any(
+        isinstance(ref, dict)
+        and ref.get("path")
+        and ref.get("sha")
+        and ref.get("repository")
+        and str(ref["repository"]).casefold() != own_repository
+        and ref.get("kind") != "pending"
+        for refs in (manifest.get("related_context") or [], verification.get("sources") or [])
+        for ref in refs
+    )
+    if foreign_context_read:
+        for group, item in findings.values():
+            if group == "pending" and not (item.sources or item.unanchorable or item.display_title):
+                restrict_public_prose(
+                    item,
+                    "Unverified candidate",
+                    "See the coverage manifest for the candidate details.",
+                )
 
     for thread in prior:
         status = thread.status or ("fixed_by_code" if thread.fixed else "still_present")
@@ -678,12 +739,14 @@ def _finding_decisions(
             "resolved_before_audit",
         }:
             continue
+        metadata = parse_bot_comment_metadata(thread.body)
         entry = _FindingDecision(
             thread.path,
             thread.line,
             _thread_title(thread.body),
             thread.evidence,
-            parse_bot_comment_metadata(thread.body)["severity"],
+            metadata["severity"],
+            category=metadata["category"],
         )
         if entry.key in public_titles:
             entry.display_title = public_titles[entry.key]
@@ -711,6 +774,12 @@ def _finding_decisions(
     for group, item in findings.values():
         groups[group].append(item)
     return groups, public_titles
+
+
+def _unresolved_lookup(verification: dict) -> bool:
+    return verification.get("status") in {"partial", "unavailable", "budget_exhausted"} and not any(
+        row.get("disposition") for row in verification.get("verdicts", []) if isinstance(row, dict)
+    )
 
 
 def _technical_confidence(
@@ -741,10 +810,15 @@ def _technical_confidence(
     if verification.get("prior_inventory") == "unavailable":
         limits.append((3, "the inventory of prior PR threads could not be checked"))
     elif manifest.get("verification_pending"):
-        limits.append((3, "the finding verifier did not finish"))
-    if verification.get("status") in {"partial", "unavailable", "budget_exhausted"} and not any(
-        row.get("disposition") for row in verification.get("verdicts", []) if isinstance(row, dict)
-    ):
+        limits.append(
+            (
+                3,
+                "the verifier needs more evidence"
+                if groups["pending"]
+                else "the finding verifier did not finish",
+            )
+        )
+    if _unresolved_lookup(verification):
         limits.append((3, "the finding verifier's source lookup was incomplete"))
     unanchorable = [item for item in groups["pending"] if item.unanchorable]
     if unanchorable:
@@ -950,15 +1024,13 @@ def _coverage_manifest_lines(manifest: dict, *, byte_budget: int) -> list[str]:
         ("Files ignored", groups["ignored"]),
         ("Files pending or failed", [*groups["pending"], *groups["failed"]]),
     ):
-        if not entries and label == "Files pending or failed":
+        if not entries:
             continue
         sections.extend(["", "<details>", f"<summary>{label} ({len(entries)})</summary>", ""])
         for entry in entries:
             reason = _link_text(entry["reason"]) if entry["reason"] else ""
             suffix = f" — {reason}" if reason else ""
             sections.append(f"- {_coverage_path(entry['path'])}{suffix}")
-        if not entries:
-            sections.append("No files in this category.")
         sections.extend(["", "</details>"])
 
     link = (
@@ -966,12 +1038,15 @@ def _coverage_manifest_lines(manifest: dict, *, byte_budget: int) -> list[str]:
         if manifest["url"]
         else f"Complete coverage manifest: `{manifest['id']}` (Mira dashboard)"
     )
+    suffix = f"/advisory-jobs/coverage/{manifest['id']}"
+    if (url := manifest.get("url", "")) and url.endswith(suffix):
+        link += f" · [Machine-readable evidence]({url.removesuffix(suffix)}/api/review-coverage/{manifest['id']})"
     if len("\n".join(sections).encode("utf-8")) > byte_budget:
         return ["", "The complete file lists are available in the coverage manifest.", "", link]
     return [*sections, "", link]
 
 
-def _route_from_path(path: str) -> str | None:
+def _route_from_path(path: str, registered_files: set[str]) -> str | None:
     normalized = path.replace("\\", "/")
     if _NEXT_ROOT_PAGE_RE.search(normalized):
         return "/"
@@ -987,6 +1062,8 @@ def _route_from_path(path: str) -> str | None:
         return "/" + "/".join(segments)
     match = _PAGES_PAGE_RE.search(normalized)
     if match:
+        if normalized not in registered_files:
+            return None
         page = match.group(1)
         if page.startswith(("api/", "_app", "_document", "_error")):
             return None
@@ -1195,6 +1272,7 @@ def analyze_pr_impact(
     walkthrough: WalkthroughResult | None = None,
     blast_radius_paths: list[str] | None = None,
     web_base_urls: dict[str, str] | None = None,
+    registered_page_paths: tuple[str, ...] = (),
 ) -> ImpactReport:
     """Build a deterministic impact report from the PR diff and indexed dependents."""
     patch = parse_diff(diff_text)
@@ -1204,6 +1282,16 @@ def analyze_pr_impact(
     changed_paths = [file.path for file in patch.files]
     route_evidence: dict[str, str] = {}
     route_urls: dict[str, str] = {}
+    pages: set[tuple[str, str]] = set()
+    registered_files = set(registered_page_paths)
+    registered_pages = {
+        (app_root_for_path(path), route)
+        for path in registered_files
+        if not _is_low_signal_path(path) and (route := _route_from_path(path, registered_files))
+    }
+    used_helpers = navigation_helpers_by_app(
+        file for file in patch.files if registered_pages and not _is_low_signal_path(file.path)
+    )
     endpoints: set[str] = set()
     external_integrations: set[str] = set()
     background_processes: set[str] = set()
@@ -1213,19 +1301,34 @@ def analyze_pr_impact(
 
     for file in patch.files:
         total_lines += file.total_changes
-        route = _route_from_path(file.path)
+        route = (
+            None
+            if _is_low_signal_path(file.path)
+            else _route_from_path(file.path, registered_files)
+        )
         if route:
             is_page = bool(
                 _NEXT_ROOT_PAGE_RE.search(file.path)
                 or _NEXT_PAGE_RE.search(file.path)
                 or _PAGES_PAGE_RE.search(file.path)
             )
-            route_evidence[route] = (
-                "direct page change" if is_page else "direct route component change"
-            )
+            if is_page and file.change_type.value != "deleted":
+                pages.add((app_root_for_path(file.path).rpartition("/")[2], route))
+                route_evidence[route] = "direct page change"
+            else:
+                route_evidence.setdefault(route, "direct route component change")
             full_url = _full_route_url(file.path, route, web_base_urls or {})
             if full_url:
                 route_urls[route] = full_url
+        if registered_pages and not _is_low_signal_path(file.path):
+            app = app_root_for_path(file.path)
+            for destination in changed_navigation_targets(file, used_helpers.get(app, set())):
+                if (app, destination) not in registered_pages:
+                    continue
+                pages.add((app.rpartition("/")[2], destination))
+                route_evidence[destination] = "navigation destination in changed code"
+                if url := _full_route_url(file.path, destination, web_base_urls or {}):
+                    route_urls[destination] = url
         text = _hunk_text(file)
         endpoints.update(_extract_endpoints(file.path, text))
         external_integrations.update(_extract_external_integrations(file.path, text))
@@ -1244,7 +1347,7 @@ def analyze_pr_impact(
         )
 
     for path in blast_radius_paths or []:
-        route = _route_from_path(path)
+        route = None if _is_low_signal_path(path) else _route_from_path(path, registered_files)
         if route and route not in route_evidence:
             route_evidence[route] = "inferred from indexed dependency"
             full_url = _full_route_url(path, route, web_base_urls or {})
@@ -1268,12 +1371,141 @@ def analyze_pr_impact(
         visual_routes=sorted(routes),
         route_evidence=route_evidence,
         route_urls=route_urls,
+        changed_pages=sorted(pages),
         endpoints=sorted(endpoints),
         external_integrations=sorted(external_integrations),
         background_processes=sorted(background_processes),
         data_config_paths=sorted(data_config_paths),
         logic_changes=logic_changes,
     )
+
+
+def _scope_line(impact: ImpactReport, flows: list[dict] | None) -> str:
+    """Name a product area without turning a component's directory into a URL."""
+    from mira.core.flow_orchestrator import domain_for_path
+
+    frequency = Counter(
+        domain_for_path(path) for path in impact.changed_paths if not _is_low_signal_path(path)
+    )
+    domains = {f["id"] for f in (flows or []) if isinstance(f.get("id"), str)} or set(frequency)
+    domains -= {"shared", "contracts", "trpc"}
+    ordered = sorted(domains, key=lambda d: (d not in _FLOW_LABELS, -frequency[d], d))
+    labels = [_public_prose(narrative_flow_label(d), 45) for d in ordered[:3]]
+    if len(ordered) > 3:
+        labels.append(f"{len(ordered) - 3} other areas")
+    pages = [
+        (f"{_public_prose(app, 45)} · " if app else "") + f"`{_code_span(route, 100)}`"
+        for app, route in impact.changed_pages[:3]
+    ]
+    if pages:
+        areas = " · " + ", ".join(labels) if labels else ""
+        return "📍 **Where** · " + ", ".join(pages) + areas
+    surfaces = labels
+    if impact.endpoints:
+        surfaces.append("API")
+    elif impact.background_processes:
+        surfaces.append("Background processing")
+    elif impact.visual_routes or any(
+        _PAGES_PAGE_RE.search(path) and not _is_low_signal_path(path)
+        for path in impact.changed_paths
+    ):
+        surfaces.append("Web components (page unconfirmed)")
+    elif not surfaces and impact.data_config_paths:
+        surfaces.append("Data and configuration")
+    if (
+        not surfaces
+        and impact.changed_paths
+        and all(_is_low_signal_path(p) for p in impact.changed_paths)
+    ):
+        surfaces.append("Tests and documentation")
+    return "📍 **Where** · " + ", ".join(surfaces) if surfaces else ""
+
+
+def _technical_cover(
+    verdict: TechnicalVerdict,
+    manifest: dict,
+    *,
+    security_failed: bool,
+    dependency_failed: bool,
+    failed_chunks: int,
+    failure_notice: str,
+) -> list[str]:
+    groups = verdict.groups
+    unanchored = [item for item in groups["pending"] if item.unanchorable]
+    pending = len(groups["pending"]) - len(unanchored)
+    open_items = [*groups["new"], *groups["prior"], *unanchored]
+    verification = manifest.get("finding_verification") or {}
+    incomplete = (
+        not manifest.get("complete")
+        or not manifest.get("inventory_complete")
+        or manifest.get("verification_pending")
+        or manifest.get("related_pending")
+        or failed_chunks
+        or security_failed
+        or dependency_failed
+        or failure_notice
+        or pending
+        or verification.get("prior_inventory") == "unavailable"
+        or _unresolved_lookup(verification)
+        or not manifest.get("counts", {}).get("reviewed")
+    )
+    blockers = [item for item in open_items if item.severity == "blocker"]
+    if blockers:
+        state = "🛑 Changes needed before approval"
+    elif incomplete:
+        state = "🟠 Review incomplete"
+    elif open_items:
+        state = "⚠️ Changes to review"
+    else:
+        state = "✅ Review complete"
+    lines = [f"**{state}** · **Approval confidence {verdict.score}/5**"]
+    if open_items:
+        primary = (blockers or open_items)[0]
+        lines.extend(
+            ["", "**Next step** · " + _public_prose(primary.display_title or primary.title, 160)]
+        )
+        if (
+            primary.reason
+            and primary.reason != _PRIVATE_EVIDENCE_NOTE
+            and "/" not in primary.reason
+            and not re.search(r"https?:|#[0-9]+|\.\w+:\d", primary.reason)
+        ):
+            lines.extend(["", _public_prose(primary.reason, 240)])
+    elif not incomplete:
+        lines.extend(["", "No open findings."])
+    if unanchored:
+        lines.extend(
+            ["", "See the evidence below for confirmed findings that could not be posted inline."]
+        )
+    if pending:
+        lines.extend(
+            [
+                "",
+                f"{pending} candidate{' is' if pending == 1 else 's are'} pending verification. Check the missing evidence before approval.",
+            ]
+        )
+    elif incomplete:
+        lines.extend(["", _public_prose(verdict.reason, 340)])
+    if security_failed:
+        lines.extend(
+            ["", "🛡️ **Security review incomplete.** Verify the security checks before approval."]
+        )
+    elif security := next(
+        (item for item in open_items if item.category.casefold() == "security"), None
+    ):
+        if security is primary:
+            lines.extend(["", "🛡️ This finding affects security."])
+        else:
+            lines.extend(
+                [
+                    "",
+                    "🛡️ **Confirmed security concern** · "
+                    + _public_prose(security.display_title or security.title, 160),
+                ]
+            )
+    if url := manifest.get("url"):
+        lines.extend(["", f"[Open full review in MIRA]({url})"])
+    return lines
 
 
 def build_compact_audit_report(
@@ -1312,14 +1544,11 @@ def build_compact_audit_report(
     marker_base_sha: str = "",
     previously_resolved_ids: set[str] | None = None,
     technical_verdict: TechnicalVerdict | None = None,
+    product_summary: str = "",
 ) -> str:
     """Render one high-signal, immutable audit comment for a reviewed SHA."""
-    parts = [
-        audit_comment_marker(head_sha, marker_base_sha),
-        f"## Mira Audit · `{head_sha[:12]}`",
-        "",
-        _single_line(walkthrough.summary, 700),
-    ]
+    cover = [audit_comment_marker(head_sha, marker_base_sha), "## 🧭 What this PR changes", ""]
+    parts = [f"## Mira Audit · `{head_sha[:12]}`"]
     if coverage_manifest is not None:
         if technical_verdict is None:
             technical_verdict = assess_technical_review(
@@ -1343,10 +1572,8 @@ def build_compact_audit_report(
         new_findings = technical_verdict.new_findings(new_findings)
         total_comments = len(new_findings)
         existing_issues = len(technical_verdict.groups["prior"])
-    decision_position = len(parts)
-
     if pending_narrative_diagram is not None:
-        parts.extend(
+        cover.extend(
             [
                 "",
                 _NARRATIVE_START,
@@ -1357,17 +1584,66 @@ def build_compact_audit_report(
                     retrying=False,
                     flows=narrative_flows,
                     report_url=narrative_url,
+                    product_summary=product_summary,
                 ),
                 _NARRATIVE_END,
+            ]
+        )
+
+    elif walkthrough.summary:
+        cover.extend([_public_prose(walkthrough.summary, 700), ""])
+    if scope := _scope_line(impact, narrative_flows):
+        cover.extend(["", scope])
+    if coverage_manifest is not None and technical_verdict is not None:
+        cover.extend(
+            [
+                "",
+                *_technical_cover(
+                    technical_verdict,
+                    coverage_manifest,
+                    security_failed=security_failed,
+                    dependency_failed=dependency_failed,
+                    failed_chunks=failed_chunks,
+                    failure_notice=failure_notice,
+                ),
             ]
         )
 
     if coverage_manifest is None and walkthrough.confidence_score:
         confidence = walkthrough.confidence_score
         verdict = confidence.label or "Reviewed"
-        parts.extend(["", f"**Verdict:** {verdict} · confidence {confidence.score}/5"])
+        cover.extend(
+            ["", f"**Verdict:** {_public_prose(verdict, 80)} · confidence {confidence.score}/5"]
+        )
         if confidence.reason:
-            parts.append(_single_line(confidence.reason, 450))
+            cover.append(_public_prose(confidence.reason, 450))
+    if coverage_manifest is None:
+        if (
+            failure_notice
+            or failed_chunks
+            or security_failed
+            or dependency_failed
+            or skipped_paths
+            or unverified_findings
+        ):
+            cover.append(
+                "🟠 **Review incomplete.** Check the outstanding work in the audit record."
+            )
+        elif new_findings:
+            cover.append("⚠️ **Next step** · " + _public_prose(new_findings[0].title, 160))
+        if security_failed:
+            cover.append("🛡️ **Security review incomplete.**")
+        elif security_finding := next(
+            (item for item in new_findings if item.category == "security"), None
+        ):
+            cover.append(
+                "🛡️ **Confirmed security concern** · " + _public_prose(security_finding.title, 160)
+            )
+    if failed_chunks:
+        command_bot = _code_span((bot_name or "miracodeai").removesuffix("[bot]"), 80)
+        cover.extend(
+            ["", f"To retry the unfinished files on this PR, comment `@{command_bot} review-rest`."]
+        )
     if failure_notice:
         parts.extend(["", "**Review failed**", "", failure_notice])
     elif failed_chunks and coverage_manifest is not None:
@@ -1434,13 +1710,11 @@ def build_compact_audit_report(
         if len(overlaps) > 3:
             parts.append(f"> - _…and {len(overlaps) - 3} more_")
 
-    parts.extend(["", "### Affected surfaces", ""])
     surface_rows = impact.surface_rows()
     if surface_rows:
+        parts.extend(["", "### Affected surfaces", ""])
         parts.extend(["| Surface | Impact |", "|---|---|"])
         parts.extend(f"| {surface} | {value} |" for surface, value in surface_rows)
-    else:
-        parts.append("No user-facing route, public API, or external integration was identified.")
 
     grouped = _group_evolution(
         decisions=decisions,
@@ -1449,16 +1723,18 @@ def build_compact_audit_report(
         historical_resolved_threads=historical_resolved_threads,
         public_titles=technical_verdict.public_titles if technical_verdict else None,
     )
-    parts.extend(
-        [
-            "",
-            *_render_evolution_section(
-                head_sha=head_sha,
-                previous_sha=previous_sha,
-                grouped=grouped,
-            ),
-        ]
-    )
+    if any(grouped.values()):
+        parts.extend(
+            [
+                "",
+                *_render_evolution_section(
+                    head_sha=head_sha,
+                    previous_sha=previous_sha,
+                    grouped=grouped,
+                    manifest_url=(coverage_manifest or {}).get("url", ""),
+                ),
+            ]
+        )
 
     if coverage_manifest is None:
         coverage = [f"{reviewed_files} file{'s' if reviewed_files != 1 else ''} reviewed"]
@@ -1520,17 +1796,53 @@ def build_compact_audit_report(
         # Stay comfortably below GitHub's comment size limit. The immutable
         # manifest contains the complete lists even when an inline copy won't fit.
         reserved_bytes = _NARRATIVE_BYTES if pending_narrative_diagram is not None else 0
-        byte_budget = 58_000 - reserved_bytes - len("\n".join(parts).encode("utf-8"))
+        byte_budget = 58_000 - reserved_bytes - len("\n".join([*cover, *parts]).encode()) - 350
         if technical_verdict is not None:
-            details = _decision_lines(
+            decisions_block = _decision_lines(
                 technical_verdict.groups, coverage_manifest, byte_budget=byte_budget - 1000
             )
-            parts[decision_position:decision_position] = details
-            byte_budget -= len("\n".join(details).encode("utf-8")) + 1
+            n_decisions = sum(len(items) for items in technical_verdict.groups.values())
+            if n_decisions:
+                legend = (
+                    ("new", "new"),
+                    ("prior", "previously open"),
+                    ("pending", "pending"),
+                    ("discarded", "dismissed"),
+                )
+                counts_label = " · ".join(
+                    f"{len(technical_verdict.groups[key])} {label}"
+                    for key, label in legend
+                    if technical_verdict.groups[key]
+                )
+                cover.extend(
+                    [
+                        "",
+                        "<details>",
+                        f"<summary>🔎 Findings and evidence ({n_decisions}) · {counts_label}</summary>",
+                        "",
+                        *decisions_block,
+                        "",
+                        "</details>",
+                    ]
+                )
+            else:
+                parts.extend(decisions_block)
+            byte_budget -= len("\n".join(decisions_block).encode()) + 1
         parts.extend(_coverage_manifest_lines(coverage_manifest, byte_budget=byte_budget))
     else:
         technical_evidence = impact.technical_evidence_lines()
         if technical_evidence:
             parts.extend(["", *technical_evidence])
     parts.extend(["", f"> Comment `@{bot_name} help` for available commands."])
-    return "\n".join(parts)
+    return "\n".join(
+        [
+            *cover,
+            "",
+            "<details>",
+            "<summary>🧾 Audit record, files and timings</summary>",
+            "",
+            *parts,
+            "",
+            "</details>",
+        ]
+    )

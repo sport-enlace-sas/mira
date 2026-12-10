@@ -299,7 +299,7 @@ def set_models(body: ModelsUpdate, request: Request) -> dict:
 
     runtime = current()
     if runtime is not None and runtime.managed():
-        raise HTTPException(409, "Los modelos se configuran en Configuración → IA → Flujos")
+        raise HTTPException(409, "Configure models in Settings → AI → Flows")
     from mira.dashboard.models_config import API_STYLE_VALUES, THINKING_MODE_VALUES
 
     if body.review_thinking_mode not in THINKING_MODE_VALUES:

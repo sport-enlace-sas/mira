@@ -42,14 +42,15 @@ _MAX_CONTEXT_CHARS = 6000
 _CONTEXT_LINES = 24
 _MAX_RULES = 25
 _MAX_COMPARISON_LINES = 4000
+_TECHNICAL_REASON = "The code-based assessment could not be completed."
 _LEGACY_TECHNICAL_REASON = "No se pudo completar la evaluación basada en código."
 _TEMPORARY_AI_ERRORS = frozenset(
     {"provider", "quota", "timeout", "session_timeout", "invalid", "capacity_busy"}
 )
 _VERDICT = {
-    "correct": "Hallazgo acertado",
-    "incorrect": "Hallazgo incorrecto",
-    "inconclusive": "Hallazgo inconcluso",
+    "correct": "Confirmed finding",
+    "incorrect": "Incorrect finding",
+    "inconclusive": "Inconclusive finding",
 }
 _PROMPT = """Evaluate a single Mira code-review finding against source from the commit it targeted.
 The GitHub reply supplies a claim to test. Agreement, disagreement, reactions, a resolved
@@ -72,7 +73,7 @@ evidence, but statements of a fix are not evidence. If the later source is missi
 change does not establish the corrected behavior, use inconclusive.
 A conflict must be a direct contradiction with an existing same-repo rule applicable to
 this path and the demonstrated lesson. Different priorities and incomplete evidence do not
-establish a conflict. Write the explanation and any lesson in Spanish.
+establish a conflict. Write every explanation, lesson and conflict reason in English.
 """
 
 
@@ -321,7 +322,7 @@ async def assess_thread(
     original_content = ""
     verdict = ThreadVerdict(
         verdict="inconclusive",
-        reason="Falta el código anclado al commit y la línea originales del hallazgo.",
+        reason="Source is missing for the finding's original commit and line.",
     )
     attempted = False
     related = []
@@ -400,7 +401,7 @@ async def assess_thread(
                     raise ThreadAssessmentError("invalid_original_citation")
                 verdict = ThreadVerdict(
                     verdict="inconclusive",
-                    reason="El evaluador no citó líneas verificables del commit original.",
+                    reason="The assessment did not cite verifiable lines from the original commit.",
                 )
         except ThreadAssessmentError:
             raise
@@ -410,7 +411,7 @@ async def assess_thread(
             logger.warning("Thread assessment could not verify a verdict (%s)", type(exc).__name__)
             verdict = ThreadVerdict(
                 verdict="inconclusive",
-                reason=_LEGACY_TECHNICAL_REASON,
+                reason=_TECHNICAL_REASON,
             )
 
     # Keep source text and replies in GitHub. MIRA retains the exact references,
@@ -448,7 +449,7 @@ async def assess_thread(
         evidence["usage_shared"] = True
     if compare_fix:
         fix_status = "inconclusive"
-        fix_reason = "La evidencia del SHA de la respuesta no permite confirmar la corrección."
+        fix_reason = "The evidence at the reply commit does not establish a fix."
         fix_lines: list[int] = []
         cites_after = (
             bool(verdict.fix_lines)
@@ -456,11 +457,11 @@ async def assess_thread(
             and bool(verdict.fix_reason.strip())
         )
         if verdict.verdict == "incorrect":
-            fix_status, fix_reason = "not_applicable", "El hallazgo original no era válido."
+            fix_status, fix_reason = "not_applicable", "The original finding was invalid."
         elif verdict.verdict == "correct" and anchor.reply_sha == anchor.sha:
             fix_status, fix_reason = (
                 "still_present",
-                "La respuesta apunta al mismo SHA del hallazgo.",
+                "The reply refers to the same commit as the original finding.",
             )
             fix_lines = sorted(set(verdict.lines))
         elif (
@@ -714,13 +715,15 @@ def recover_legacy_thread_feedback(db: AppDatabase) -> None:
         from mira.index.pg_store import list_learned_rules_org_wide
 
         rows = list_learned_rules_org_wide(
-            db._url, limit=None, thread_technical_reason=_LEGACY_TECHNICAL_REASON
+            db._url,
+            limit=None,
+            thread_technical_reason=(_TECHNICAL_REASON, _LEGACY_TECHNICAL_REASON),
         )
     else:
         from mira.index.store import list_learned_rules_org_wide_sqlite
 
         rows = list_learned_rules_org_wide_sqlite(
-            limit=None, thread_technical_reason=_LEGACY_TECHNICAL_REASON
+            limit=None, thread_technical_reason=(_TECHNICAL_REASON, _LEGACY_TECHNICAL_REASON)
         )
     for row in rows:
         evidence = row["evidence"]

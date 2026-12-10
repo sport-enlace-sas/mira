@@ -236,7 +236,7 @@ def test_consumer_pending_remains_auditable_without_disclosing_its_name_in_the_p
     assert repository not in markdown
 
 
-def test_batch_identity_includes_policy_phase_flow_and_exact_ranges(tmp_path):
+def test_batch_identity_includes_policy_phase_flow_and_exact_ranges(tmp_path, monkeypatch):
     from dataclasses import replace
 
     from mira.core.batch_checkpoints import BatchCheckpoints
@@ -254,6 +254,9 @@ def test_batch_identity_includes_policy_phase_flow_and_exact_ranges(tmp_path):
     )
     key = cache.key("review", [batch])
     assert key == cache.key("review", [batch])
+    with monkeypatch.context() as previous_release:
+        previous_release.setattr("mira.core.batch_checkpoints.OUTPUT_LANGUAGE", "", raising=False)
+        assert key != cache.key("review", [batch])
     assert key != cache.key("security", [batch])
     assert key != cache.key(
         "review", [replace(batch, hunks=[replace(batch.hunks[0], target_start=3)])]

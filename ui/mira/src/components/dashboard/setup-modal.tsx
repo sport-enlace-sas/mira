@@ -206,8 +206,8 @@ export function SetupModal({
                           cost varies with file size, symbol density, and retries.
                         </p>
                         <div className="mt-2 space-y-0.5 text-xs">
-                          <div>Input: {estimate.input_tokens.toLocaleString()} tokens</div>
-                          <div>Output: {estimate.output_tokens.toLocaleString()} tokens</div>
+                          <div>Input: {estimate.input_tokens.toLocaleString("en-US")} tokens</div>
+                          <div>Output: {estimate.output_tokens.toLocaleString("en-US")} tokens</div>
                         </div>
                       </TooltipContent>
                     </Tooltip>

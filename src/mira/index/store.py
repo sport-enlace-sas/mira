@@ -1978,7 +1978,7 @@ def list_learned_rules_org_wide_sqlite(
     limit: int | None = 500,
     status: str | None = None,
     *,
-    thread_technical_reason: str | None = None,
+    thread_technical_reason: str | tuple[str, ...] | None = None,
 ) -> list[dict]:
     """SQLite equivalent of pg_store.list_learned_rules_org_wide.
 
@@ -2006,10 +2006,16 @@ def list_learned_rules_org_wide_sqlite(
                     filters.append("status = ?")
                     params.append(status)
                 if thread_technical_reason:
-                    filters.append(
-                        f"source_signal = 'thread_assessment' AND json_extract({evidence_sel}, '$.reason') = ?"
+                    reasons = (
+                        (thread_technical_reason,)
+                        if isinstance(thread_technical_reason, str)
+                        else thread_technical_reason
                     )
-                    params.append(thread_technical_reason)
+                    placeholders = ", ".join("?" for _ in reasons)
+                    filters.append(
+                        f"source_signal = 'thread_assessment' AND json_extract({evidence_sel}, '$.reason') IN ({placeholders})"
+                    )
+                    params.extend(reasons)
                 where = f" WHERE {' AND '.join(filters)}" if filters else ""
                 cur = conn.execute(
                     "SELECT id, rule_text, source_signal, category, path_pattern, "

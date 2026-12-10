@@ -10,6 +10,7 @@ import re
 from dataclasses import asdict
 from typing import Any
 
+from mira.llm.utils import OUTPUT_LANGUAGE
 from mira.models import FileDiff, ReviewComment, Severity
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,7 @@ class BatchCheckpoints:
         flow = self.flows.get(stage, {})
         parts = [
             "batch-v1",
+            OUTPUT_LANGUAGE,
             self.policy,
             stage,
             self.model,

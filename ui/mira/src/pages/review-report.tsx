@@ -6,30 +6,30 @@ import { fetchJson } from "@/lib/api/http"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 
 const FLOW_LABELS: Record<string, string> = {
-  payments: "Pagos",
-  registration: "Registro",
-  identity: "Identidad",
-  authorization: "Autorización",
-  affiliates: "Afiliados",
-  reporting: "Reportes",
-  infrastructure: "Infraestructura",
-  "transactional-email": "Correo transaccional",
-  sportsbook: "Apuestas deportivas",
+  payments: "Payments",
+  registration: "Registration",
+  identity: "Identity",
+  authorization: "Authorization",
+  affiliates: "Affiliates",
+  reporting: "Reporting",
+  infrastructure: "Infrastructure",
+  "transactional-email": "Transactional email",
+  sportsbook: "Sportsbook",
   casino: "Casino",
-  shared: "Cambios compartidos",
+  shared: "Shared changes",
 }
 
 const FLOW_STATUS: Record<string, string> = {
-  pending: "Pendiente",
-  blocked: "Cobertura técnica pendiente",
-  running: "En generación",
-  retrying: "Reintento programado",
-  completed: "Listo",
-  not_applicable: "Sin flujo aplicable",
-  failed: "Falló",
-  cancelled: "Cancelado",
-  partial: "Parcial",
-  disabled: "Desactivado",
+  pending: "Pending",
+  blocked: "Technical coverage pending",
+  running: "Generating",
+  retrying: "Retry scheduled",
+  completed: "Ready",
+  not_applicable: "No applicable flow",
+  failed: "Failed",
+  cancelled: "Canceled",
+  partial: "Partial",
+  disabled: "Disabled",
 }
 
 export function reportFlowLabel(id: string) {
@@ -95,7 +95,7 @@ function Diagram({ source, title }: { source: string; title: string }) {
   if (error) return <pre className="overflow-x-auto whitespace-pre-wrap text-xs">{source}</pre>
   return url
     ? <img className="max-h-[36rem] max-w-full rounded-md border bg-white p-2" src={url} alt={title} />
-    : <p className="text-sm text-muted-foreground">Cargando diagrama…</p>
+    : <p className="text-sm text-muted-foreground">Loading diagram…</p>
 }
 
 function DiagramDetails({ title, source }: { title: string; source: string }) {
@@ -109,7 +109,7 @@ function DiagramDetails({ title, source }: { title: string; source: string }) {
 }
 
 export function ReviewReportPage() {
-  useDocumentTitle("Informe de revisión")
+  useDocumentTitle("Review report")
   const { jobId } = useParams()
   const [refresh, setRefresh] = useState(0)
   const { data: report, loading, error } = useAsync(
@@ -126,10 +126,10 @@ export function ReviewReportPage() {
   return (
     <section className="mx-auto max-w-5xl space-y-4 px-4 py-6 sm:px-6">
       <Link to="/advisory-jobs" className="inline-flex items-center gap-1.5 text-sm text-muted-foreground hover:underline">
-        <ArrowLeft className="size-4" aria-hidden="true" />Volver a Advisory Jobs
+        <ArrowLeft className="size-4" aria-hidden="true" />Back to Advisory Jobs
       </Link>
-      <h1 className="text-2xl font-semibold">Informe de revisión</h1>
-      {loading && !report && <p className="text-sm text-muted-foreground">Cargando informe…</p>}
+      <h1 className="text-2xl font-semibold">Review report</h1>
+      {loading && !report && <p className="text-sm text-muted-foreground">Loading report…</p>}
       {error && <p className="text-sm text-destructive">{error}</p>}
       {report && (
         <>
@@ -138,15 +138,15 @@ export function ReviewReportPage() {
             <dl className="grid grid-cols-[auto_1fr] gap-x-3 text-sm">
               <dt>Base</dt><dd className="break-all font-mono">{report.base_sha}</dd>
               <dt>Head</dt><dd className="break-all font-mono">{report.head_sha}</dd>
-              <dt>Estado</dt><dd>{reportFlowStatus(report.status)}</dd>
-              {report.publication === "dashboard" && <><dt>Entrega</dt><dd>Advisory Jobs</dd></>}
+              <dt>Status</dt><dd>{reportFlowStatus(report.status)}</dd>
+              {report.publication === "dashboard" && <><dt>Delivery</dt><dd>Advisory Jobs</dd></>}
             </dl>
             {report.summary && <p className="pt-1 text-sm">{report.summary}</p>}
           </section>
           {report.technical_diagram ? (
-            <DiagramDetails title="Diagrama técnico" source={report.technical_diagram} />
+            <DiagramDetails title="Technical diagram" source={report.technical_diagram} />
           ) : report.diagram_status && (
-            <p className="text-sm text-muted-foreground">Diagrama técnico · {reportFlowStatus(report.diagram_status)}</p>
+            <p className="text-sm text-muted-foreground">Technical diagram · {reportFlowStatus(report.diagram_status)}</p>
           )}
           {report.flows.map((flow) => (
             <details key={flow.id} className="rounded-lg border bg-card p-3">

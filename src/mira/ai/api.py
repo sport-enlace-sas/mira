@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -28,6 +29,50 @@ from mira.ai.session_usage import session_usage
 from mira.ai.store import AIStore, ConflictError, Vault
 from mira.config import LLMConfig
 
+# Older runs stored system guidance as Spanish text. Only translate known generated
+# fields in the response. The audit row and operator-defined flow and node names stay intact.
+_LEGACY_RUN_ACTIONS = {
+    "Revisar la espera por la sesión o elegir otra conexión": "Check the session wait time or choose another connection",
+    "Revisar timeout o proveedor": "Check the timeout and provider status",
+    "Elegir un modelo compatible con el contrato": "Choose a model that supports the required response format",
+    "Elegir un modelo disponible para esta cuenta": "Choose a model this account can access",
+    "Restaurar la clave y el respaldo del almacén": "Restore the vault key and backup",
+    "Reconectar o rotar la credencial": "Reconnect the account or rotate the credential",
+    "Esperar el reinicio de cuota o elegir otro modelo": "Wait for the quota to reset or choose another model",
+    "Revisar el proveedor y la configuración": "Check the provider and configuration",
+    "Dividir el lote antes de enviarlo a Codex": "Split the batch before sending it to Codex",
+    "Esperar un turno de la sesión ocupada": "Wait for the busy session to become available",
+    "Editar el nodo o habilitar la conexión": "Edit the node or enable the connection",
+    "Esperar el reinicio de cuota": "Wait for the quota to reset",
+    "Probar el siguiente nodo del mismo flujo": "Try the next node in this flow",
+}
+_LEGACY_CONTEXT_ACTION = re.compile(
+    r"La solicitud requiere aproximadamente ([0-9]+) tokens y el nodo admite ([0-9]+)\. "
+    r"Ajusta el contexto o elige otro modelo"
+)
+
+
+def _run_for_display(run: dict) -> dict:
+    """Project a freshly decoded run without modifying its stored audit record."""
+    for step in run.get("steps", []):
+        action = step.get("action")
+        if isinstance(action, str):
+            if action in _LEGACY_RUN_ACTIONS:
+                step["action"] = _LEGACY_RUN_ACTIONS[action]
+            elif match := _LEGACY_CONTEXT_ACTION.fullmatch(action):
+                required, supported = match.groups()
+                step["action"] = (
+                    f"The request needs about {required} tokens and the node supports {supported}. "
+                    "Reduce the context or choose another model"
+                )
+        if (
+            run.get("flow_id") == "diagnostic"
+            and step.get("node_id") == "connection-test"
+            and step.get("node_name") == "Prueba de conexión"
+        ):
+            step["node_name"] = "Connection test"
+    return run
+
 
 def get_store(db: Any) -> AIStore:
     if not hasattr(db, "_ai_store"):
@@ -48,7 +93,7 @@ class PrivateRoute(APIRoute):
                     status_code=422,
                     content={
                         "detail": [
-                            {"loc": e["loc"], "type": e["type"], "msg": "Valor inválido"}
+                            {"loc": e["loc"], "type": e["type"], "msg": "Invalid value"}
                             for e in error.errors()
                         ]
                     },
@@ -62,7 +107,7 @@ class PrivateRoute(APIRoute):
                     content={
                         "detail": str(error)
                         if not error.__cause__ and len(str(error)) < 200
-                        else "Configuración de IA inválida"
+                        else "Invalid AI configuration"
                     },
                 )
 
@@ -89,14 +134,14 @@ def create_ai_router(db: Any) -> APIRouter:
         def check(request: Request) -> Any:
             user = getattr(request.state, "user", None)
             if user is None or permission not in store.permissions(user):
-                raise HTTPException(403, "Permiso de IA requerido")
+                raise HTTPException(403, "AI permission required")
             if request.method not in {"GET", "HEAD"} and request.headers.get("origin"):
                 origin = urlsplit(request.headers["origin"])
                 if origin.netloc != request.url.netloc and request.headers["origin"] not in {
                     "http://localhost:5173",
                     "http://localhost:3000",
                 }:
-                    raise HTTPException(403, "Origen no permitido")
+                    raise HTTPException(403, "Origin not allowed")
             return user
 
         return check
@@ -136,7 +181,7 @@ def create_ai_router(db: Any) -> APIRouter:
             async with asyncio.timeout(2), store.session_lock("login:" + connection_id):
                 store.delete_connection(connection_id, user.id)
         except TimeoutError:
-            raise ConflictError("Hay un inicio de sesión en curso para esta conexión") from None
+            raise ConflictError("A sign-in is in progress for this connection") from None
 
     @router.post("/connections/{connection_id}/credentials")
     def stage(connection_id: str, body: CredentialInput, user: Any = manage_credentials) -> dict:
@@ -158,7 +203,9 @@ def create_ai_router(db: Any) -> APIRouter:
             async with asyncio.timeout(2), store.session_lock(credential_id):
                 store.delete_credential(connection_id, credential_id, user.id)
         except TimeoutError:
-            raise ConflictError("La sesión está en uso. Intenta eliminarla al terminar.") from None
+            raise ConflictError(
+                "This session is in use. Try deleting it after it finishes."
+            ) from None
 
     @router.get("/connections/{connection_id}/credentials/{credential_id}/usage")
     async def credential_usage(
@@ -252,7 +299,7 @@ def create_ai_router(db: Any) -> APIRouter:
                 credential_id
                 and store.credential_metadata(credential_id)["connection_id"] != body.connection_id
             ):
-                raise ValueError("La sesión no pertenece a esta conexión")
+                raise ValueError("This session does not belong to this connection")
             model = body.model or (
                 "gpt-6.1-sol"
                 if connection["provider"] == "codex-cli"
@@ -261,14 +308,14 @@ def create_ai_router(db: Any) -> APIRouter:
                 else ""
             )
             if not model:
-                raise ValueError("Selecciona un modelo para comprobar la conexión")
+                raise ValueError("Select a model to test the connection")
             target = FlowInput(
-                name="Prueba de conexión",
+                name="Connection test",
                 nodes=[
                     FlowNode.model_validate(
                         {
                             "id": "connection-test",
-                            "name": "Prueba de conexión",
+                            "name": "Connection test",
                             "connection_id": connection["id"],
                             "model": model,
                             "reasoning_effort": body.reasoning_effort,
@@ -279,7 +326,7 @@ def create_ai_router(db: Any) -> APIRouter:
                 edges=[],
             ).model_dump()
         else:
-            raise ValueError("Selecciona una conexión o un flujo")
+            raise ValueError("Select a connection or a flow")
         probe = FlowProvider(
             runtime, LLMConfig(max_tokens=512 if body.prompt else 4096), "diagnostic", {}
         )
@@ -345,7 +392,7 @@ def create_ai_router(db: Any) -> APIRouter:
     @router.post("/diagnostics")
     async def diagnostic(body: DiagnosticInput, user: Any = diagnostics) -> dict:
         if body.action == "rotation" and "ai.credentials.manage" not in store.permissions(user):
-            raise HTTPException(403, "Permiso para rotar credenciales requerido")
+            raise HTTPException(403, "Credential rotation permission required")
         return await run_diagnostic(body, user.id)
 
     @router.post("/diagnostics/start")
@@ -366,7 +413,7 @@ def create_ai_router(db: Any) -> APIRouter:
                 raise
             except Exception:
                 task_results[identifier].update(
-                    status="failed", error="No se pudo completar el diagnóstico"
+                    status="failed", error="The diagnostic could not be completed"
                 )
 
         tasks[identifier] = asyncio.create_task(perform())
@@ -387,19 +434,19 @@ def create_ai_router(db: Any) -> APIRouter:
 
     @router.get("/runs")
     def runs(job_id: str | None = None, user: Any = view) -> list[dict]:
-        return store.runs(job_id)
+        return [_run_for_display(row) for row in store.runs(job_id)]
 
     @router.get("/runs/{run_id}")
     def run(run_id: str, user: Any = view) -> dict:
         rows = store.rows("SELECT data FROM ai_runs WHERE id=?", (run_id,))
         if not rows:
             raise HTTPException(404)
-        return json.loads(rows[0][0])
+        return _run_for_display(json.loads(rows[0][0]))
 
     @router.post("/activate")
     async def activate(user: Any = manage_flows) -> dict:
         if not user.is_admin:
-            raise HTTPException(403, "Solo el administrador puede activar el modo BD")
+            raise HTTPException(403, "Only an administrator can enable database-managed mode")
         async with store.session_lock("runtime-activation"):
             runtime.activate(user.id)
         return {"ok": True}
@@ -411,13 +458,13 @@ def create_ai_router(db: Any) -> APIRouter:
         if not user.is_admin:
             raise HTTPException(403)
         if runtime.managed():
-            raise HTTPException(409, "La configuración de BD ya está activa")
+            raise HTTPException(409, "Database-managed configuration is already active")
         return await prepare(store, user.id)
 
     @router.put("/users/{user_id}/permissions")
     def permissions(user_id: int, body: PermissionsInput, user: Any = view) -> dict:
         if not user.is_admin:
-            raise HTTPException(403, "Solo el administrador puede delegar permisos")
+            raise HTTPException(403, "Only an administrator can delegate permissions")
         store.grant(user_id, body.permissions, user.id)
         return {"ok": True, "permissions": body.permissions}
 

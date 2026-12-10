@@ -969,8 +969,8 @@ async def _request_internal_tests(
     )
     await provider.post_comment(
         context,
-        f"Tests internos de MIRA solicitados para `{target.head[:12]}`. "
-        f"Consulta la ejecución `{result['id']}` en **Revisiones de PR → Tests internos de Gannar**.",
+        f"MIRA internal tests requested for `{target.head[:12]}`. "
+        f"See run `{result['id']}` under **PR reviews → Gannar internal tests**.",
     )
 
 

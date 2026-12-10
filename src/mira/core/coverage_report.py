@@ -54,7 +54,7 @@ def build_coverage_manifest(pr: PRInfo, payload: dict, *, job_id: int | None = N
         reason = " ".join(str(entry.get("reason") or "").split()[:5])
         if status == "ignored" and not reason:
             status = "pending"
-            reason = "Motivo de exclusión pendiente"
+            reason = "Exclusion reason pending"
         files.append(
             {
                 "path": path,

@@ -51,6 +51,7 @@ from mira.core.review_reports import (
     prior_finding_records,
 )
 from mira.core.review_snapshot import ReviewSnapshot
+from mira.core.review_surfaces import registered_web_files
 from mira.core.symbol_consumers import exported_symbols
 from mira.core.threads import resolve_verified_threads, short_thread_description
 from mira.exceptions import (
@@ -65,6 +66,8 @@ from mira.index.store import IndexStore, ReviewEvent
 from mira.llm.prompts.review import (
     build_review_prompt,
     build_walkthrough_prompt,
+    public_behavior_note,
+    report_context_text,
 )
 from mira.llm.response_parser import (
     convert_to_review_comments,
@@ -195,6 +198,21 @@ class _ChunkOutcome:
     summary: str = ""
     failure: ChunkFailure | None = None
     behavior: str = ""
+
+
+def _initial_behavior_summary(notes: dict[int, dict], groups: list[dict]) -> str:
+    """Show at most two distinct, completely reviewed flows on the initial comment."""
+    all_flows = {group["flow"] for group in groups}
+    blocked = {group["flow"] for group in groups if group["status"] != "reviewed"}
+    by_flow = {}
+    for _, note in sorted(notes.items()):
+        if note["flow"] not in blocked:
+            by_flow.setdefault(note["flow"], note["change"])
+    examples = list(dict.fromkeys(by_flow.values()))[:2]
+    prefix = ""
+    if examples and len(examples) < len(all_flows):
+        prefix = "One verified change: " if len(examples) == 1 else "Two verified changes: "
+    return prefix + " ".join(examples)
 
 
 def _incomplete_summary(
@@ -379,10 +397,6 @@ _SECURITY_PASS_SKIP_PATTERNS = (
     "/__tests__/",
     "/__fixtures__/",
     "/fixtures/",
-    # Docs and changelogs.
-    ".md",
-    ".rst",
-    ".txt",
     "CHANGELOG",
     "LICENSE",
     # Pure styles: extremely rare attack surface; XSS through CSS would
@@ -420,6 +434,32 @@ _SECURITY_TEST_SUFFIXES = (
 )
 
 
+def _agent_instruction_document(path: str) -> bool:
+    """Recognize instructions consumed by runtimes among otherwise skipped text documents."""
+    parts = path.split("/")
+    name = parts[-1]
+    if name in {"agents.md", "agents.override.md", "claude.md", "gemini.md", "skill.md"}:
+        return True
+    if path == ".github/copilot-instructions.md":
+        return True
+    if path.startswith(".github/"):
+        return (
+            (path.startswith(".github/prompts/") and name.endswith(".prompt.md"))
+            or (path.startswith(".github/agents/") and name.endswith(".agent.md"))
+            or (path.startswith(".github/instructions/") and name.endswith(".instructions.md"))
+        )
+    if path.startswith(
+        (".claude/agents/", ".claude/commands/", ".cursor/rules/", ".windsurf/rules/")
+    ):
+        return name != "readme.md"
+    return (
+        "prompts" in parts[:-1]
+        and "templates" in parts[:-1]
+        and not {"docs", "examples", "tests"}.intersection(parts[:-1])
+        and name != "readme.md"
+    )
+
+
 def _security_relevant_files(files: list) -> list:
     """Return the subset of files plausibly containing security findings.
 
@@ -436,6 +476,10 @@ def _security_relevant_files(files: list) -> list:
         if any(p in lower for p in _SECURITY_PASS_SKIP_PATTERNS):
             continue
         if any(lower.endswith(s) for s in _SECURITY_TEST_SUFFIXES):
+            continue
+        if any(ext in lower for ext in (".md", ".rst", ".txt")) and not _agent_instruction_document(
+            lower
+        ):
             continue
         keep.append(f)
     return keep
@@ -680,6 +724,7 @@ class ReviewEngine:
         self.trial_arm = ""
         self._prior_threads: list[BotThreadRecord] = []
         self._deferred_walkthrough: Callable[[], list[dict[str, str]]] | None = None
+        self._initial_product_summary = ""
         self._technical_check_recorded = False
         self._technical_duration_ms: int | None = None
         self._progress_comment: tuple[int, str] | None = None
@@ -1132,9 +1177,12 @@ class ReviewEngine:
         self._pr_info = pr_info
         self._published_walkthrough_id = None
         self._review_snapshot = None
+        self._agentic_repo_tree = []
+        self._agentic_source_fetcher = None
         self._progress_estimate = ""
         self._progress_comment = None
         self._deferred_walkthrough = None
+        self._initial_product_summary = ""
         self._technical_check_recorded = False
         self._technical_duration_ms = None
         self._defer_narrative = bool(
@@ -1832,6 +1880,11 @@ class ReviewEngine:
 
         narrative_flows: list[dict] = []
         narrative_url = ""
+        product_summary = (
+            ""
+            if technical_verdict and technical_verdict.public_titles
+            else self._initial_product_summary
+        )
         if self._deferred_walkthrough is not None and self.trace is not None:
             from mira.core.report_delivery import narrative_report_url, plan_narrative_flows
 
@@ -1893,6 +1946,7 @@ class ReviewEngine:
                     walkthrough=compact_walkthrough,
                     blast_radius_paths=blast_radius_paths,
                     web_base_urls=self.config.review.web_base_urls,
+                    registered_page_paths=await self._registered_review_pages(pr_info),
                 )
                 provider_chains = (self.llm, self.indexing_llm, self.security_llm)
                 fallback_used = any(
@@ -1912,6 +1966,7 @@ class ReviewEngine:
                     previous_sha=previous_reviewed_sha,
                     walkthrough=compact_walkthrough,
                     impact=impact,
+                    product_summary=product_summary,
                     decisions=thread_decisions,
                     new_findings=result.comments,
                     unverifiable_threads=unverifiable_threads,
@@ -2018,7 +2073,7 @@ class ReviewEngine:
                         self.trace.job_id,
                         {
                             "pr": {
-                                "title": pr_info.title,
+                                "title": report_context_text(pr_info.title, 300),
                                 "description": "",
                                 "base_branch": pr_info.base_branch,
                                 "head_branch": pr_info.head_branch,
@@ -2045,6 +2100,12 @@ class ReviewEngine:
                                 "failed_batches": len(result.failed_chunks),
                             },
                             "flows": narrative_flows,
+                            "product_format": 1,
+                            **(
+                                {"initial_product_summary": product_summary}
+                                if product_summary
+                                else {}
+                            ),
                             **(
                                 {
                                     "overlap_paths": sorted(set(result.reviewed_paths)),
@@ -2089,6 +2150,7 @@ class ReviewEngine:
                                             diagram_requested=self.config.review.walkthrough_sequence_diagram,
                                             retrying=False,
                                             failed=True,
+                                            product_summary=product_summary,
                                             flows=narrative_flows,
                                             report_url=narrative_url,
                                         ),
@@ -2231,6 +2293,30 @@ class ReviewEngine:
         """Review a diff from stdin — no provider needed."""
         return await self._review_diff_internal(diff_text)
 
+    async def _registered_review_pages(self, pr: PRInfo) -> tuple[str, ...]:
+        snapshot = self._review_snapshot
+        if snapshot is None:
+            return ()
+        if snapshot.route_files is not None:
+            return snapshot.route_files
+        # Older immutable snapshots did not persist their route registry.
+        web_path = re.compile(
+            r"\.(?:[jt]sx|vue|svelte)$|(?:^|/)(?:frontends?|web|app|pages)/.*\.[jt]s$",
+            re.I,
+        )
+        if (
+            not self.provider
+            or not pr.head_sha
+            or not any(web_path.search(p.path) for p in snapshot.paths)
+        ):
+            return ()
+        try:
+            tree = self._agentic_repo_tree or await self.provider.get_repo_tree(pr, pr.head_sha)
+            return registered_web_files(b"\0".join(path.encode() for path in tree))
+        except Exception as exc:
+            logger.debug("Exact-head route registry unavailable (%s)", type(exc).__name__)
+            return ()
+
     @staticmethod
     def _estimate_review_plan(chunks: list[ReviewChunk], domains: list[str]) -> dict:
         from statistics import quantiles
@@ -2241,7 +2327,7 @@ class ReviewEngine:
             "flows": len(set(domains)),
             "estimated_input_tokens": total,
         }
-        message = f"Plan del diff · {len(chunks)} lotes · {len(set(domains))} flujos"
+        message = f"Review plan · {len(chunks)} batches · {len(set(domains))} flows"
         try:
             from mira.dashboard.api import _app_db
 
@@ -2255,7 +2341,7 @@ class ReviewEngine:
                 low = max(1, round(bands[0] * total / 60_000))
                 high = max(low, round(bands[2] * total / 60_000))
                 estimate.update(execution_minutes_low=low, execution_minutes_high=high)
-                message += f" · ejecución estimada {low}–{high} min"
+                message += f" · estimated runtime {low}–{high} min"
         except Exception:
             logger.debug("No historical review timings for estimate")
         estimate["message"] = message
@@ -2299,13 +2385,13 @@ class ReviewEngine:
                 reason = snapshot.exclusion(changed)
                 file = files_by_path.get(path)
                 if reason or (file is not None and file.is_binary):
-                    status, reason = "ignored", reason or "Archivo binario"
+                    status, reason = "ignored", reason or "Binary file"
                 elif file is None:
-                    status, reason = "failed", "Parche no disponible"
+                    status, reason = "failed", "Patch unavailable"
                 elif only_paths is not None and path not in only_paths:
-                    status, reason = "pending", "Fuera del reintento"
+                    status, reason = "pending", "Outside the retry scope"
                 else:
-                    status, reason = "pending", "Esperando revisión"
+                    status, reason = "pending", "Awaiting review"
                     selected.append(file)
                 inventory[path] = {
                     "path": path,
@@ -2413,6 +2499,7 @@ class ReviewEngine:
                     wt_raw = await self.llm.walkthrough(wt_messages)
                     try:
                         wt_parsed = parse_walkthrough_response(wt_raw)
+                        wt_parsed.summary = report_context_text(wt_parsed.summary, 700)
                         break
                     except ResponseParseError as exc:
                         attempt += 1
@@ -2552,6 +2639,7 @@ class ReviewEngine:
             return ""
 
         behavior_notes: dict[int, dict] = {}
+        private_note_groups: set[int] = set()
         context_sizes: dict[int, dict] = {}
         # Managed advisory jobs reserve inference for technical work first.
         walkthrough_task = None
@@ -2761,6 +2849,11 @@ class ReviewEngine:
                         continue
                     remaining -= cost
                 notes.append(note)
+                if (
+                    pr_info is None
+                    or ref.repository.casefold() != f"{pr_info.owner}/{pr_info.repo}".casefold()
+                ):
+                    private_note_groups.add(idx)
             if notes:
                 context += "\n\nRelated consumer context (private; do not quote externally):\n"
                 context += "\n\n".join(notes)
@@ -2909,7 +3002,9 @@ class ReviewEngine:
                                         KeyIssue(**issue) for issue in previous["key_issues"]
                                     ],
                                     summary=previous["summary"],
-                                    behavior=previous.get("behavior", ""),
+                                    behavior=public_behavior_note(
+                                        previous.get("public_behavior_en", "")
+                                    ),
                                 )
                             except (TypeError, KeyError, ValueError):
                                 logger.warning("Invalid review checkpoint, reviewing again")
@@ -2936,12 +3031,20 @@ class ReviewEngine:
                     if v3:
                         extra_policy = "\n" + review_evidence.REVIEW_POLICY
                         if self._defer_narrative:
-                            extra_policy += " In behavior_delta give one short factual change to the user's flow (trigger, decision, effect), without private data, quotes, or findings. Leave empty when unproven."
+                            extra_policy += (
+                                " In behavior_delta write one short, plain English sentence about the "
+                                "changed behavior visible in this patch: who is affected, where, and the "
+                                "observable result. For internal changes identify the API consumer or job. "
+                                "Include before and after only when both are demonstrated. Leave it empty "
+                                "if unproven. Do not repeat PR claims, source literals, findings, private "
+                                "consumer details or credentials."
+                            )
                         if any(f.change_type == FileChangeType.DELETED for f in chunk.files):
                             extra_policy += " Read every deletion. Verify replaced behavior, remaining consumers, removed guards and lost tests against the replacement. A removed test alone does not prove a coverage gap. Do not claim absence outside your evidence."
                     messages = build_review_prompt(
                         files=chunk.files,
                         config=self.config,
+                        observation_flow=domains[idx] if v3 and self._defer_narrative else None,
                         pr_title=pr_title,
                         pr_description=pr_description,
                         existing_comments=(
@@ -2967,7 +3070,11 @@ class ReviewEngine:
                         else resolved_threads,
                         team_conventions=(
                             team_conventions
-                            + f"\nReview the assigned {domains[idx]} flow and its contracts."
+                            + (
+                                "\nReview the flow identified in the user data and its contracts."
+                                if v3 and self._defer_narrative
+                                else f"\nReview the assigned {domains[idx]} flow and its contracts."
+                            )
                             + extra_policy
                             + (
                                 " For every significant finding identify the trigger, observable consequence, and evidence at the cited lines."
@@ -3007,7 +3114,9 @@ class ReviewEngine:
                                 if snapshot is None or not ki.path or ki.path in chunk_valid_paths
                             ],
                             parsed.summary or "",
-                            " ".join((parsed.behavior_delta or "").split())[:300],
+                            public_behavior_note(parsed.behavior_delta)
+                            if idx not in private_note_groups
+                            else "",
                         )
 
                     use_agentic = (
@@ -3040,7 +3149,9 @@ class ReviewEngine:
                                     ],
                                     key_issues=[KeyIssue(**k) for k in shared["key_issues"]],
                                     summary=shared["summary"],
-                                    behavior=shared.get("behavior", ""),
+                                    behavior=public_behavior_note(
+                                        shared.get("public_behavior_en", "")
+                                    ),
                                 )
                             except (KeyError, TypeError, ValueError):
                                 logger.warning("Malformed prior result, reviewing again")
@@ -3181,7 +3292,7 @@ class ReviewEngine:
                             "comments": [asdict(comment) for comment in comments],
                             "key_issues": [asdict(issue) for issue in key_issues],
                             "summary": summary_text,
-                            "behavior": behavior,
+                            "public_behavior_en": behavior,
                         }
                         await cache.save(batch_keys[idx], payload)
                         if transfer and self._pr_info and self.trace:
@@ -3331,7 +3442,7 @@ class ReviewEngine:
                                         "paths": sorted({f.path for f in chunks[i].files}),
                                         "status": "partitioned",
                                         "reused": True,
-                                        "reason": "Reanudación de sublotes",
+                                        "reason": "Resuming split batches",
                                     }
                                 )
                                 chunks.extend(children)
@@ -3586,7 +3697,7 @@ class ReviewEngine:
                 inventory[path].update(status="reviewed", reason="")
         for path in failed_paths:
             if path in inventory:
-                inventory[path].update(status="failed", reason="Falló un lote")
+                inventory[path].update(status="failed", reason="A review batch failed")
 
         all_comments = [classify_severity(c) for c in all_comments]
 
@@ -3846,6 +3957,8 @@ class ReviewEngine:
             summary = ""
 
         walkthrough = await walkthrough_task if walkthrough_task is not None else None
+        if self._defer_narrative:
+            self._initial_product_summary = _initial_behavior_summary(behavior_notes, groups)
 
         pr_summary_block = ""
         # Only generate when the result can actually be posted: the dry-run

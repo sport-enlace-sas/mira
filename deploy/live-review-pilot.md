@@ -1,17 +1,17 @@
-# Piloto de revisiones V1 y V3
+# V1 and V3 review pilot
 
-La admisión usa un identificador nuevo en `MIRA_LIVE_TRIAL_ID`, un candidato explícito en `MIRA_LIVE_TRIAL_CANDIDATE=v3` y la lista autorizada de `MIRA_LIVE_TRIAL_REPOS`. La política de `deploy/inlaze-advisory.yaml` conserva la cobertura exacta. Los workers 1 a 3 toman versiones vigentes. El 4 da prioridad a las históricas y puede tomar otra vigente cuando no hay históricos listos. Todos usan el mismo flujo administrado. Compara los tiempos de cada variante por despliegue para distinguir el efecto de cambiar la capacidad.
+Set a new `MIRA_LIVE_TRIAL_ID`, the explicit candidate `MIRA_LIVE_TRIAL_CANDIDATE=v3` and the authorized repositories in `MIRA_LIVE_TRIAL_REPOS`. The policy in `deploy/inlaze-advisory.yaml` retains exact revision coverage. Workers 1 through 3 claim current revisions. Worker 4 prefers historical revisions and can take another current revision when no historical work is ready. All use the same managed AI flow. Compare each variant within a deployment to account for capacity changes.
 
-La primera puesta en marcha fija las 48 horas. Un reinicio conserva el inicio, el final y las asignaciones. Cada PR elegible nuevo recibe una sola versión. Se equilibra primero el total y después cada repositorio. Si el número de PR es impar, un grupo tendrá uno más. Al cierre dejan de entrar PR nuevos. Los inscritos conservan su versión en los siguientes pushes. Solo los eventos recibidos dentro de la ventana forman parte de la comparación.
+The first start sets the 48-hour enrollment window. Restarts preserve its start, end and assignments. Each new eligible PR receives a single variant. Allocation balances overall totals first, then each repository. An odd number of PRs gives one group one extra PR. Enrollment stops when the window closes. Enrolled PRs keep their variant for subsequent pushes. Only events received within the window enter the comparison.
 
-## Lectura de resultados
+## Read the results
 
-En Advisory Jobs abre **Comparación del piloto**. El administrador puede consultar `/api/review-trial` o usar `?trial_id=` con el identificador anterior. El detalle incluye repositorio, PR, base, SHA, worker, despliegue, intento, espera, conclusión y consumo.
+Open the pilot comparison in **PR reviews**. Administrators can query `/api/review-trial` or supply a previous identifier with `?trial_id=`. The details include the repository, PR, base, head SHA, worker, deployment, attempt, wait, conclusion and usage.
 
-- El tiempo técnico va desde la recepción hasta el primer check verificado para la misma base y cabeza. El informe completo requiere entrega comprobada. Los informes parciales, históricos privados y versiones sin check se contabilizan aparte.
-- El consumo observado incluye intentos de revisión, narración y evaluaciones de hilos atribuibles. La mediana principal usa versiones verificadas con medición completa. Se informa de las mediciones incompletas. Los costes de indexación global sin SHA quedan fuera.
-- Cada hallazgo identificado por su comentario original cuenta una vez. Se asocia por repositorio, PR y SHA original. Las bases ambiguas se separan. Se prioriza una evaluación aprobada y después una concluyente. Una evaluación rechazada queda fuera del porcentaje. Una corrección se verifica por separado.
-- La precisión provisional usa aciertos divididos entre aciertos más errores en hilos evaluables. La cifra aprobada exige una decisión humana registrada. Los hilos sin respuesta y los casos inconclusos no demuestran acierto. Para medir defectos omitidos hace falta una referencia independiente.
-- Antes de promover, comparar también el tamaño de los cambios, el P90, las cancelaciones y el porcentaje con cobertura verificada. El cierre del piloto no promueve al candidato.
+- Technical latency runs from receipt to the first verified check for the same base and head. A complete report requires confirmed delivery. Partial reports, private historical reviews and revisions without a check have separate counts.
+- Observed usage includes attributable review attempts, narratives and thread evaluations. The main median uses verified revisions with complete measurements. The report identifies incomplete measurements and excludes global indexing costs without a SHA.
+- Each finding counts once, using its original comment, repository, PR and original SHA. Ambiguous bases are recorded separately. The comparison prioritizes approved assessments, then conclusive assessments. Rejected assessments are excluded from the percentage. Fix verification is tracked independently.
+- Provisional precision is correct findings divided by correct plus incorrect findings among evaluable threads. Approved precision requires a recorded human decision. Unanswered threads and inconclusive cases cannot establish correctness. Measuring missed defects requires independent ground truth.
+- Before promotion, also compare change size, P90 latency, cancellations and verified coverage. Promotion requires a separate decision.
 
-Para detener la admisión anticipadamente se puede retirar el identificador del entorno y conservar los datos. Para conservar la versión de PR ya inscritos se debe dejar correr la ventana. Un identificador existente rechaza cambios de candidato o repositorios.
+To stop enrollment early, remove the trial identifier from the environment and retain the stored data. To retain the policies of previously enrolled PRs, allow the window to finish. An existing identifier rejects candidate or repository changes.

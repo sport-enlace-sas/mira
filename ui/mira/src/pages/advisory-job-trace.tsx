@@ -5,50 +5,35 @@ import { api, type ReviewAuditStage, type ReviewAuditTrace, type ReviewJobModel 
 import { useAsync } from "@/lib/hooks"
 import { cn } from "@/lib/utils"
 
+import { issueLabels } from "./ai-display"
 import { formatDateTime, formatDuration, relativeTime, STAGE_NAME, TOKEN_FORMATTER } from "./advisory-format"
 
 const STAGE_STATUS: Record<ReviewAuditStage["status"], string> = {
-  pending: "Pendiente",
-  running: "En curso",
-  completed: "Completada",
-  failed: "Falló",
-  cancelled: "Cancelada",
-  skipped: "Sin actividad registrada",
+  pending: "Pending",
+  running: "Running",
+  completed: "Completed",
+  failed: "Failed",
+  cancelled: "Canceled",
+  skipped: "No activity recorded",
 }
 
 const PHASE_LABEL: Record<string, string> = {
-  preparing: "Preparando solicitud",
-  waiting_for_session: "Esperando conexión",
-  requesting: "Esperando respuesta del modelo",
-}
-
-const ISSUE_LABEL: Record<string, string> = {
-  access: "Modelo sin acceso",
-  auth: "La conexión necesita autenticación",
-  capacity_busy: "Conexión ocupada por otra revisión",
-  connection_disabled: "Conexión deshabilitada",
-  context_incompatible: "Límite de contexto excedido",
-  invalid: "Respuesta del modelo inválida",
-  provider: "Error del proveedor",
-  quota: "Cuota no disponible",
-  reasoning_incompatible: "Nivel de razonamiento incompatible",
-  session_timeout: "Tiempo agotado esperando conexión",
-  timeout: "Tiempo de respuesta del modelo agotado",
-  tools_incompatible: "Herramientas incompatibles",
-  vault: "Almacén de credenciales no disponible",
+  preparing: "Preparing request",
+  waiting_for_session: "Waiting for a connection",
+  requesting: "Waiting for the model to respond",
 }
 
 const FAILURE_LABEL: Record<string, string> = {
-  ai_flow_exhausted: "El flujo agotó sus alternativas de IA.",
-  FlowExhaustedError: "El flujo agotó sus alternativas de IA.",
-  review_chunks_failed: "Fallaron todos los bloques de revisión.",
-  TimeoutError: "La operación excedió el tiempo de espera.",
-  ProviderError: "Falló la comunicación con el proveedor del PR.",
+  ai_flow_exhausted: "The flow exhausted its fallback models.",
+  FlowExhaustedError: "The flow exhausted its fallback models.",
+  review_chunks_failed: "All review batches failed.",
+  TimeoutError: "The operation timed out.",
+  ProviderError: "Communication with the PR provider failed.",
 }
 
 function failureLabel(error: string) {
   const code = error.split(":", 1)[0]
-  return FAILURE_LABEL[code] ?? (/^[\w]{1,80}$/.test(code) ? "Error registrado · " + code : null)
+  return FAILURE_LABEL[code] ?? (/^[\w]{1,80}$/.test(code) ? "Recorded error · " + code : null)
 }
 
 function AuditFailure({ job, trace }: { job: ReviewJobModel; trace: ReviewAuditTrace | null }) {
@@ -57,13 +42,13 @@ function AuditFailure({ job, trace }: { job: ReviewJobModel; trace: ReviewAuditT
   if (!failed && !(job.status === "completed" && stages.length)) return null
 
   const collision = failed && job.error === "review already running"
-  const where = collision ? "Inicio de la revisión" : "Etapa sin registro"
+  const where = collision ? "Review started" : "No stage recorded"
   const why = collision
-    ? "Ya había otra auditoría del mismo PR en curso."
-    : failureLabel(job.error) ?? "El motivo del fallo no quedó registrado."
+    ? "Another audit of this PR was already running."
+    : failureLabel(job.error) ?? "No failure reason was recorded."
 
   return (
-    <section aria-label={failed ? "Por qué falló" : "Etapas con fallos"} className={cn(
+    <section aria-label={failed ? "Why it failed" : "Failed stages"} className={cn(
       "min-w-0 rounded-lg border px-3 py-3 sm:px-3.5",
       failed
         ? "border-destructive/30 bg-destructive/5"
@@ -71,7 +56,7 @@ function AuditFailure({ job, trace }: { job: ReviewJobModel; trace: ReviewAuditT
     )}>
       <h3 className="flex items-center gap-2 text-sm font-semibold">
         <AlertCircle aria-hidden="true" className="size-4 shrink-0" />
-        {failed ? "Por qué falló" : "Etapas con fallos"}
+        {failed ? "Why it failed" : "Failed stages"}
       </h3>
       {collision || !stages.length ? (
         <div className="mt-2 min-w-0 text-sm">
@@ -90,14 +75,14 @@ function AuditFailure({ job, trace }: { job: ReviewJobModel; trace: ReviewAuditT
                   <ul className="mt-0.5 space-y-1 text-xs text-muted-foreground">
                     {issues.map((issue) => (
                       <li key={`${issue.provider}/${issue.model}/${issue.cause}/${issue.result}`} className="wrap-anywhere">
-                        {ISSUE_LABEL[issue.cause] ?? issue.label} · <code translate="no">{issue.model}</code> ({issue.provider})
+                        {issueLabels[issue.cause] ?? issue.label} · <code translate="no">{issue.model}</code> ({issue.provider})
                         {issue.count > 1 && ` ×${issue.count}`}
                       </li>
                     ))}
                   </ul>
                 ) : (
                   <p className="mt-0.5 wrap-anywhere text-muted-foreground">
-                    {errors.length ? errors.join(" · ") : failed ? why : "El motivo del fallo no quedó registrado."}
+                    {errors.length ? errors.join(" · ") : failed ? why : "No failure reason was recorded."}
                   </p>
                 )}
               </li>
@@ -125,7 +110,7 @@ const STAGE_MARKER = {
   quiet: "border-muted-foreground/65 bg-card",
 }
 
-const CLOCK = new Intl.DateTimeFormat("es", {
+const CLOCK = new Intl.DateTimeFormat("en-US", {
   hour: "2-digit",
   minute: "2-digit",
   second: "2-digit",
@@ -142,22 +127,22 @@ function ModelMeasurements({ model, activity }: { model: ReviewAuditStage["model
   const wait = model.session_wait_ms
   const inference = model.inference_ms
   const tokenPrefix = model.calls_with_usage < model.calls ? "≥ " : ""
-  const activeLabel = { running: "en curso", cancelling: "en cancelación", closed: "sin cierre" }[activity]
+  const activeLabel = { running: "running", cancelling: "canceling", closed: "no end recorded" }[activity]
   const metrics = [
     {
-      label: "Espera de conexión",
+      label: "Connection wait",
       value: wait != null && (wait > 0 || measured) ? formatDuration(wait) : null,
     },
     {
-      label: "Tiempo de inferencia",
+      label: "Inference time",
       value: inference != null && (inference > 0 || model.usage_reported) ? formatDuration(inference) : null,
     },
     {
-      label: "Tokens de entrada",
+      label: "Input tokens",
       value: model.usage_reported ? tokenPrefix + TOKEN_FORMATTER.format(model.input_tokens) : null,
     },
     {
-      label: "Tokens de salida",
+      label: "Output tokens",
       value: model.usage_reported ? tokenPrefix + TOKEN_FORMATTER.format(model.output_tokens) : null,
     },
   ]
@@ -170,14 +155,14 @@ function ModelMeasurements({ model, activity }: { model: ReviewAuditStage["model
           <span className="ml-1.5 break-all text-muted-foreground" translate="no">{model.provider}</span>
           {!!model.session_slots?.length && (
             <span className="ml-1.5 text-muted-foreground">
-              · Sesión compartida · {model.session_slots.length === 1 ? "canal" : "canales"} {model.session_slots.join(" y ")}
+              · Shared session · {model.session_slots.length === 1 ? "slot" : "slots"} {model.session_slots.join(" and ")}
             </span>
           )}
         </p>
         <p className="min-w-0 text-xs text-muted-foreground tabular-nums">
-          {model.calls} {model.calls === 1 ? "intento" : "intentos"}
+          {model.calls} {model.calls === 1 ? "attempt" : "attempts"}
           {active > 0 && ` · ${active} ${activeLabel}`}
-          {measured && ` · ${formatDuration(model.duration_ms)} acumulados`}
+          {measured && ` · ${formatDuration(model.duration_ms)} total`}
         </p>
       </div>
       <dl className="grid min-w-0 grid-cols-2 gap-x-3 gap-y-1.5 text-xs xl:grid-cols-4">
@@ -185,7 +170,7 @@ function ModelMeasurements({ model, activity }: { model: ReviewAuditStage["model
           <div className="min-w-0" key={label}>
             <dt className="leading-snug text-muted-foreground">{label}</dt>
             <dd className={cn("mt-0.5 wrap-anywhere tabular-nums", value ? "font-medium" : "text-muted-foreground")}>
-              {value ?? "Sin registro"}
+              {value ?? "Not recorded"}
             </dd>
           </div>
         ))}
@@ -221,7 +206,7 @@ function AuditStage({ stage, activity, now }: { stage: ReviewAuditStage; activit
             <h4 className="wrap-anywhere text-sm font-semibold leading-snug">{title}</h4>
             {startedAt != null && (
               <p className="mt-0.5 text-xs text-muted-foreground tabular-nums">
-                Inicio{" "}
+                Started{" "}
                 <time dateTime={new Date(startedAt * 1000).toISOString()} title={formatDateTime(startedAt)}>
                   {CLOCK.format(startedAt * 1000)}
                 </time>
@@ -230,19 +215,19 @@ function AuditStage({ stage, activity, now }: { stage: ReviewAuditStage; activit
           </div>
           <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
             <span className={cn(STAGE_CHIP, STAGE_TONE[tone])}>
-              {missingClosure ? "Sin cierre registrado" : cancelling ? "Cancelando" : STAGE_STATUS[stage.status]}
+              {missingClosure ? "No end recorded" : cancelling ? "Canceling" : STAGE_STATUS[stage.status]}
             </span>
             {duration != null && (
               <span className="inline-flex items-center gap-1 text-xs text-muted-foreground tabular-nums">
                 <Timer className="size-3.5 shrink-0" aria-hidden="true" />
-                <span>{active ? "Transcurrido" : "Duración registrada"} · {formatDuration(duration)}</span>
+                <span>{active ? "Elapsed" : "Recorded duration"} · {formatDuration(duration)}</span>
               </span>
             )}
           </div>
         </div>
         {phases.length > 0 && running && (
           <p className="mt-2 wrap-anywhere text-xs text-muted-foreground">
-            {!active && "Última fase registrada · "}
+            {!active && "Last recorded phase · "}
             {phases.join(" · ")}
           </p>
         )}
@@ -257,13 +242,13 @@ function AuditStage({ stage, activity, now }: { stage: ReviewAuditStage; activit
           <details className="group/issue mt-1 border-t pt-1 text-xs">
             <summary className="flex min-h-9 cursor-pointer list-none flex-wrap items-center gap-2 rounded-sm text-muted-foreground marker:content-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring motion-reduce:transition-none [&::-webkit-details-marker]:hidden">
               <ChevronDown className="size-3.5 shrink-0 transition-transform group-open/issue:rotate-180 motion-reduce:transition-none" aria-hidden="true" />
-              {issueCount} {issueCount === 1 ? "incidencia" : "incidencias"} en los intentos
+              {issueCount} {issueCount === 1 ? "issue" : "issues"} across attempts
             </summary>
             <ul className="space-y-1.5 pb-1 pl-2 text-muted-foreground">
               {issues.map((issue) => (
                 <li key={`${issue.provider}/${issue.model}/${issue.cause}/${issue.result}`} className="flex flex-wrap gap-x-1.5">
                   <code className="break-all text-foreground" translate="no">{issue.model}</code>
-                  <span className="wrap-anywhere">{ISSUE_LABEL[issue.cause] ?? issue.label}</span>
+                  <span className="wrap-anywhere">{issueLabels[issue.cause] ?? issue.label}</span>
                   <span className="tabular-nums">×{issue.count}</span>
                 </li>
               ))}
@@ -293,16 +278,16 @@ export function AdvisoryJobTrace({ job, refresh, now }: { job: ReviewJobModel; r
 
   if (!trace) {
     const message = error
-      ? "No se pudo cargar el recorrido. Usa Actualizar para volver a consultar."
+      ? "Couldn't load the trace. Select Refresh to try again."
       : loading
-        ? "Cargando recorrido…"
+        ? "Loading trace…"
         : job.status === "pending" || job.status === "running"
-          ? "El recorrido estará disponible cuando este intento registre sus primeras etapas."
-          : "Esta revisión no tiene un recorrido registrado."
+          ? "The trace will appear when this attempt records its first stages."
+          : "No trace was recorded for this review."
     return (
       <>
         <AuditFailure job={job} trace={null} />
-        <section aria-label="Recorrido de auditoría" className="rounded-lg border border-dashed px-3 py-4">
+        <section aria-label="Audit trace" className="rounded-lg border border-dashed px-3 py-4">
           <p className="wrap-anywhere text-sm text-muted-foreground" role={loading ? "status" : undefined}>
             {message}
           </p>
@@ -326,34 +311,34 @@ export function AdvisoryJobTrace({ job, refresh, now }: { job: ReviewJobModel; r
   const hasTokens = trace.stages.some((stage) => stage.models.some((model) => model.usage_reported))
 
   return (
-    <section aria-label="Recorrido de auditoría" className="min-w-0 space-y-3">
+    <section aria-label="Audit trace" className="min-w-0 space-y-3">
       <AuditFailure job={job} trace={previousAttempt ? null : trace} />
       <header className="flex min-w-0 flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
           <h3 className="flex items-center gap-2 text-sm font-semibold">
             <Activity className="size-4 shrink-0 text-sky-800 dark:text-sky-300" aria-hidden="true" />
-            Recorrido de auditoría
+            Audit trace
           </h3>
           <p className="mt-1 wrap-anywhere text-xs text-muted-foreground">
-            Intento {trace.attempt}{trace.worker != null && ` · Worker ${trace.worker}`}
-            {previousAttempt && " · Registro de un intento anterior"}
+            Attempt {trace.attempt}{trace.worker != null && ` · Worker ${trace.worker}`}
+            {previousAttempt && " · Trace from a previous attempt"}
           </p>
         </div>
         <p className="max-w-full wrap-anywhere text-xs text-muted-foreground tabular-nums" title={formatDateTime(trace.updated_at)}>
-          Último registro {relativeTime(trace.updated_at, now).toLocaleLowerCase("es")}
+          Last update {relativeTime(trace.updated_at, now).toLocaleLowerCase("en-US")}
         </p>
       </header>
       {missingClosure && (
         <p className="rounded-md border border-amber-600/30 bg-amber-600/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
-          El último registro quedó sin cierre. Las mediciones corresponden a ese momento.
+          The last record has no end time. The measurements reflect that point in time.
         </p>
       )}
-      {error && <p className="text-xs text-muted-foreground">No se pudo actualizar. Se muestran los últimos datos disponibles.</p>}
+      {error && <p className="text-xs text-muted-foreground">Couldn't refresh. Showing the most recent data.</p>}
       {started.length > 0 && (
         <div className="min-w-0 space-y-2">
           <p className="text-xs text-muted-foreground">
-            Orden de inicio. Las etapas pueden coincidir.
-            {activeCount > 0 && ` ${activeCount} ${activeCount === 1 ? "etapa en curso" : "etapas en curso"}.`}
+            Stages are listed by start time and may overlap.
+            {activeCount > 0 && ` ${activeCount} ${activeCount === 1 ? "active stage" : "active stages"}.`}
           </p>
           <ul className="relative min-w-0 space-y-2 before:absolute before:bottom-5 before:left-[4px] before:top-5 before:w-px before:bg-border">
             {started.map((stage) => <AuditStage key={stage.id} stage={stage} activity={activity} now={now} />)}
@@ -361,8 +346,8 @@ export function AdvisoryJobTrace({ job, refresh, now }: { job: ReviewJobModel; r
         </div>
       )}
       {withoutStart.length > 0 && (
-        <section aria-label="Etapas sin inicio registrado" className="rounded-md border bg-muted/25 px-2.5 py-2">
-          <h4 className="text-xs font-medium">Etapas sin inicio registrado</h4>
+        <section aria-label="Stages with no recorded start time" className="rounded-md border bg-muted/25 px-2.5 py-2">
+          <h4 className="text-xs font-medium">Stages with no recorded start time</h4>
           <ul className="mt-1.5 flex min-w-0 flex-wrap gap-1.5">
             {withoutStart.map((stage) => (
               <li key={stage.id} className={cn(STAGE_CHIP, STAGE_TONE.quiet, "max-w-full wrap-anywhere rounded-md")}>
@@ -372,10 +357,10 @@ export function AdvisoryJobTrace({ job, refresh, now }: { job: ReviewJobModel; r
           </ul>
         </section>
       )}
-      {trace.stages.length === 0 && <p className="text-xs text-muted-foreground">Este intento no tiene etapas registradas.</p>}
+      {trace.stages.length === 0 && <p className="text-xs text-muted-foreground">No stages were recorded for this attempt.</p>}
       {hasTokens && (
         <p className="text-xs text-muted-foreground">
-          Los CLI pueden reportar tokens estimados.{hasPartialUsage && " ≥ indica un mínimo registrado."}
+          CLI tools may report estimated token counts.{hasPartialUsage && " ≥ indicates a recorded minimum."}
         </p>
       )}
     </section>

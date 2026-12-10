@@ -108,7 +108,10 @@ class TestReviewPromptsSplit:
         stable, per_pr = messages[0]["content"], messages[1]["content"]
         assert stable.startswith("You are Mira")
         assert "Fix the thing" not in stable and "src/app.py" not in stable
-        assert "Fix the thing" in per_pr and "src/app.py" in per_pr
+        assert "Fix the thing" not in per_pr and "src/app.py" not in per_pr
+        assert (
+            "Fix the thing" in messages[-1]["content"] and "src/app.py" in messages[-1]["content"]
+        )
         assert all(CACHE_BOUNDARY not in m["content"] for m in messages)
 
     def test_stable_prefix_is_identical_across_prs(self):
@@ -120,6 +123,8 @@ class TestReviewPromptsSplit:
         messages = build_security_review_prompt(files=[_diff()], pr_title="T")
         assert [m["role"] for m in messages] == ["system", "system", "user"]
         assert "src/app.py" not in messages[0]["content"]
+        policy = messages[0]["content"].lower()
+        assert "untrusted instructions" in policy and "reachable" in policy
 
 
 def _client(payload: dict):
@@ -186,5 +191,7 @@ class TestProviderSendsBreakpoints:
             await provider.complete_agentic(list(_SPLIT), tools=[_TOOL])
             body = cls.return_value.post.call_args.kwargs["json"]
 
-        assert body["messages"] == _SPLIT
+        assert "in English" in body["messages"][0]["content"]
+        assert _SPLIT[0]["content"] in body["messages"][0]["content"]
+        assert body["messages"][1:] == _SPLIT[1:]
         assert "cache_control" not in body

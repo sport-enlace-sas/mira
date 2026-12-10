@@ -80,6 +80,10 @@ async def test_thread_uses_original_sha_and_requires_verified_source_lines(index
         assert [item.source_signal for item in records] == ["thread_assessment"] * 2
         assert all(item.status == "pending" for item in records)
         assert all(item.evidence["verdict"] == "inconclusive" for item in records)
+        assert all(item.rule_text.startswith("Inconclusive finding") for item in records)
+        messages = llm.complete.await_args.args[0]
+        assert "in English" in messages[0]["content"]
+        assert json.loads(messages[1]["content"])["human_reply"] == "Correcto."
         provider.get_file_content.assert_awaited_once_with(PR, PATH, SHA)
         llm.complete.assert_awaited_once()
         assert records[1].evidence["reply_sha"] == REPLY_SHA
@@ -389,7 +393,16 @@ async def test_thread_worker_retries_transport_and_records_semantic_ambiguity_on
         llm.complete.assert_awaited_once()
 
 
-def test_thread_feedback_recovery_keeps_only_explicit_technical_legacy_failures(index):
+@pytest.mark.parametrize(
+    "failure_reason",
+    [
+        "No se pudo completar la evaluación basada en código.",
+        "The code-based assessment could not be completed.",
+    ],
+)
+def test_thread_feedback_recovery_keeps_only_explicit_technical_legacy_failures(
+    index, failure_reason
+):
     with closing(IndexStore.open("acme", "gannar")) as store:
         base = {"pr": 8, "finding_comment_id": 51, "verdict": "inconclusive"}
         store.record_thread_learnings(
@@ -403,7 +416,7 @@ def test_thread_feedback_recovery_keeps_only_explicit_technical_legacy_failures(
                     {
                         **base,
                         "reply_comment_id": 52,
-                        "reason": "No se pudo completar la evaluación basada en código.",
+                        "reason": failure_reason,
                     },
                 ),
                 (

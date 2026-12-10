@@ -350,6 +350,7 @@ class TestCodexCLIProvider:
         await_args = provider._run_codex.await_args
         assert await_args is not None
         prompt = await_args.args[0]
+        assert "in English" in prompt
         assert "Return ONLY a JSON object containing the arguments for `submit_review`" in prompt
         assert '"required": [' in prompt
         assert result == '{"comments": [], "summary": "ok"}'

@@ -16,6 +16,7 @@ from tenacity import (
 from mira.config import LLMConfig
 from mira.exceptions import LLMError, StructuredOutputError
 from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL, SUBMIT_WALKTHROUGH_TOOL
+from mira.llm.utils import OUTPUT_LANGUAGE
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +180,7 @@ class BedrockProvider:
         kwargs: dict = {
             "modelId": model,
             "messages": conversation,
+            "system": [{"text": OUTPUT_LANGUAGE}, *(system or [])],
             "inferenceConfig": {
                 "temperature": temperature if temperature is not None else self.config.temperature,
                 "maxTokens": max_out,
@@ -201,8 +203,6 @@ class BedrockProvider:
                 "thinking": {"type": "enabled", "budget_tokens": budget}
             }
             kwargs["inferenceConfig"].pop("temperature", None)
-        if system:
-            kwargs["system"] = system
         if tool_config:
             kwargs["toolConfig"] = tool_config
 

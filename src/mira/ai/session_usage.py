@@ -244,10 +244,10 @@ async def _provider_snapshot(store: AIStore, provider: str, credential: dict) ->
 async def session_usage(store: AIStore, connection_id: str, credential_id: str) -> dict:
     credential = store.credential_metadata(credential_id)
     if credential["connection_id"] != connection_id:
-        raise ValueError("La sesión no pertenece a esta conexión")
+        raise ValueError("This session does not belong to this connection")
     provider = store.connection(connection_id)["provider"]
     if provider not in {"claude-cli", "codex-cli"}:
-        raise ValueError("La consulta de cuenta requiere Claude o Codex")
+        raise ValueError("Account lookup requires Claude or Codex")
     snapshot = await _provider_snapshot(store, provider, credential)
     now = time.time()
     tokens = await asyncio.to_thread(

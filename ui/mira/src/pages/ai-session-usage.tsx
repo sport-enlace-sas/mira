@@ -3,8 +3,8 @@ import { Loader2, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { aiApi, type SessionUsage } from "@/lib/api/ai"
 
-const number = new Intl.NumberFormat("es", { maximumFractionDigits: 2 })
-const date = (seconds: number) => new Date(seconds * 1000).toLocaleString()
+const number = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 })
+const date = (seconds: number) => new Date(seconds * 1000).toLocaleString("en-US")
 
 export function SessionUsagePanel({
   connectionId,
@@ -66,24 +66,24 @@ export function SessionUsagePanel({
     tokens &&
     (tokens.input !== null || tokens.output !== null || !tokens.attempts)
       ? number.format((tokens.input ?? 0) + (tokens.output ?? 0))
-      : "Sin datos"
+      : "No data"
   const weekly = usage?.weekly
   const accountMessage =
     usage?.status === "api_key"
-      ? "La conexión usa una clave API. El proveedor no informa el correo ni una cuota de suscripción."
+      ? "This connection uses an API key. The provider does not report an account email or subscription quota."
       : usage?.status === "busy"
-        ? "La sesión está ocupada. Se volverá a consultar en 30 segundos."
+        ? "The session is busy. MIRA will check again in 30 seconds."
         : usage?.status === "partial" || usage?.status === "unavailable"
-          ? "El proveedor no devolvió todos los datos de esta sesión."
+          ? "The provider returned incomplete session information."
           : null
 
   return (
     <section
       className="space-y-3 rounded-lg border bg-background p-3 sm:p-4"
-      aria-label="Cuenta y consumo"
+      aria-label="Account and usage"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h4 className="text-sm font-semibold">Cuenta y consumo</h4>
+        <h4 className="text-sm font-semibold">Account and usage</h4>
         <Button
           size="sm"
           variant="ghost"
@@ -95,17 +95,17 @@ export function SessionUsagePanel({
           ) : (
             <RefreshCw className="size-3.5" />
           )}
-          Actualizar
+          Refresh
         </Button>
       </div>
       {loading && !usage && (
         <p role="status" className="text-xs text-muted-foreground">
-          Consultando la sesión…
+          Checking session…
         </p>
       )}
       {failed && (
         <p role="status" className="text-xs text-destructive">
-          No se pudo consultar la sesión. Vuelve a intentarlo.
+          Couldn't check the session. Try again.
         </p>
       )}
       {usage && (
@@ -113,35 +113,35 @@ export function SessionUsagePanel({
           <dl className="grid gap-4 text-sm sm:grid-cols-2">
             <div className="sm:col-span-2">
               <dt className="text-xs text-muted-foreground">
-                Correo de la cuenta
+                Account email
               </dt>
               <dd className="mt-1 font-medium break-all">
-                {usage.email ?? "No informado"}
+                {usage.email ?? "Not reported"}
               </dd>
             </div>
             <div>
               <dt className="text-xs text-muted-foreground">
-                Cuota semanal disponible
+                Weekly quota remaining
               </dt>
               <dd className="mt-1 space-y-1.5">
                 <span className="font-semibold tabular-nums">
                   {weekly
-                    ? `${number.format(weekly.remaining_percent)} %`
-                    : "No informada"}
+                    ? `${number.format(weekly.remaining_percent)}%`
+                    : "Not reported"}
                 </span>
                 {weekly && (
                   <>
                     <meter
                       className="block h-2 w-full max-w-48"
-                      aria-label="Cuota semanal disponible"
+                      aria-label="Weekly quota remaining"
                       min={0}
                       max={100}
                       value={weekly.remaining_percent}
                     />
                     <span className="block text-xs text-muted-foreground">
                       {weekly.resets_at
-                        ? `Se reinicia el ${date(weekly.resets_at)}`
-                        : "Reinicio no informado"}
+                        ? `Resets on ${date(weekly.resets_at)}`
+                        : "Reset time not reported"}
                     </span>
                   </>
                 )}
@@ -149,22 +149,22 @@ export function SessionUsagePanel({
             </div>
             <div>
               <dt className="text-xs text-muted-foreground">
-                Tokens registrados por MIRA · últimos 7 días
+                Tokens recorded by MIRA in the last 7 days
               </dt>
               <dd className="mt-1 space-y-1.5">
                 <span className="font-semibold tabular-nums">{total}</span>
                 {tokens && tokens.attempts > 0 && (
                   <span className="block text-xs text-muted-foreground">
-                    Entrada{" "}
+                    Input{" "}
                     {tokens.input === null
-                      ? "sin datos"
+                      ? "no data"
                       : number.format(tokens.input)}{" "}
-                    · Salida{" "}
+                    · Output{" "}
                     {tokens.output === null
-                      ? "sin datos"
+                      ? "no data"
                       : number.format(tokens.output)}
                     {tokens.reported < tokens.attempts &&
-                      ` · ${number.format(tokens.attempts - tokens.reported)} intentos sin conteo completo`}
+                      ` · ${number.format(tokens.attempts - tokens.reported)} attempts with incomplete counts`}
                   </span>
                 )}
               </dd>
@@ -177,8 +177,7 @@ export function SessionUsagePanel({
           )}
           {usage.checked_at && usage.status !== "api_key" && (
             <p className="text-xs text-muted-foreground">
-              Consulta al proveedor · {date(usage.checked_at)} · Se actualiza
-              cada 5 minutos.
+              Provider checked · {date(usage.checked_at)} · Refreshes every 5 minutes.
             </p>
           )}
         </>

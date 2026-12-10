@@ -188,7 +188,9 @@ class TestComplete:
 
             call_kwargs = mock_client.post.call_args
             body = call_kwargs.kwargs.get("json") or call_kwargs[1].get("json")
-            assert body["messages"][0] == {"role": "system", "content": "Respond in JSON."}
+            assert body["messages"][0]["role"] == "system"
+            assert "in English" in body["messages"][0]["content"]
+            assert "Respond in JSON." in body["messages"][0]["content"]
             assert body["messages"][-1] == {"role": "user", "content": _JSON_HINT}
 
     @pytest.mark.asyncio
@@ -210,7 +212,9 @@ class TestComplete:
             call_kwargs = mock_client.post.call_args
             body = call_kwargs.kwargs.get("json") or call_kwargs[1].get("json")
             assert "response_format" not in body
-            assert body["messages"] == [{"role": "user", "content": "hi"}]
+            assert body["messages"][0]["role"] == "system"
+            assert "in English" in body["messages"][0]["content"]
+            assert body["messages"][1:] == [{"role": "user", "content": "hi"}]
 
     @pytest.mark.asyncio
     async def test_reasoning_effort_sets_reasoning_and_drops_temperature(self):
