@@ -60,3 +60,13 @@ test("coverage disclosures only open categories that contain evidence", async ()
   assert.match(html, /receipts\.snapshot\.json/)
   assert.match(html, /Generated snapshot/)
 })
+
+test("finding verification distinguishes a retry from a human evidence decision", async () => {
+  const { FindingVerificationProgress } = await server.ssrLoadModule("/src/components/finding-verification-progress.tsx")
+  const html = renderToStaticMarkup(createElement(FindingVerificationProgress, { queue: {
+    counts: { queued: 2, running: 1, confirmed: 3, rejected: 4, inconclusive: 5 }, retrying: 1,
+    generation: 8, published_generation: 7, publication_error: "audit_comment_mismatch",
+  } }))
+  for (const label of ["2 queued", "1 in progress", "3 confirmed", "4 dismissed", "5 need human review",
+                       "1 scheduled for retry", "GitHub delivery is pending"]) assert.ok(html.includes(label), label)
+})

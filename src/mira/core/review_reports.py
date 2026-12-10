@@ -44,6 +44,7 @@ def make_report_marker(kind: str, scope: str) -> str:
 _NARRATIVE_START = "<!-- mira-narrative:start -->"
 _NARRATIVE_END = "<!-- mira-narrative:end -->"
 _NARRATIVE_BYTES = 5_500
+_AUDIT_RECORD_BOUNDARY = "\n<details>\n<summary>🧾 Audit record, files and timings</summary>\n"
 _PRIVATE_EVIDENCE_NOTE = "The evidence from another repository is in the coverage manifest."
 _FLOW_LABELS = {
     "payments": "Payments",
@@ -291,12 +292,28 @@ def narrative_status_lines(
     return [*start, *end]
 
 
+def _references_manifest(record: str, manifest_id: str) -> bool:
+    identifier = re.escape(manifest_id)
+    return bool(
+        re.search(
+            rf"^\[Open complete coverage manifest\]\(https?://[^)\s]+/advisory-jobs/coverage/{identifier}\)"
+            rf"(?: · \[Machine-readable evidence\]\([^)\s]+\))?$|^Complete coverage manifest: `{identifier}` \(Mira dashboard\)$",
+            record,
+            re.M,
+        )
+    )
+
+
 def replace_narrative_section(
-    body: str, head_sha: str, lines: list[str], *, base_sha: str = ""
+    body: str, head_sha: str, lines: list[str], *, base_sha: str = "", manifest_id: str = ""
 ) -> str | None:
     """Only edit the registered narrative region of a matching SHA pair."""
     first_line, _, _ = body.partition("\n")
     if first_line != audit_comment_marker(head_sha, base_sha):
+        return None
+    if manifest_id and not _references_manifest(
+        body.partition(_AUDIT_RECORD_BOUNDARY)[2], manifest_id
+    ):
         return None
     start = "\n" + _NARRATIVE_START + "\n"
     end = "\n" + _NARRATIVE_END + "\n"
@@ -729,6 +746,17 @@ def _finding_decisions(
     verification = manifest.get("finding_verification") or {}
     own_repository = manifest["repository"].casefold()
 
+    foreign_context_read = any(
+        isinstance(ref, dict)
+        and ref.get("path")
+        and ref.get("sha")
+        and ref.get("repository")
+        and str(ref["repository"]).casefold() != own_repository
+        and ref.get("kind") != "pending"
+        for refs in (manifest.get("related_context") or [], verification.get("sources") or [])
+        for ref in refs
+    )
+
     def restrict_public_prose(entry: _FindingDecision, label: str, reason: str) -> None:
         # Preserve the original title and rationale in the authenticated manifest.
         # Different claims at the same anchor need distinct public references.
@@ -764,7 +792,14 @@ def _finding_decisions(
             sources=tuple(sources),
             category=str(row.get("category") or ""),
         )
-        if private_refs:
+        # A grader can read a private consumer and cite only the local anchor.
+        inspected_foreign = any(
+            isinstance(ref, dict)
+            and ref.get("repository")
+            and str(ref["repository"]).casefold() != own_repository
+            for ref in row.get("inspected_sources") or []
+        )
+        if private_refs or inspected_foreign or (row.get("queue_status") and foreign_context_read):
             restrict_public_prose(entry, "Cross-repository finding", _PRIVATE_EVIDENCE_NOTE)
         disposition = row.get("disposition")
         if disposition == "accepted" or (
@@ -809,16 +844,6 @@ def _finding_decisions(
 
     # An interrupted verifier may leave no citations for a draft that already
     # saw private source. A pending lookup without source never exposed that data.
-    foreign_context_read = any(
-        isinstance(ref, dict)
-        and ref.get("path")
-        and ref.get("sha")
-        and ref.get("repository")
-        and str(ref["repository"]).casefold() != own_repository
-        and ref.get("kind") != "pending"
-        for refs in (manifest.get("related_context") or [], verification.get("sources") or [])
-        for ref in refs
-    )
     if foreign_context_read:
         for group, item in findings.values():
             if group == "pending" and not (item.sources or item.unanchorable or item.display_title):
@@ -1573,7 +1598,7 @@ def _technical_cover(
         lines.extend(
             ["", "See the evidence below for confirmed findings that could not be posted inline."]
         )
-    if pending:
+    if pending and not manifest.get("finding_queue"):
         lines.extend(
             [
                 "",
@@ -1602,6 +1627,323 @@ def _technical_cover(
     if url := manifest.get("url"):
         lines.extend(["", f"[Open full review in MIRA]({url})"])
     return lines
+
+
+def finding_counts_text(counts: dict) -> str:
+    return " · ".join(
+        f"{counts.get(key, 0)} {label}"
+        for key, label in (
+            ("queued", "queued"),
+            ("running", "in progress"),
+            ("confirmed", "confirmed"),
+            ("rejected", "dismissed"),
+            (
+                "inconclusive",
+                "needs human review" if counts.get("inconclusive") == 1 else "need human review",
+            ),
+        )
+    )
+
+
+def finding_check_lines(
+    manifest: dict, verdict: TechnicalVerdict, *, byte_budget: int
+) -> list[str]:
+    """Show one item from each outcome first, sharing the existing public-source boundary."""
+    verification = manifest.get("finding_verification") or {}
+    queue_rows = {
+        _decision_key(
+            row["path"], row.get("line") or 0, row.get("candidate_label", row["title"])
+        ): row
+        for row in verification.get("verdicts", [])
+        if row.get("queue_status") and row.get("title")
+    }
+    labels = {
+        "queued": "Queued",
+        "running": "In progress",
+        "confirmed": "Confirmed",
+        "rejected": "Dismissed",
+        "inconclusive": "Needs human review",
+    }
+    buckets: dict[str, list] = {}
+    for group, decisions in verdict.groups.items():
+        for decision in decisions:
+            label = labels.get(
+                queue_rows.get(decision.key, {}).get("queue_status"), _DECISION_LABELS[group]
+            )
+            buckets.setdefault(label, []).append(decision)
+    lines = [f"Technical approval confidence {verdict.score}/5 · {verdict.reason}"]
+    if manifest.get("url"):
+        lines.extend(["", f"[All candidate verdicts and sources]({manifest['url']})"])
+    else:
+        lines.extend(["", f"Complete coverage manifest: `{manifest['id']}` (Mira dashboard)"])
+    if any(row["queue_status"] in {"confirmed", "inconclusive"} for row in queue_rows.values()):
+        lines.extend(
+            [
+                "",
+                "On the current PR revision, MIRA opens a review conversation for each confirmed finding or question requiring a human response.",
+            ]
+        )
+    lines.append("")
+    ordered = [(label, items[0]) for label, items in buckets.items()]
+    ordered += [(label, item) for label, items in buckets.items() for item in items[1:]]
+    remaining = byte_budget - len("\n".join(lines).encode()) - 130
+    for index, (label, item) in enumerate(ordered):
+        line = item.markdown(label, min(remaining, 2200))
+        row = queue_rows.get(item.key)
+        if row:
+            if thread_url := (row.get("thread_delivery") or {}).get("url"):
+                line += f" · [Open review conversation]({thread_url})"
+            location = row.get("anchor") or {
+                "sha": manifest["head_sha"],
+                "path": item.path,
+                "line": item.line,
+            }
+            anchor = _github_source(
+                manifest["repository"], location["sha"], location["path"], location["line"]
+            )
+            if location["sha"] == manifest["base_sha"] and location["sha"] != manifest["head_sha"]:
+                line += " · Historical base location " + anchor
+            elif anchor and anchor not in line:
+                line += " · " + anchor
+            for ref in (row.get("historical_sources") or [])[:3]:
+                if (
+                    ref.get("repository") == manifest["repository"]
+                    and ref.get("sha") == manifest["base_sha"]
+                    and (
+                        link := _github_source(
+                            ref["repository"], ref["sha"], ref.get("path", ""), ref.get("line", 0)
+                        )
+                    )
+                    and link not in line
+                ):
+                    line += " · Historical base evidence " + link
+            if row["queue_status"] == "inconclusive":
+                question = (
+                    "Which evidence resolves the question recorded in the private coverage manifest?"
+                    if item.display_title
+                    else row.get("question")
+                    or f"What evidence settles the finding “{item.title}” at this location?"
+                )
+                line += "\n  **Question for review** · " + _public_prose(question, 400)
+            if not item.display_title:
+                for ref in row.get("highlights") or []:
+                    if (
+                        ref.get("repository") != manifest["repository"]
+                        or ref.get("sha") not in {manifest["head_sha"], manifest["base_sha"]}
+                        or not _github_source(
+                            ref["repository"], ref["sha"], ref.get("path", ""), ref.get("line", 0)
+                        )
+                    ):
+                        continue
+                    snippet = ref.get("quote")
+                    if isinstance(snippet, str) and snippet.strip():
+                        if (
+                            ref["sha"] == manifest["base_sha"]
+                            and ref["sha"] != manifest["head_sha"]
+                        ):
+                            line += "\n  Historical base excerpt"
+                        # Indentation keeps source inert even if it contains a Markdown fence.
+                        line += "\n\n" + "\n".join(
+                            "      " + text for text in snippet[:350].splitlines()
+                        )
+                        break
+        size = len(line.encode()) + 1
+        if size > remaining:
+            lines.append(
+                f"{len(ordered) - index} additional decisions are in the coverage manifest."
+            )
+            break
+        lines.append(line)
+        remaining -= size
+    return lines
+
+
+def replace_finding_verification(
+    body: str,
+    manifest: dict,
+    verdict: TechnicalVerdict,
+    *,
+    base_sha: str,
+    baseline: dict,
+) -> str | None:
+    """Refresh only the registered technical fields, including pre-queue audit comments."""
+    head = manifest["head_sha"]
+    manifest_id = manifest["id"]
+    if body.partition("\n")[0] != audit_comment_marker(head, base_sha):
+        return None
+    boundary = _AUDIT_RECORD_BOUNDARY
+    if body.count(boundary) != 1:
+        return None
+    cover, _, record = body.partition(boundary)
+    pair = f"Base `{manifest['base_sha']}` · Head `{head}`"
+    if record.count(pair) != 1 or not _references_manifest(record, manifest_id):
+        return None
+    start = f"<!-- mira-finding-verification:{manifest_id}:start -->"
+    end = f"<!-- mira-finding-verification:{manifest_id}:end -->"
+    if start in cover or end in cover:
+        if cover.count(start) != 1 or cover.count(end) != 1:
+            return None
+        before, _, section = cover.partition(start)
+        old, sep, after = section.partition(end)
+        if not sep:
+            return None
+    else:
+        # Recover an existing immutable comment from the previous renderer. Its
+        # independent narrative and scope precede the technical cover.
+        matches = list(
+            re.finditer(
+                r"^\*\*(?:🛑 Changes needed before approval|🟠 Review incomplete|⚠️ Changes to review|✅ Review complete)"
+                r"\*\* · \*\*Approval confidence [1-5]/5\*\*$",
+                cover,
+                re.M,
+            )
+        )
+        if len(matches) != 1:
+            return None
+        before, old, after = cover[: matches[0].start()], cover[matches[0].start() :], "\n"
+    # Keep independent execution failures and the option to retry failed files.
+    retry_line = next(
+        (
+            line
+            for line in old.splitlines()
+            if line.startswith("To retry the unfinished files on this PR,")
+        ),
+        "",
+    )
+    record, count = re.subn(
+        r"^\*\*Technical approval confidence:\*\* [1-5]/5 · [^\n]*$",
+        lambda _: f"**Technical approval confidence:** {verdict.score}/5 · {verdict.reason}",
+        record,
+        count=1,
+        flags=re.M,
+    )
+    if count != 1:
+        return None
+    record = record.replace(
+        "\n> **Finding verification pending.** The verifier could not finish this version.\n", "\n"
+    )
+    # Prior thread history keeps its time-specific meaning after a later decision.
+    record = record.replace(
+        "\n### Finding evolution\n", "\n### Finding evolution at the initial audit\n"
+    )
+    counts = verdict.record()["counts"]
+    record = re.sub(
+        r"(### Coverage\n\n[^\n]*? · )\d+ new findings?\b",
+        lambda m: f"{m[1]}{counts['new']} new finding{'s' if counts['new'] != 1 else ''}",
+        record,
+        count=1,
+    )
+    queue = manifest["finding_queue"]
+    queue_counts = queue["counts"]
+    lines = [
+        start,
+        *_technical_cover(
+            verdict,
+            manifest,
+            security_failed=bool(baseline.get("security_failed")),
+            dependency_failed=bool(baseline.get("dependency_failed")),
+            failed_chunks=baseline.get("failed_chunks", 0),
+            failure_notice=baseline.get("failure_notice", ""),
+        ),
+        "",
+        "**Finding verification** · " + finding_counts_text(queue_counts),
+    ]
+    if queue.get("retrying"):
+        lines.append(f"{queue['retrying']} scheduled for retry after a technical error.")
+    if queue_counts.get("inconclusive"):
+        lines.append("A reviewer must check the missing evidence identified below.")
+    if retry_line:
+        lines.extend(["", retry_line])
+    lines.extend(["", "<details>", "<summary>🔎 Findings and evidence</summary>", ""])
+    # Leave room for a later full narrative and include the existing immutable
+    # file inventory even when the legacy comment is already near GitHub's cap.
+    reserved = 58_000 - len((before + after + boundary + record + "\n".join(lines)).encode()) - 140
+    lines.extend(finding_check_lines(manifest, verdict, byte_budget=min(35000, reserved)))
+    lines.extend(["", "</details>", end])
+    updated = before + "\n".join(lines) + after + boundary + record
+    return updated if len(updated.encode()) <= 63000 else None
+
+
+def recover_finding_audit(
+    body: str,
+    manifest: dict,
+    verdict: TechnicalVerdict,
+    *,
+    base_sha: str,
+    baseline: dict,
+    bot_name: str,
+    original_placeholder: bool,
+    predecessor_ids: tuple[str, ...],
+) -> str | None:
+    """Materialize a registered placeholder or an explicitly transferred predecessor."""
+    marker = audit_comment_marker(manifest["head_sha"], base_sha)
+    if not base_sha or base_sha != manifest["base_sha"] or body.partition("\n")[0] != marker:
+        return None
+    header = f"{marker}\n## Mira Audit · `{manifest['head_sha'][:12]}`\n"
+    progress = ""
+    if body.startswith(header):
+        if not original_placeholder:
+            return None
+        progress = body.removeprefix(header)
+        if (
+            "\n### Audit progress\n" not in progress
+            or "\n### Coverage\n" in progress
+            or _AUDIT_RECORD_BOUNDARY in body
+            or "<!-- mira-finding-verification:" in body
+            or "<!-- mira-report:" in progress
+        ):
+            return None
+    else:
+        if body.count(_AUDIT_RECORD_BOUNDARY) != 1:
+            return None
+        record = body.partition(_AUDIT_RECORD_BOUNDARY)[2]
+        pair = f"Base `{base_sha}` · Head `{manifest['head_sha']}`"
+        if record.count(pair) != 1 or not any(
+            _references_manifest(record, old_id) for old_id in predecessor_ids
+        ):
+            return None
+    narrative = "The technical review was recovered before a change summary was published."
+    if _NARRATIVE_START in body or _NARRATIVE_END in body:
+        if body.count(_NARRATIVE_START) != 1 or body.count(_NARRATIVE_END) != 1:
+            return None
+        _, opened, remainder = body.partition(_NARRATIVE_START + "\n")
+        saved, closed, _ = remainder.partition("\n" + _NARRATIVE_END)
+        if not opened or not closed:
+            return None
+        narrative = saved
+        progress = progress.replace(_NARRATIVE_START + "\n" + saved + "\n" + _NARRATIVE_END, "")
+    rebuilt = build_compact_audit_report(
+        head_sha=manifest["head_sha"],
+        marker_base_sha=base_sha,
+        previous_sha="",
+        walkthrough=WalkthroughResult(),
+        impact=analyze_pr_impact("", head_sha=manifest["head_sha"]),
+        decisions=[],
+        new_findings=[],
+        unverifiable_threads=[],
+        reviewed_files=manifest["counts"]["reviewed"],
+        total_comments=0,
+        existing_issues=0,
+        provider_used="",
+        full_pr_revalidation=False,
+        bot_name=bot_name.removesuffix("[bot]"),
+        coverage_manifest=manifest,
+        technical_verdict=verdict,
+        pending_narrative_diagram=False,
+        failed_chunks=baseline.get("failed_chunks", 0),
+        total_chunks=baseline.get("total_chunks", 0),
+        security_failed=bool(baseline.get("security_failed")),
+        dependency_failed=bool(baseline.get("dependency_failed")),
+        failure_notice=baseline.get("failure_notice", ""),
+        audit_progress=progress.strip(),
+    )
+    return replace_narrative_section(
+        rebuilt,
+        manifest["head_sha"],
+        narrative.split("\n"),
+        base_sha=base_sha,
+        manifest_id=manifest["id"],
+    )
 
 
 def build_compact_audit_report(
@@ -1940,7 +2282,7 @@ def build_compact_audit_report(
         if technical_evidence:
             parts.extend(["", *technical_evidence])
     parts.extend(["", f"> Comment `@{bot_name} help` for available commands."])
-    return "\n".join(
+    body = "\n".join(
         [
             *cover,
             "",
@@ -1952,3 +2294,20 @@ def build_compact_audit_report(
             "</details>",
         ]
     )
+    if coverage_manifest and coverage_manifest.get("finding_queue") and technical_verdict:
+        return (
+            replace_finding_verification(
+                body,
+                coverage_manifest,
+                technical_verdict,
+                base_sha=marker_base_sha,
+                baseline={
+                    "failed_chunks": failed_chunks,
+                    "security_failed": security_failed,
+                    "dependency_failed": dependency_failed,
+                    "failure_notice": failure_notice,
+                },
+            )
+            or body
+        )
+    return body

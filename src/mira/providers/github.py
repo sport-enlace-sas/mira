@@ -844,6 +844,49 @@ class GitHubProvider(BaseProvider):
         if resp.status_code != 200:
             raise ProviderError(f"GitHub PATCH {url} → {resp.status_code}: {resp.text[:300]}")
 
+    async def update_audit_check(
+        self,
+        pr_info: PRInfo,
+        run_id: int,
+        *,
+        expected_app: str,
+        conclusion: CheckConclusion,
+        title: str,
+        summary: str,
+        details: str,
+        can_publish: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Patch an existing check only after proving its head and owning GitHub App."""
+        url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}/check-runs/{run_id}"
+        headers = self._check_run_headers(await self._resolve_token())
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.get(url, headers=headers)
+            if response.status_code == 404:
+                return False
+            response.raise_for_status()
+            check = response.json()
+            if not expected_app or (
+                check.get("id") != run_id
+                or check.get("head_sha") != pr_info.head_sha
+                or check.get("name") != _GITHUB_CHECK_RUN_NAME
+                or (check.get("app") or {}).get("slug", "").casefold()
+                != expected_app.casefold().removesuffix("[bot]")
+            ):
+                return False
+            output = {"title": title, "summary": summary, "text": details}
+            if check.get("conclusion") == conclusion and all(
+                (check.get("output") or {}).get(k) == value for k, value in output.items()
+            ):
+                return True
+            patch = {"status": "completed", "conclusion": conclusion, "output": output}
+            if check.get("completed_at"):
+                patch["completed_at"] = check["completed_at"]
+            if can_publish is not None and not await asyncio.to_thread(can_publish):
+                return False
+            response = await client.patch(url, json=patch, headers=headers)
+            response.raise_for_status()
+        return True
+
     async def _find_audit_comment(self, pr_info: PRInfo, marker: str) -> int | None:
         """Look up only audit records written by this installation or CLI identity."""
         cursor = None
@@ -1002,6 +1045,16 @@ class GitHubProvider(BaseProvider):
             repo = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}")
             pr = repo.get_pull(pr_info.number)
             return pr.get_review_comment(comment_id).raw_data
+
+        return await asyncio.to_thread(fetch)
+
+    async def get_issue_comment_data(self, pr_info: PRInfo, comment_id: int) -> dict:
+        """Reload a general PR comment; its issue_url identifies the owning PR."""
+        gh = self._make_client(await self._resolve_token())
+
+        def fetch() -> dict:
+            repo = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}")
+            return repo.get_issue_comment(comment_id).raw_data
 
         return await asyncio.to_thread(fetch)
 

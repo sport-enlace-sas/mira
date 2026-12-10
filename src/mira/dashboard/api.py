@@ -293,6 +293,22 @@ class ReviewReportDelivery(BaseModel):
     next_attempt_at: float | None = None
 
 
+class FindingVerificationCounts(BaseModel):
+    queued: int
+    running: int
+    confirmed: int
+    rejected: int
+    inconclusive: int
+
+
+class FindingVerificationSummary(BaseModel):
+    counts: FindingVerificationCounts
+    retrying: int = 0
+    generation: int
+    published_generation: int
+    publication_error: str = ""
+
+
 class ReviewJobModel(BaseModel):
     id: int
     trial_arm: str | None = None
@@ -324,6 +340,7 @@ class ReviewJobModel(BaseModel):
     audit_summary: ReviewAuditSummary | None = None
     audit_totals: ReviewAuditTotals | None = None
     report_delivery: ReviewReportDelivery | None = None
+    finding_queue: FindingVerificationSummary | None = None
 
 
 class ReviewCommentModel(BaseModel):

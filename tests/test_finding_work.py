@@ -1,0 +1,309 @@
+import asyncio
+from dataclasses import asdict
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from mira.models import ReviewComment, Severity
+
+
+def draft(path="src/orders.py", title="Repeated reservation", line=2):
+    return ReviewComment(
+        path,
+        line,
+        None,
+        Severity.WARNING,
+        "bug",
+        title,
+        "A second delivery can reserve twice.",
+        0.94,
+        existing_code="raw snippet",
+    )
+
+
+def test_recovery_joins_all_original_drafts_or_fails_atomically():
+    from mira.core.finding_recovery import restore_candidates
+    from mira.core.passes import pending_finding_verdict
+
+    a, b = draft(), draft("src/mock.py", "Generated test fixture", 7)
+    decisions = [pending_finding_verdict(c, "Timeout.") for c in (a, b)]
+    restored = restore_candidates(decisions, [asdict(a)], [b])
+    assert [c.title for c in restored] == [a.title, b.title]
+    with pytest.raises(ValueError, match="1 .*unavailable"):
+        restore_candidates(decisions, [asdict(a)], [])
+
+
+def test_queue_records_omit_untrusted_snippets_and_keep_distinct_claims():
+    from mira.core.finding_work import queue_records
+
+    a, b = draft(), draft(title="Incorrect expiration")
+    records = queue_records([a, b])
+    assert len(records) == 2
+    assert records == queue_records([b, a])
+    assert all(
+        "existing_code" not in item and "agent_prompt" not in item for item in records.values()
+    )
+    assert {item["body"] for item in records.values()} == {a.body}
+
+
+@pytest.mark.asyncio
+async def test_worker_retries_technical_failure_and_only_commits_with_the_claim():
+    from mira.core.finding_work import process_claim, queue_records
+
+    key, candidate = next(iter(queue_records([draft()]).items()))
+    store = MagicMock()
+    claim = {
+        "manifest_id": "abc",
+        "job_id": 1,
+        "candidate_key": key,
+        "claim_token": "lease",
+        "attempt": 1,
+        "context": {},
+        "candidate": candidate,
+    }
+    verify = AsyncMock(side_effect=TimeoutError())
+    await process_claim(store, claim, verify)
+    store.finish_finding_verification.assert_not_called()
+    args, kwargs = store.retry_finding_verification.call_args
+    assert args[:3] == ("abc", key, "lease") and kwargs["delay"] > 0
+    verify.side_effect = None
+    verify.return_value = {
+        "disposition": "confirmed",
+        "sources": [{"path": "src/orders.py", "line": 2}],
+    }
+    await process_claim(store, claim, verify)
+    assert store.finish_finding_verification.call_args.args[:3] == ("abc", key, "lease")
+    assert store.finish_finding_verification.call_args.args[3]["disposition"] == "confirmed"
+
+
+@pytest.mark.asyncio
+async def test_lost_claim_cancels_inference_without_overwriting_another_worker():
+    from mira.core.finding_work import process_claim
+
+    store = MagicMock()
+    store.renew_finding_claim.return_value = False
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def verify():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    claim = {"manifest_id": "abc", "candidate_key": "x", "claim_token": "lease", "attempt": 1}
+    await asyncio.wait_for(process_claim(store, claim, verify, heartbeat=0.005), timeout=1)
+    assert started.is_set() and cancelled.is_set()
+    store.finish_finding_verification.assert_not_called()
+    store.retry_finding_verification.assert_not_called()
+
+
+def test_source_scope_keeps_handwritten_code_inside_generated_and_hidden_tools():
+    from mira.core.pinned_finding_tree import readable_path
+    from mira.core.review_snapshot import ReviewSnapshot
+
+    policy = ReviewSnapshot("", (), (("db/snapshots/*_snapshot.json", "Generated snapshot"),), "")
+    for path in (
+        "src/secrets/rotation.ts",
+        ".tools/build/check.py",
+        "src/generated/adapters/registry.ts",
+        "docs/.vitepress/config.ts",
+        ".github/workflows/review.yml",
+    ):
+        assert readable_path(path, [], policy), path
+    for path in (
+        ".env.production",
+        "fixtures/.npmrc",
+        "secret.p12",
+        "db/snapshots/0003_snapshot.json",
+        ".git/HEAD",
+        ".ssh/config",
+        ".aws/credentials",
+        ".docker/config.json",
+    ):
+        assert not readable_path(path, [], policy), path
+
+
+@pytest.mark.asyncio
+async def test_saved_inventory_and_all_166_candidates_resume_as_one_group(tmp_path, monkeypatch):
+    from mira.ai.store import AIStore
+    from mira.core.coverage_report import save_coverage_manifest
+    from mira.core.finding_work import queue_records
+    from mira.dashboard.db import AppDatabase
+
+    store = AIStore(AppDatabase(str(tmp_path / "mira.sqlite")))
+    monkeypatch.setattr("mira.ai.api.get_store", lambda _: store)
+    report = {
+        "id": "old",
+        "job_id": 17,
+        "repository": "example/shop",
+        "pr_number": 4,
+        "base_sha": "a" * 40,
+        "head_sha": "b" * 40,
+        "created_at": 1.0,
+        "policy_digest": "policy",
+        "url": "https://example.test/coverage/old",
+        "finding_verification": {},
+        "counts": {"reviewed": 665},
+    }
+    context = {
+        **{k: report[k] for k in ("job_id", "repository", "pr_number", "base_sha", "head_sha")},
+        "scope": {},
+        "baseline": {},
+    }
+    records = queue_records([draft(line=n + 1) for n in range(166)])
+    first = await save_coverage_manifest(
+        dict(report), candidates=records, verification_context=context
+    )
+    again = await save_coverage_manifest(
+        dict(report, id="another"), candidates=records, verification_context=context
+    )
+    assert first["id"] == again["id"] and first["url"].endswith(first["id"])
+    detail = store.finding_verification_detail(first["id"])
+    assert len(detail["items"]) == 166 and detail["counts"]["queued"] == 166
+    changed = await save_coverage_manifest(
+        dict(report),
+        candidates=queue_records([draft(title="New claim")]),
+        verification_context=context,
+    )
+    assert changed["id"] != first["id"]
+
+
+def test_file_level_human_reply_keeps_verified_source_anchor_for_learning():
+    from mira.analysis.thread_learning import _anchor
+
+    sha = "a" * 40
+    parent = {
+        "id": 666,
+        "path": "src/orders.py",
+        "subject_type": "file",
+        "original_line": None,
+        "original_commit_id": sha,
+        "body": f"Check this line.\n<!-- mira-finding-anchor:{sha}:23 -->",
+    }
+    reply = {"id": 333, "commit_id": sha, "body": "The unique constraint is here."}
+    anchor = _anchor(parent, reply)
+    assert anchor.sha == sha and anchor.line == 23
+    assert _anchor({**parent, "body": parent["body"].replace(sha, "b" * 40)}, reply).line == 0
+
+
+@pytest.mark.asyncio
+async def test_inventory_can_be_saved_before_related_repo_access_is_rechecked(monkeypatch):
+    from types import SimpleNamespace
+
+    from mira.config import MiraConfig
+    from mira.core.finding_work import finding_context
+    from mira.models import PRInfo
+
+    pr = PRInfo(
+        "Review",
+        "",
+        "main",
+        "feature",
+        "https://github.com/team/library/pull/1",
+        1,
+        "team",
+        "library",
+        head_sha="a" * 40,
+        base_sha="b" * 40,
+    )
+    config = MiraConfig()
+    config.review.related_contracts = {
+        "team/library": SimpleNamespace(package="lib", consumers={"team/consumer": []})
+    }
+    manifest = {
+        "job_id": 1,
+        "repository": "team/library",
+        "related_context": [{"kind": "pending", "repository": "team/consumer", "sha": ""}],
+    }
+
+    def unavailable(*args):
+        raise RuntimeError("Relationship index offline")
+
+    monkeypatch.setattr("mira.core.finding_work.allowed_consumers", unavailable)
+    context = await finding_context(
+        pr,
+        manifest,
+        config,
+        installation_id=2,
+        exclusions=(),
+        baseline={},
+        trial_arm="v3",
+        bot_name="mira",
+    )
+    assert (
+        context["scope"]["related"] == [] and context["scope"]["missing_consumer_evidence"] is True
+    )
+
+
+def test_reaudit_transfers_narrative_only_between_authenticated_versions_of_same_pair():
+    from mira.core.finding_work import preserve_verified_narrative
+    from mira.core.review_reports import audit_comment_marker
+
+    sha, base = "a" * 40, "b" * 40
+    marker = audit_comment_marker(sha, base)
+    section = "\n<!-- mira-narrative:start -->\n{}\n<!-- mira-narrative:end -->\n"
+    old = (
+        marker
+        + section.format("The new checkout keeps the reservation for retries.")
+        + "old record"
+    )
+    new = marker + section.format("Queued summary.") + "new record"
+    copied = preserve_verified_narrative(old, new, sha, base)
+    assert (
+        "keeps the reservation" in copied and "new record" in copied and "old record" not in copied
+    )
+    assert preserve_verified_narrative(old, new, "e" * 40, base) is None
+
+
+def test_running_narrative_is_rebound_without_losing_saved_sections(tmp_path):
+    from mira.ai.store import AIStore
+    from mira.core.finding_work import rebind_narrative
+    from mira.dashboard.db import AppDatabase
+    from mira.models import PRInfo
+
+    store = AIStore(AppDatabase(str(tmp_path / "mira.sqlite")))
+    pr = PRInfo(
+        "Title",
+        "",
+        "main",
+        "feature",
+        "https://github.com/org/store/pull/4",
+        4,
+        "org",
+        "store",
+        head_sha="a" * 40,
+        base_sha="b" * 40,
+    )
+    report = {
+        "pr": asdict(pr),
+        "comment_id": 9,
+        "coverage_manifest_id": "old",
+        "technical_duration_ms": 111,
+        "flows": [],
+        "summary": "Already written.",
+        "summary_status": "completed",
+    }
+    store.enqueue_review_report(15, report)
+    job, attempt, claim = store.claim_review_report()
+    assert not rebind_narrative(store, 15, pr, 8123, "different")
+    assert rebind_narrative(store, 15, pr, 9, "next")
+    assert not store.update_review_report(job, attempt, claim, status="completed")
+    _, _, resumed = store.claim_review_report()
+    assert resumed["coverage_manifest_id"] == "next" and resumed["summary"] == report["summary"]
+
+
+def test_recovered_candidate_keeps_its_own_missing_source_request():
+    from mira.core.finding_recovery import recovery_records
+    from mira.core.passes import pending_finding_verdict
+
+    a, b = draft(), draft(title="Second problem")
+    first = {
+        **pending_finding_verdict(a, "Which retry guard is used by the consumer?"),
+        "lookup_status": "partial",
+    }
+    second = pending_finding_verdict(b, "Finding verification did not finish.")
+    record = recovery_records([first, second], [asdict(a), asdict(b)], [])
+    by_title = {item["title"]: item for item in record.values()}
+    assert "retry guard" in by_title[a.title]["evidence_request"]
+    assert not by_title[b.title].get("evidence_request")

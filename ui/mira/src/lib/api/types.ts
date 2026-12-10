@@ -14,7 +14,20 @@ export interface RepoListItem {
   last_indexed: string | null
 }
 
+export type FindingQueueStatus = "queued" | "running" | "confirmed" | "rejected" | "inconclusive"
+
+export interface FindingQueue {
+  counts: Record<FindingQueueStatus, number>
+  retrying: number
+  generation: number
+  published_generation: number
+  publication_error?: string
+  has_github_target?: boolean
+  threads_pending?: number
+}
+
 export interface ReviewJobModel {
+  finding_queue?: FindingQueue | null
   id: number
   platform: string
   owner: string
@@ -174,6 +187,7 @@ export interface VulnerabilitySummary {
 }
 
 export interface ThreadLearningEvidence {
+  surface?: "issue_comment"
   context_status?: string
   context_sources?: { path: string; line: number; sha: string; kind: string }[]
   verdict?: "correct" | "incorrect" | "inconclusive"
@@ -207,6 +221,7 @@ export interface ThreadLearningEvidence {
 }
 
 export interface ThreadFeedbackJob {
+  surface?: "issue_comment"
   owner: string
   repo: string
   pr_number: number

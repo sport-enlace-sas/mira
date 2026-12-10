@@ -2337,7 +2337,12 @@ class AppDatabase:
             with self._pg_cursor() as cur:
                 cur.execute(sql.replace("?", "%s"), (limit,))
                 rows = cur.fetchall()
-        return [dict(zip(fields, row, strict=True)) for row in rows]
+        jobs = [dict(zip(fields, row, strict=True)) for row in rows]
+        for job in jobs:
+            if job["reply_comment_id"] < 0:
+                job["surface"] = "issue_comment"
+                job["reply_comment_id"] = -job["reply_comment_id"]
+        return jobs
 
     def cancel_review_job(self, job_id: int, *, reason: str = "cancelled_by_user") -> bool:
         return bool(

@@ -216,7 +216,7 @@ export function LearnedRulesPage() {
       const evidence = rule.evidence
       if (rule.source_signal !== "thread_assessment" || !evidence?.verdict ||
           !evidence.finding_comment_id) continue
-      const key = `${rule.owner}/${rule.repo}#${evidence.finding_comment_id}`
+      const key = `${rule.owner}/${rule.repo}#${evidence.surface ?? "review_comment"}/${evidence.finding_comment_id}`
       if (!seen.has(key)) seen.set(key, evidence.verdict)
     }
     const counts = { correct: 0, incorrect: 0, inconclusive: 0 }
@@ -418,9 +418,9 @@ export function LearnedRulesPage() {
               <summary className="cursor-pointer font-medium">Recent thread assessments</summary>
               <ul className="mt-3 max-h-64 space-y-2 overflow-y-auto">
                 {feedbackJobs.map((job) => (
-                  <li key={`${job.owner}/${job.repo}/${job.reply_comment_id}`} className="flex flex-wrap items-center gap-2">
+                  <li key={`${job.owner}/${job.repo}/${job.surface ?? "review_comment"}/${job.reply_comment_id}`} className="flex flex-wrap items-center gap-2">
                     <a className="underline" target="_blank" rel="noreferrer"
-                      href={`https://github.com/${job.owner}/${job.repo}/pull/${job.pr_number}#discussion_r${job.reply_comment_id}`}>
+                      href={`https://github.com/${job.owner}/${job.repo}/pull/${job.pr_number}#${job.surface === "issue_comment" ? "issuecomment-" : "discussion_r"}${job.reply_comment_id}`}>
                       {job.owner}/{job.repo} #{job.pr_number}
                     </a>
                     <Badge variant={job.status === "failed" ? "destructive" : "outline"}>{FEEDBACK_JOB_LABEL[job.status]}</Badge>

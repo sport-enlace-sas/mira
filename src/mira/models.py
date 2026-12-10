@@ -572,6 +572,7 @@ class ReviewResult:
     # Draft findings self-critique graded "plausible" but did not post. Shown
     # in the walkthrough only with review.show_unverified_findings.
     unverified_findings: list[ReviewComment] = field(default_factory=list)
+    verification_candidates: list[ReviewComment] = field(default_factory=list)
 
     @property
     def all_chunks_failed(self) -> bool:

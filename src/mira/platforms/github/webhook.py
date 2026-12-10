@@ -606,6 +606,13 @@ async def dispatch_github_event(
         names = mention_names(bot_name, await app_auth.get_bot_identity())
         if "pull_request" in payload.get("issue", {}) and has_mention(comment_body, names):
             cmd_word = command_after_mention(comment_body, names)
+            if cmd_word == "finding":
+                from mira.analysis.thread_learning import enqueue_issue_finding_feedback
+
+                queued = await asyncio.to_thread(
+                    enqueue_issue_finding_feedback, payload, _get_app_db(), names
+                )
+                return "processing" if queued else "ignored"
             if cmd_word in _PAUSE_KEYWORDS | _RESUME_KEYWORDS:
                 background_tasks.add_task(
                     handle_pause_resume, payload, app_auth, bot_name, cmd_word

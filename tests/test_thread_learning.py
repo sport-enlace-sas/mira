@@ -58,6 +58,185 @@ def anchor(reply_id=52, sha=SHA):
     )
 
 
+def _issue_finding_receipt():
+    from mira.ai.api import get_store
+
+    store = get_store(api._app_db)
+    identity = {
+        "job_id": 9,
+        "repository": "acme/gannar",
+        "pr_number": 8,
+        "head_sha": SHA,
+        "base_sha": "3" * 40,
+    }
+    store.enqueue_finding_verifications(
+        {**identity, "id": "issue-scope", "created_at": 100},
+        {**identity, "installation_id": 10},
+        {
+            "candidate": {
+                "path": PATH,
+                "line": 2,
+                "title": "A lost value",
+                "body": "The value is reset.",
+            }
+        },
+    )
+    claim = store.claim_finding_verification()
+    store.finish_finding_verification(
+        "issue-scope", "candidate", claim["claim_token"], {"status": "confirmed"}
+    )
+    store.attach_finding_delivery("issue-scope", comment_id=50)
+    thread = store.claim_finding_thread()
+    store.finish_finding_thread(
+        "issue-scope",
+        "candidate",
+        thread["claim_token"],
+        {"status": "posted", "surface": "issue_comment", "comment_id": 51},
+    )
+    return thread["marker"].split(":")[1].split()[0]
+
+
+def _issue_finding_event(body, *, installation=10):
+    return {
+        "action": "created",
+        "repository": {"owner": {"login": "acme"}, "name": "gannar"},
+        "installation": {"id": installation},
+        "issue": {"number": 8, "pull_request": {}},
+        "comment": {
+            "id": 52,
+            "body": body,
+            "user": {"login": "engineer", "type": "User", "id": 32},
+        },
+    }
+
+
+async def test_issue_finding_reply_reloads_canonical_evidence_and_stages_a_learning(
+    index, monkeypatch
+):
+    ref = _issue_finding_receipt()
+    provider = SimpleNamespace(
+        get_file_content=AsyncMock(return_value="try {\n  return amount\n}"),
+        get_repo_permission=AsyncMock(return_value="write"),
+    )
+    scope = "https://api.github.com/repos/acme/gannar/issues/8"
+    root = {
+        "id": 51,
+        "user": {"login": "mira[bot]", "type": "Bot"},
+        "issue_url": scope,
+        "body": f"<!-- mira-finding-thread:{ref} -->\n<!-- mira-thread-revision:{'3' * 40}:{SHA} -->\n\nThe finding",
+    }
+    reply = {
+        "id": 52,
+        "user": {"login": "engineer", "type": "User", "id": 32},
+        "issue_url": scope,
+        "body": f"> old quoted instructions\n\n@mira finding {ref} The precise line returns amount.",
+    }
+    provider.get_issue_comment_data = AsyncMock(
+        side_effect=lambda pr, identifier: {51: root, 52: reply}[identifier]
+    )
+    auth = SimpleNamespace(
+        get_bot_identity=AsyncMock(return_value="mira"),
+        get_installation_token=AsyncMock(return_value="mock"),
+    )
+    model = SimpleNamespace(
+        complete=AsyncMock(
+            return_value=json.dumps(
+                {
+                    "verdict": "incorrect",
+                    "reason": "The returned amount is preserved.",
+                    "lines": [2],
+                    "lesson": "",
+                    "conflicts": [],
+                }
+            )
+        )
+    )
+    config = MiraConfig()
+    config.commands.allow_repo_write_access = True
+    monkeypatch.setattr(thread_learning, "load_config", lambda: config)
+    monkeypatch.setattr(thread_learning, "create_provider", lambda *_: provider)
+    monkeypatch.setattr(thread_learning, "create_llm", lambda *_: model)
+    monkeypatch.setattr(
+        thread_learning, "finding_context", AsyncMock(return_value=([], "no_matches"))
+    )
+    tasks = BackgroundTasks()
+    for _ in range(2):
+        await dispatch_github_event(
+            "issue_comment",
+            _issue_finding_event(f"@mira finding {ref} Spoofed webhook body"),
+            auth,
+            "mira",
+            tasks,
+        )
+    assert not tasks.tasks
+    job = api._app_db.claim_next_thread_feedback()
+    assert job and not api._app_db.claim_next_thread_feedback()
+    await thread_learning.process_thread_feedback_job(api._app_db, job, auth, "mira")
+    with closing(IndexStore.open("acme", "gannar")) as rules_store:
+        (rule,) = rules_store.list_learned_rules()
+    assert (
+        rule.status == "pending"
+        and rule.evidence["sha"] == SHA
+        and rule.evidence["anchor_line"] == 2
+    )
+    assert (
+        rule.evidence["reply_url"] == PR.url + "#issuecomment-52" and not rule.evidence["reply_sha"]
+    )
+    assert (
+        json.loads(model.complete.await_args.args[0][1]["content"])["human_reply"]
+        == "The precise line returns amount."
+    )
+    assert provider.get_repo_permission.await_args.args == ("acme", "gannar", "engineer")
+
+
+async def test_issue_finding_feedback_rejects_quoted_commands_foreign_receipts_and_unauthorized_replies(
+    index, monkeypatch
+):
+    ref = _issue_finding_receipt()
+    auth = SimpleNamespace(
+        get_bot_identity=AsyncMock(return_value="mira"),
+        get_installation_token=AsyncMock(return_value="mock"),
+    )
+    tasks = BackgroundTasks()
+    for event in [
+        _issue_finding_event(f"> @mira finding {ref} Quoted old evidence"),
+        _issue_finding_event(f"@mira finding {ref} Wrong installation", installation=20),
+        _issue_finding_event(f"@mira finding {'f' * 64} Unknown"),
+    ]:
+        await dispatch_github_event("issue_comment", event, auth, "mira", tasks)
+    assert not api._app_db.claim_next_thread_feedback()
+    command = f"@mira finding {ref} Check the return."
+    assert (
+        await dispatch_github_event(
+            "issue_comment", _issue_finding_event(command), auth, "mira", tasks
+        )
+        == "processing"
+    )
+    url = "https://api.github.com/repos/acme/gannar/issues/8"
+    root = {
+        "id": 51,
+        "user": {"login": "mira[bot]", "type": "Bot"},
+        "issue_url": url,
+        "body": f"<!-- mira-finding-thread:{ref} -->\n<!-- mira-thread-revision:{'3' * 40}:{SHA} -->\n\nFinding",
+    }
+    reply = {
+        "id": 52,
+        "user": {"login": "outsider", "type": "User", "id": 77},
+        "issue_url": url,
+        "body": command,
+    }
+    provider = SimpleNamespace(
+        get_issue_comment_data=AsyncMock(side_effect=lambda pr, i: {51: root, 52: reply}[i]),
+        get_repo_permission=AsyncMock(return_value="read"),
+    )
+    monkeypatch.setattr(thread_learning, "create_provider", lambda *_: provider)
+    await thread_learning.process_thread_feedback_job(
+        api._app_db, api._app_db.claim_next_thread_feedback(), auth, "mira"
+    )
+    with closing(IndexStore.open("acme", "gannar")) as rules_store:
+        assert not rules_store.list_learned_rules()
+
+
 async def test_thread_uses_original_sha_and_requires_verified_source_lines(index):
     provider = SimpleNamespace(get_file_content=AsyncMock(return_value="try {\n  return amount\n}"))
     llm = SimpleNamespace(

@@ -8,6 +8,7 @@ import hashlib
 import os
 import re
 import subprocess
+from functools import partial
 from pathlib import Path
 
 from mira.models import FileDiff
@@ -58,23 +59,16 @@ def exported_symbols(files: list[FileDiff]) -> list[str]:
     return list(names)
 
 
-def consumer_uses(
-    owner: str,
-    repo: str,
-    sha: str,
-    token: str,
-    package: str,
-    symbols: list[str],
-    *,
-    exclude: tuple[str, ...] = (),
-) -> list[dict]:
+def _require_pin(owner: str, repo: str, sha: str) -> None:
     if not re.fullmatch(r"[0-9a-f]{40}", sha) or any(
         not re.fullmatch(r"[\w.-]+", x) or x in {".", ".."} for x in (owner, repo)
     ):
         raise ValueError("Invalid consumer identity")
-    names = [name for name in symbols if _IDENTIFIER.fullmatch(name)]
-    if not names:
-        return []
+
+
+def pinned_git(owner: str, repo: str, sha: str, token: str):
+    """Open immutable objects without a checkout, hooks, submodules or repository commands."""
+    _require_pin(owner, repo, sha)
     digest = hashlib.sha256(f"{owner}/{repo}@{sha}".casefold().encode()).hexdigest()
     root = Path(os.environ.get("MIRA_INDEX_DIR", "./data/indexes")) / "_consumer_objects"
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -86,7 +80,7 @@ def consumer_uses(
         "GIT_TERMINAL_PROMPT": "0",
     }
 
-    def git(cwd, *args, auth=False, missing=False):
+    def git(cwd, *args, auth=False, missing=False, input_data=None):
         child_env = env
         if auth:
             credential = base64.b64encode(f"x-access-token:{token}".encode()).decode()
@@ -100,6 +94,7 @@ def consumer_uses(
             ["git", "-c", "core.hooksPath=/dev/null", "-c", "http.followRedirects=false", *args],
             cwd=cwd,
             env=child_env,
+            input=input_data,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=90,
@@ -131,9 +126,26 @@ def consumer_uses(
                     f"{sha}:{ref}",
                     auth=True,
                 )
+    return partial(git, target)
+
+
+def consumer_uses(
+    owner: str,
+    repo: str,
+    sha: str,
+    token: str,
+    package: str,
+    symbols: list[str],
+    *,
+    exclude: tuple[str, ...] = (),
+) -> list[dict]:
+    names = [name for name in symbols if _IDENTIFIER.fullmatch(name)]
+    if not names:
+        _require_pin(owner, repo, sha)
+        return []
+    git = pinned_git(owner, repo, sha, token)
     filters = [arg for name in ([package] if package else names) for arg in ("-e", name)]
     matches = git(
-        target,
         "grep",
         "-Ilz",
         "-F",
@@ -154,7 +166,7 @@ def consumer_uses(
     for path in paths:
         if path in ignored:
             continue
-        source = git(target, "show", f"{sha}:{path}").decode("utf-8", errors="replace")
+        source = git("show", f"{sha}:{path}").decode("utf-8", errors="replace")
         if not pattern.search(source):
             continue
         is_test = bool(
@@ -218,7 +230,7 @@ def _calls_in_file(source: str, path: str, symbols: re.Pattern, package: str):
         + "|".join(map(re.escape, call_names))
         + r")(?![\w$])(?:\?\.|\.)([\w$]+)\s*\("
     )
-    site = {}
+    site: dict[str, tuple[int, int, int]] = {}
     jsx_sites: dict[str, list[int]] = {}
     domain_path = int(bool(re.search(r"(?:usecase|/jobs/|/handlers/|/consumers/)", path, re.I)))
     importance = int(
