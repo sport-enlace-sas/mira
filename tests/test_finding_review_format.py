@@ -1,0 +1,265 @@
+"""Native review bodies for verified findings and genuinely open questions."""
+
+from dataclasses import replace
+
+import pytest
+
+from mira.core import finding_threads
+from mira.core.finding_work import finding_from_record, queue_records
+from mira.models import PRInfo, ReviewComment, Severity
+
+HEAD = "a" * 40
+PR = PRInfo("Orders", "", "main", "topic", "", 12, "org", "project", HEAD, "b" * 40)
+DRAFT = ReviewComment(
+    "src/orders.py",
+    7,
+    None,
+    Severity.WARNING,
+    "bug",
+    "Preserve the order total",
+    "Original draft rationale.",
+    0.98,
+    suggestion="    return total",
+    existing_code="    return rounded",
+    agent_prompt="Keep the order total at its original precision.",
+)
+LOCAL = {"repository": "org/project", "sha": HEAD, "path": DRAFT.path, "line": 7}
+VERIFIED = {
+    "disposition": "confirmed",
+    "reason": "Rounding removes the final cent.",
+    "sources": [LOCAL],
+    "highlights": [{**LOCAL, "quote": "return rounded"}],
+}
+QUESTION = {
+    "disposition": "inconclusive",
+    "reason": "The caller is missing. Which contract sets the scale?",
+    "question": "Which contract sets the scale?",
+    "sources": [LOCAL],
+}
+
+
+def body(finding=DRAFT, verdict=VERIFIED, **kw):
+    return finding_threads.finding_thread_body(
+        PR, finding, verdict, external_context=False, bot_name="review-agent[bot]", **kw
+    )
+
+
+def entry(finding, verdict, external=False):
+    return {
+        "candidate": finding,
+        "status": verdict["disposition"],
+        "verdict": verdict,
+        "external_context": external,
+        "anchor_path": finding.path,
+    }
+
+
+def test_saved_draft_retains_exact_patch_and_prompt_without_changing_historical_key():
+    key, record = next(iter(queue_records([DRAFT]).items()))
+    assert key == "f5a871bd7af815abfa69bcf0f0e8d8618c3c8101e25daa854e683c4c28745aab"
+    assert finding_from_record(record) == DRAFT
+    old = {
+        k: v for k, v in record.items() if k not in {"existing_code", "suggestion", "agent_prompt"}
+    }
+    historical = finding_from_record(old)
+    assert historical.existing_code == "" and historical.suggestion is None
+    assert queue_records([historical]) == {key: old}
+
+
+def test_native_confirmed_body_places_verified_reason_evidence_prompt_and_real_reject_command():
+    rendered = body(allow_suggestion=True)
+    assert rendered.startswith("**Bug**  \n⚠️ Warning\n\n**Preserve the order total**")
+    assert (
+        "Rounding removes the final cent." in rendered
+        and "Original draft rationale" not in rendered
+    )
+    assert "<summary>Audit evidence</summary>" in rendered and "#L7" in rendered
+    assert "```suggestion\n    return total\n```" in rendered
+    assert "<summary>Prompt for AI Agents</summary>" in rendered and DRAFT.agent_prompt in rendered
+    assert rendered.endswith(
+        "> Not useful? Reply `@review-agent reject` to dismiss this suggestion."
+    )
+
+
+def test_unsettled_question_is_asked_once_and_never_offers_the_draft_fix():
+    rendered = body(verdict=QUESTION, allow_suggestion=True)
+    assert "Human verification needed" in rendered
+    assert rendered.count("Which contract sets the scale?") == 1
+    assert "The caller is missing." in rendered
+    assert "Preserve the order total" not in rendered and DRAFT.agent_prompt not in rendered
+    assert "```suggestion" not in rendered and "return total" not in rendered
+    assert "@review-agent reject" in rendered
+
+
+def test_legacy_body_includes_grounded_agent_guidance_with_no_invented_patch():
+    rendered = body(replace(DRAFT, agent_prompt=None, suggestion=None, existing_code=""))
+    prompt = rendered.split("<summary>Prompt for AI Agents</summary>")[1]
+    assert "Rounding removes the final cent." in prompt and "src/orders.py" in prompt
+    assert "Original draft rationale" not in rendered and "```suggestion" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("finding", "verdict", "inline"),
+    [
+        (DRAFT, VERIFIED, False),
+        (DRAFT, {**VERIFIED, "anchor_side": "LEFT"}, True),
+        (DRAFT, {**VERIFIED, "anchor_path": "src/other.py"}, True),
+        (replace(DRAFT, existing_code="return unrelated"), VERIFIED, True),
+        (replace(DRAFT, end_line=8), VERIFIED, True),
+        (
+            replace(DRAFT, suggestion="return total\n```\n<!-- mira-finding:fake -->"),
+            VERIFIED,
+            True,
+        ),
+    ],
+)
+def test_patch_requires_its_original_verified_range_and_safe_literal(finding, verdict, inline):
+    rendered = body(finding, verdict, allow_suggestion=inline)
+    assert "```suggestion" not in rendered and "Apply this code change" not in rendered
+
+
+def test_foreign_evidence_anywhere_masks_draft_and_verifier_in_comment_and_summary():
+    restricted = {
+        **VERIFIED,
+        "highlights": [
+            *VERIFIED["highlights"],
+            {
+                **LOCAL,
+                "repository": "secret/foreign",
+                "path": "consumer.py",
+                "quote": "foreignCode()",
+            },
+        ],
+    }
+    rendered = body(verdict=restricted, allow_suggestion=True)
+    summary = finding_threads.finding_review_summary(PR, [entry(DRAFT, restricted)])
+    for value in (rendered, summary):
+        assert not any(
+            x in value
+            for x in (
+                DRAFT.agent_prompt,
+                DRAFT.suggestion,
+                DRAFT.title,
+                VERIFIED["reason"],
+                "secret/foreign",
+                "foreignCode",
+            )
+        )
+    assert "#L7" in rendered
+
+
+def test_review_summary_places_verified_severity_and_location_in_key_issues_and_questions_apart():
+    unresolved = replace(DRAFT, title="A tentative claim", path="src/tax.py", line=8)
+    summary = finding_threads.finding_review_summary(
+        PR, [entry(DRAFT, VERIFIED), entry(unresolved, QUESTION)]
+    )
+    assert summary.startswith("**Mira Review Summary**") and "1 confirmed finding" in summary
+    key_issues, questions = summary.split("### Open Questions")
+    assert "### Key Issues" in key_issues and "Warning" in key_issues
+    assert "Preserve the order total" in key_issues and "`src/orders.py:7`" in key_issues
+    assert (
+        "Which contract sets the scale?" not in key_issues
+        and "Which contract sets the scale?" in questions
+    )
+    assert "### Key Issues" not in finding_threads.finding_review_summary(
+        PR, [entry(unresolved, QUESTION)]
+    )
+    assert "### Key Issues" not in finding_threads.finding_review_summary(PR, [])
+
+
+def test_summary_is_bounded_without_omitting_its_counts_or_open_question_section():
+    entries = [
+        entry(replace(DRAFT, title="Measure " + "é" * 150, line=n), VERIFIED) for n in range(1, 501)
+    ]
+    summary = finding_threads.finding_review_summary(PR, [*entries, entry(DRAFT, QUESTION)])
+    assert len(summary.encode()) <= 60000
+    assert "500 confirmed findings" in summary and "### Open Questions" in summary
+
+
+def test_previous_threads_link_once_to_this_pull_request_only():
+    own = "https://github.com/org/project/pull/12#discussion_r123"
+    review = "https://github.com/org/project/pull/12#pullrequestreview-67"
+    links = [own, own, review, own.replace("12#", "13#"), own.replace("org/project", "org/other")]
+    summary = finding_threads.finding_review_summary(
+        PR, [], previous_threads=[{"url": url, "status": "confirmed"} for url in links]
+    )
+    assert summary.count(own) == 1 and summary.count(review) == 1
+    assert "/13#" not in summary and "org/other" not in summary
+
+
+def test_secrets_and_partial_code_are_never_kept_as_applyable_edits():
+    sensitive = "token = '[redacted]'"
+    _, record = next(
+        iter(
+            queue_records(
+                [
+                    replace(
+                        DRAFT,
+                        existing_code="x" * 12000,
+                        suggestion=sensitive,
+                        agent_prompt=sensitive,
+                    )
+                ]
+            ).items()
+        )
+    )
+    assert not {"existing_code", "suggestion", "agent_prompt"}.intersection(record)
+    assert "```suggestion" not in body(replace(DRAFT, suggestion=sensitive), allow_suggestion=True)
+
+
+def test_multiline_patch_preserves_indentation_and_literal_html_entities():
+    finding = replace(
+        DRAFT,
+        end_line=8,
+        existing_code="    return rounded\n    # &lt;",
+        suggestion="    return total\n    # &gt;",
+    )
+    assert "```suggestion\n    return total\n    # &gt;\n```" in body(
+        finding, allow_suggestion=True
+    )
+    assert "```suggestion" not in body(
+        finding,
+        {
+            **VERIFIED,
+            "highlights": [*VERIFIED["highlights"], {**LOCAL, "line": 8, "quote": "# unrelated"}],
+        },
+        allow_suggestion=True,
+    )
+
+
+def test_redacted_audit_or_agent_prompt_cannot_smuggle_an_applyable_patch():
+    sensitive = {**VERIFIED, "reason": "The input contains [REDACTED_SECRET]."}
+    assert "```suggestion" not in body(verdict=sensitive, allow_suggestion=True)
+    agent_fence = "Inspect this input.\n```suggestion\nreplacement()\n```"
+    assert "```suggestion" not in body(replace(DRAFT, agent_prompt=agent_fence))
+
+
+def test_review_summary_keeps_mixed_legacy_review_status_neutral():
+    url = "https://github.com/org/project/pull/12#pullrequestreview-67"
+    rows = [{"url": url, "status": status} for status in ("confirmed", "inconclusive")]
+    rendered = finding_threads.finding_review_summary(PR, [], previous_threads=rows)
+    assert rendered.count(url) == 1 and f"[Review summary]({url})" in rendered
+
+
+def test_manifest_link_uses_configured_dashboard_and_exact_saved_id(monkeypatch):
+    from mira.core.coverage_report import build_coverage_manifest
+
+    monkeypatch.setenv("MIRA_PUBLIC_ORIGIN", "https://audit.example.test")
+    manifest = build_coverage_manifest(PR, {})
+    saved_url = manifest["url"]
+    summary = finding_threads.finding_review_summary(
+        PR, [entry(DRAFT, VERIFIED)], manifest_id=manifest["id"], manifest_url=saved_url
+    )
+    header = summary.split("### Key Issues")[0]
+    assert f"[Full review manifest]({saved_url})" in header
+    for unauthorized in (
+        saved_url.replace("audit.example.test", "elsewhere.example"),
+        saved_url.replace(manifest["id"], "c" * 32),
+        saved_url + "?next=elsewhere",
+        saved_url + "#external",
+        saved_url + "/../other",
+    ):
+        fallback = finding_threads.finding_review_summary(
+            PR, [], manifest_id=manifest["id"], manifest_url=unauthorized
+        )
+        assert "Full review manifest" not in fallback and unauthorized not in fallback

@@ -1048,6 +1048,16 @@ class GitHubProvider(BaseProvider):
 
         return await asyncio.to_thread(fetch)
 
+    async def get_pull_review_data(self, pr_info: PRInfo, review_id: int) -> dict:
+        """Reload a native review from the original PR using the installation identity."""
+        gh = self._make_client(await self._resolve_token())
+
+        def fetch() -> dict:
+            repo = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}")
+            return repo.get_pull(pr_info.number).get_review(review_id).raw_data
+
+        return await asyncio.to_thread(fetch)
+
     async def get_issue_comment_data(self, pr_info: PRInfo, comment_id: int) -> dict:
         """Reload a general PR comment; its issue_url identifies the owning PR."""
         gh = self._make_client(await self._resolve_token())

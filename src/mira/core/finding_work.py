@@ -6,12 +6,14 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import time
 from dataclasses import asdict
 from functools import partial
 
 from mira.config import load_config
 from mira.core.passes import _verdict_text
+from mira.core.pinned_finding_tree import redact_evidence
 from mira.models import PRInfo, ReviewComment, Severity
 
 logger = logging.getLogger(__name__)
@@ -19,9 +21,25 @@ logger = logging.getLogger(__name__)
 _LEASE_SECONDS = 150
 
 
-def queue_records(drafts: list[ReviewComment]) -> dict[str, dict]:
-    from mira.core.pinned_finding_tree import redact_evidence
+def safe_finding_literal(value: object, limit: int = 4096) -> str | None:
+    """Preserve an optional draft verbatim or omit it entirely."""
+    if not isinstance(value, str) or not value.strip() or len(value) > limit:
+        return None
+    if (
+        any(not ch.isprintable() and ch not in "\n\t" for ch in value)
+        or len(value.encode()) > limit
+        or re.search(
+            r"\[redacted(?:[ _:][^\]]*)?\]|</?details\b|<!--\s*mira[-:]|^[ \t]*(?:`{3,}|~{3,})suggestion\b",
+            value,
+            re.I | re.M,
+        )
+        or redact_evidence(value) != value
+    ):
+        return None
+    return value
 
+
+def queue_records(drafts: list[ReviewComment]) -> dict[str, dict]:
     records = {}
     for draft in drafts:
         record = {
@@ -37,6 +55,13 @@ def queue_records(drafts: list[ReviewComment]) -> dict[str, dict]:
         }
         identity = json.dumps(record, sort_keys=True, ensure_ascii=False).encode()
         key = hashlib.sha256(identity).hexdigest()
+        # Delivery metadata is outside the identity used by existing queues and receipts.
+        if suggestion := safe_finding_literal(draft.suggestion):
+            record["suggestion"] = suggestion
+            if original := safe_finding_literal(draft.existing_code):
+                record["existing_code"] = original
+        if prompt := safe_finding_literal(draft.agent_prompt):
+            record["agent_prompt"] = prompt
         records[key] = record
     return records
 
@@ -52,6 +77,9 @@ def finding_from_record(record: dict) -> ReviewComment:
         title=record["title"],
         body=record["body"],
         confidence=record["confidence"],
+        suggestion=safe_finding_literal(record.get("suggestion")),
+        existing_code=safe_finding_literal(record.get("existing_code")) or "",
+        agent_prompt=safe_finding_literal(record.get("agent_prompt")),
         source_pass=record.get("source_pass", "main"),
     )
 
