@@ -255,6 +255,7 @@ def bounded_sources(refs: list[RelatedContext], budget: int = 4000) -> list[Rela
     """Share line ranges and location overhead when evidence comes from one file."""
     grouped: dict[tuple, dict[int, str]] = {}
     originals: dict[tuple, RelatedContext] = {}
+    caller_lines: dict[tuple, set[int]] = {}
     for ref in refs:
         key = (ref.repository, ref.sha, ref.path)
         existing = grouped.get(key, {})
@@ -269,8 +270,14 @@ def bounded_sources(refs: list[RelatedContext], budget: int = 4000) -> list[Rela
         if cost <= budget:
             originals.setdefault(key, ref)
             grouped.setdefault(key, {}).update(additions)
+            if ref.caller_lines:
+                caller_lines.setdefault(key, set()).update(ref.caller_lines)
             budget -= cost
     return [
-        replace(originals[key], excerpt="\n".join(lines[n] for n in sorted(lines)))
+        replace(
+            originals[key],
+            excerpt="\n".join(lines[n] for n in sorted(lines)),
+            caller_lines=tuple(sorted(n for n in caller_lines.get(key, ()) if n in lines)),
+        )
         for key, lines in grouped.items()
     ]

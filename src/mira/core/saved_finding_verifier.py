@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
 import re
 from collections import defaultdict
 from dataclasses import replace
 
 from mira.core.evidence_sources import (
     _NON_CODE,
+    CODE_EXTENSIONS,
     bounded_sources,
     snippet,
     source_imports,
     valid_pin,
 )
-from mira.core.finding_context import _SOURCE_LINE, _URL, _requested_names, symbol_hints
+from mira.core.file_types import language_from_path
+from mira.core.finding_context import _URL, _requested_names, symbol_hints
 from mira.core.passes import (
     _ADMITTED_EVIDENCE_GAP,
     _cited_source,
@@ -26,6 +29,7 @@ from mira.core.passes import (
 from mira.core.pinned_finding_tree import PinnedFindingTree, redact_evidence
 from mira.core.related_review_context import RelatedContext
 from mira.core.symbol_consumers import _calls_in_file
+from mira.index.extract import extract_symbols
 from mira.models import PRInfo, ReviewComment
 
 _SOURCE_BUDGET = 18_000
@@ -40,6 +44,30 @@ _DEFINITION = re.compile(
     r"\b(?:class|interface|type|enum|(?:async\s+)?def|function|func|fn|const)\s+([\w$]+)"
 )
 _CALL = re.compile(r"\b([A-Za-z_$][\w$]*)\s*\(")
+_FILE_HINT = re.compile(
+    rf"(?<![\w@./~\\:%-])([\w@.\[\]-]+(?:/[\w@.()\[\]-]+)*\."
+    rf"(?:{CODE_EXTENSIONS}|mdx?|rst|txt|json|ya?ml))"
+    r"(?:(?::|#L)([1-9]\d{0,5})(?:-L?[1-9]\d{0,5})?)?"
+    r"(?![\w@/\\:#-]|\.\w)",
+    re.ASCII | re.I,
+)
+_DOCUMENT = re.compile(r"\.(?:mdx?|rst|txt|json|ya?ml)$", re.I)
+_OUTCOME = re.compile(r"\b(?:return|raise|throw|yield)\b")
+_QUESTION_PROSE = re.compile(
+    r"(?:the|and|for|from|with|which|what|where|are|does|can|should|could|would|missing|excerpts?|"
+    r"omits?|shows?|local|callers?|consumer|helper|function|method|field|response|contract|"
+    r"source|mode|result|valid|reach|input|line|please|their|this|that|how|its|they|them|named|"
+    r"file|implementation|check|given|available|evidence|current|before|after|into|when|not|returned)",
+    re.I,
+)
+_NAMED_SYMBOL = re.compile(
+    r"\b(?:helper|function|method|class|caller|symbol)\s+(?:(?:named|called)\s+)?([\w$]+)", re.I
+)
+_QUALIFIED_NAME = re.compile(r"\b[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+")
+_PROPERTY_LITERAL = re.compile(
+    r"""(?<![\w$])["']?([A-Za-z_$][\w$]*)["']?\s*:\s*(?:true|false|null|-?\d+(?:\.\d+)?)\b"""
+)
+_CLASS_MEMBER = re.compile(r"\b([A-Z][\w$]*)['’]s\s+([a-z][\w$]*)-(?:mode|method)\b")
 _GUARD = re.compile(
     r"\b(?:if|unless|assert\w*|expect|raise|throw|guard|validate\w*|reject\w*|ensure\w*)\b", re.I
 )
@@ -168,6 +196,171 @@ def _terms(finding: ReviewComment, anchor: str, request: str) -> list[str]:
     ][:18]
 
 
+def _question_names(request, finding, anchor):
+    text = _FILE_HINT.sub(" ", _URL.sub(" ", request[:1200]))
+    if not text.strip():
+        return []
+    words = _IDENTIFIER.findall(text)
+    structured = [s for s in words if re.search(r"[a-z][A-Z]|\w_\w", s)]
+    classes = [s for s in structured if s[0].isupper()]
+    qualified = [part for name in _QUALIFIED_NAME.findall(text) for part in name.split(".")]
+    # Plain prose is useful for ranking an identified document. It only widens the
+    # repository search when there is also a code name or an original finding mention.
+    code = _NON_CODE.sub(" ", anchor[:12000])
+    known = set(_IDENTIFIER.findall(code)) | set(
+        _requested_names(f"{finding.title}\n{finding.body[:1200]}")
+    )
+    named = [
+        *classes,
+        *_PROPERTY_LITERAL.findall(text),
+        *(part for pair in _CLASS_MEMBER.findall(text) for part in pair),
+        *_requested_names(text),
+        *_NAMED_SYMBOL.findall(text),
+        *qualified,
+        *structured,
+    ]
+    return [
+        name
+        for name in dict.fromkeys([*named, *(word for word in words if word in known)])
+        if len(name) >= 3 and name.lower() not in _SKIP and not _QUESTION_PROSE.fullmatch(name)
+    ][:10]
+
+
+def _requested_files(trees, text):
+    """A short name must identify exactly one file across all authorized revisions."""
+    hints = list(dict.fromkeys(_FILE_HINT.findall(_URL.sub(" ", text))))[:12]
+    bare = {name for name, _ in hints if "/" not in name}
+    basenames = defaultdict(list)
+    if bare:
+        for _, tree, _ in trees:
+            for path in tree.blobs:
+                name = path.rsplit("/", 1)[-1]
+                if name in bare and len(basenames[name]) < 2:
+                    basenames[name].append((tree.repository, path))
+    targets = defaultdict(dict)
+    for name, number in hints:
+        if any(part in ("", ".", "..") for part in name.split("/")):
+            continue
+        if "/" in name:
+            matches = [(t.repository, name) for _, t, _ in trees if name in t.blobs]
+        else:
+            matches = basenames[name]
+        if len(matches) == 1:
+            repo, path = matches[0]
+            targets[repo].setdefault(path, []).append(int(number) if number else 0)
+    return targets
+
+
+def _vocabulary(text):
+    # Match original spellings as well as compound field/contract names in a manual.
+    split = re.sub(r"(?<=[a-z])(?=[A-Z])|[_-]", " ", text)
+    return {
+        w.lower().removesuffix("s") for w in _IDENTIFIER.findall(text + " " + split) if len(w) >= 3
+    }
+
+
+def _document_sites(lines, vocabulary):
+    """Prefer named schema fields and their semantics over an index or introductory prose."""
+
+    def ranked_rows():
+        for n, line in enumerate(lines, 1):
+            if not line.strip() or len(line) > 400:
+                continue
+            words = _vocabulary(line)
+            field = re.match(r"""\s*\|\s*`?([\w$]+)`?\s*\||\s*["']([\w$]+)["']\s*:""", line)
+            field_match = bool(field and _vocabulary(field[1] or field[2]) & vocabulary)
+            section_match = line.lstrip().startswith("#") and bool(
+                words & {"response", "respuesta", "schema", "contract"}
+            )
+            score = (field_match, section_match, len(words & vocabulary))
+            yield score, -n
+
+    selected = []
+    for score, neg_n in heapq.nlargest(24, ranked_rows()):
+        if (not any(score) and selected) or len(selected) == 3:
+            break
+        n = -neg_n
+        if all(abs(n - old) > 5 for old in selected):
+            selected.append(n)
+    return selected
+
+
+def _return_sites(span, lines, names):
+    outcomes = []
+    for n in range(span.start_line, span.end_line + 1):
+        line = lines[n - 1]
+        if len(line) > 400 or not (
+            outcome := _OUTCOME.search(_NON_CODE.sub(lambda m: " " * len(m[0]), line))
+        ):
+            continue
+        # Look inside what is returned, including a bounded multiline object,
+        # rather than into a neighboring guard or an unrelated class method.
+        expr = line[outcome.start() :]
+        if (
+            expr.count("(") > expr.count(")")
+            or expr.count("{") > expr.count("}")
+            or expr.count("[") > expr.count("]")
+        ):
+            expr += " " + " ".join(lines[n : min(n + 8, span.end_line)])
+        expression = _NON_CODE.sub(" ", expr.split(";", 1)[0])
+        matches = names.intersection(_IDENTIFIER.findall(expression))
+        if span.kind == "class" and not matches:
+            continue
+        outcomes.append((len(matches), n))
+    # Preserve a second branch when an early cached result and the calculated
+    # outcome return the same field differently within the class or function.
+    return [n for _, n in heapq.nlargest(2, outcomes)]
+
+
+def _requested_windows(pr, tree, hits, files, names, vocabulary):
+    """Reserve a few ranges for named definitions, consumers, returned values and contracts."""
+    result = []
+    cache = {}
+    spans = {}
+
+    def load(path):
+        if path not in cache:
+            source = tree.read(path) or ""
+            cache[path] = source.splitlines()
+        return cache[path]
+
+    def add(path, lines, n, name="", kind="reference", radius=3):
+        ref = snippet(pr, tree.sha, path, lines, n, name, before=radius, after=radius)
+        if ref:
+            result.append(replace(ref, kind=kind))
+
+    for path, numbers in list(files.items())[:6]:
+        lines = load(path)
+        for n in numbers[:3]:
+            sites = [n] if n else _document_sites(lines, vocabulary)
+            for site in sites:
+                add(path, lines, site, radius=5)
+    for name in names:
+        for kind in ("definition", "consumer", "test"):
+            if (name, kind) not in hits:
+                continue
+            _, preview = hits[name, kind]
+            result.append(preview)
+            path, n = preview.path, preview.line
+            if (
+                kind != "definition"
+                or _DOCUMENT.search(path)
+                or tree.blobs[path][1] > 160_000
+                or (path not in spans and len(spans) >= 6)
+            ):
+                continue
+            lines = load(path)
+            if path not in spans:
+                spans[path] = extract_symbols("\n".join(lines), language_from_path(path))
+            span = next(
+                (s for s in spans[path] if s.name == name and s.start_line <= n <= s.end_line), None
+            )
+            if span:
+                for site in _return_sites(span, lines, set(names)):
+                    add(path, lines, site, name, kind, radius=4)
+    return result
+
+
 def _source_locations(refs):
     return [
         {
@@ -179,6 +372,14 @@ def _source_locations(refs):
         }
         for ref in refs
     ]
+
+
+def _matched_source(ref, kind, text, alias_calls):
+    called = kind in {"consumer", "test"} and (
+        (ref.symbol, ref.line) in alias_calls
+        or ref.symbol in _CALL.findall(_NON_CODE.sub(" ", text))
+    )
+    return replace(ref, kind=kind, caller_lines=(ref.line,) if called else ())
 
 
 def _pinned_trees(pr: PRInfo, token: str, scope: dict):
@@ -253,7 +454,8 @@ def _historical_anchor(pr, token, scope, own_tree, finding, request):
 def _inspect(trees, finding, request, history=()):
     _, own_tree, _ = trees[0]
     anchor = own_tree.read(finding.path)
-    terms = _terms(finding, anchor or "", request)
+    wanted = _question_names(request, finding, anchor or "")
+    terms = list(dict.fromkeys([*wanted, *_terms(finding, anchor or "", request)]))[:18]
     if history:
         previous = "\n".join(line for ref in history for _, line in _numbered_source_lines(ref))
         names = [*_DEFINITION.findall(previous), *_CALL.findall(previous)]
@@ -264,9 +466,7 @@ def _inspect(trees, finding, request, history=()):
         if terms
         else None
     )
-    requested: dict[str, list[int]] = defaultdict(list)
-    for path, line in _SOURCE_LINE.findall(_URL.sub(" ", request + "\n" + finding.body)):
-        requested[path].append(int(line))
+    requests = _requested_files(trees, request + "\n" + finding.body[:6000])
     imports = source_imports(finding.path, anchor, set(own_tree.blobs)) if anchor else {}
     selected: list[RelatedContext] = []
     own_pr = trees[0][0]
@@ -283,28 +483,43 @@ def _inspect(trees, finding, request, history=()):
         if head and head.excerpt:
             selected.append(replace(head, kind="anchor"))
     limited = not selected
+    focused = {}
+    named = set(wanted)
+    focus_word = (
+        re.compile(r"(?<![\w$])(?:" + "|".join(map(re.escape, wanted)) + r")(?![\w$])")
+        if wanted
+        else None
+    )
     for pr, tree, package in trees:
         own = tree is own_tree
         linked = set(imports) if own else set()
-        explicit = set(requested).intersection(tree.blobs) if own else set()
+        requested = requests[tree.repository]
+        explicit = {path for path, numbers in requested.items() if any(numbers)}
         groups: dict[str, list[tuple[tuple, RelatedContext]]] = defaultdict(list)
+        hits = focused[tree.repository] = {}
         for path, source in tree.matches(terms, linked | explicit):
             if source is None:
                 limited = True
                 continue
             lines = source.splitlines()
-            requested_lines = requested.get(path, []) if own else []
-            for n in requested_lines[:4]:
+            for n in [n for n in requested.get(path, []) if n][:4]:
                 ref = snippet(pr, tree.sha, path, lines, n, before=5, after=5)
                 if ref:
                     selected.append(ref)
             # In the anchor itself, include distant guards, declarations and uses too.
             best: dict[str, tuple[tuple, int, str]] = {}
+            named_in_file = {}
+            alias_calls = set()
             test = bool(_TEST_PATH.search(path))
             imports_package = bool(package and package in source)
+            co_occurrence = sum(name in source for name in wanted)
             if imports_package and word:
                 # Resolve exported symbols to local import aliases before collecting real call sites.
-                for symbol, rank, n, _ in _calls_in_file(source, path, word, package):
+                for symbol, rank, n, _ in _calls_in_file(
+                    source, path, word, package, code_only=True
+                ):
+                    if rank[0] > 1:
+                        alias_calls.add((symbol, n))
                     best["test" if test else "consumer"] = (
                         (True, True, priority[symbol], True, rank[0] > 1, -n),
                         n,
@@ -313,6 +528,31 @@ def _inspect(trees, finding, request, history=()):
             for n, line in enumerate(lines, 1):
                 if not word or len(line) > 1000 or not (match := word.search(line)):
                     continue
+                if (
+                    focus_word
+                    and (match[1] in named or focus_word.search(line))
+                    and len(line) <= 400
+                    and not line.lstrip().startswith(
+                        ("import ", "from ", "export {", "//", "#", "/*", "*")
+                    )
+                ):
+                    code = _NON_CODE.sub(" ", line)
+                    definitions = set(_DEFINITION.findall(code))
+                    calls = set(_CALL.findall(code))
+                    for symbol in set(focus_word.findall(code)):
+                        definition = symbol in definitions
+                        kind = "definition" if definition else "test" if test else "consumer"
+                        rank = (
+                            co_occurrence,
+                            symbol in calls,
+                            path in explicit,
+                            path in linked or imports_package,
+                            bool(_OUTCOME.search(code) or _GUARD.search(code)),
+                            -n,
+                        )
+                        key = (symbol, kind)
+                        if key not in named_in_file or rank > named_in_file[key][0]:
+                            named_in_file[key] = rank, n
                 name = match[1]
                 if own and path == finding.path and abs(n - finding.line) <= 6:
                     continue
@@ -332,6 +572,12 @@ def _inspect(trees, finding, request, history=()):
                 )
                 if kind not in best or rank > best[kind][0]:
                     best[kind] = (rank, n, name)
+            for (symbol, kind), (rank, n) in named_in_file.items():
+                key = (symbol, kind)
+                if key not in hits or rank > hits[key][0]:
+                    preview = snippet(pr, tree.sha, path, lines, n, symbol, before=3, after=3)
+                    if preview:
+                        hits[key] = rank, _matched_source(preview, kind, lines[n - 1], alias_calls)
             if path in linked and not best and lines:
                 best["definition"] = ((True, False, 0, False, False, -1), 1, "")
             for kind, (rank, n, name) in best.items():
@@ -339,7 +585,7 @@ def _inspect(trees, finding, request, history=()):
                 if not ref:
                     continue
                 bucket = groups[kind]
-                bucket.append((rank, replace(ref, kind=kind)))
+                bucket.append((rank, _matched_source(ref, kind, lines[n - 1], alias_calls)))
                 bucket.sort(key=lambda item: item[0], reverse=True)
                 del bucket[6:]
         # Interleave roles so expensive definitions cannot consume every caller/test slot.
@@ -347,6 +593,29 @@ def _inspect(trees, finding, request, history=()):
             for kind in ("consumer", "test", "definition"):
                 if i < len(groups[kind]):
                     selected.append(groups[kind][i][1])
+    if request:
+        # A cited contract may be named in source rather than in the verifier's prose.
+        docs = [
+            path
+            for text in ([anchor[:6000]] if anchor else []) + [r.excerpt for r in selected]
+            for path, _ in _FILE_HINT.findall(_URL.sub(" ", text))
+            if _DOCUMENT.search(path)
+        ]
+        files = _requested_files(
+            trees, "\n".join([request, finding.body[:1200], *dict.fromkeys(docs)])
+        )
+        anchor_lines = (anchor or "").splitlines()
+        nearby = " ".join(anchor_lines[max(0, finding.line - 13) : finding.line + 12])
+        words = _vocabulary(" ".join((request, finding.title, finding.body[:1200], nearby)))
+        vocabulary = {w for w in words - _SKIP if not _QUESTION_PROSE.fullmatch(w)}
+        preferred = [
+            ref
+            for pr, tree, _ in trees
+            for ref in _requested_windows(
+                pr, tree, focused[tree.repository], files[tree.repository], wanted, vocabulary
+            )
+        ]
+        selected = [*(r for r in selected if r.kind == "anchor"), *preferred, *selected]
     # Keep each authorized repository in the model's dossier, including related consumers.
     by_repo = defaultdict(list)
     for ref in selected:
@@ -381,7 +650,7 @@ def _contextual_proof(finding, basis, cites, refs):
         if (
             basis == "caller"
             and ref.path != finding.path
-            and ref.kind in {"consumer", "test"}
+            and cite["line"] in ref.caller_lines
             and not _DEFINITION.search(code)
             and _CALL.search(code)
         ):
