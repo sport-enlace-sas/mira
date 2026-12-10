@@ -26,6 +26,8 @@ from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from mira.ai.finding_queue import FINDING_QUEUE_SCHEMA
+from mira.ai.finding_thread_outbox import FINDING_THREAD_SCHEMA, FindingThreadOutbox
 from mira.ai.models import PERMISSIONS, FlowInput
 
 SCHEMA = """
@@ -103,7 +105,7 @@ def reported_expiry(secret: dict) -> float | None:
         return None
 
 
-class AIStore:
+class AIStore(FindingThreadOutbox):
     def __init__(self, db: Any, root: Path | None = None) -> None:
         self.db = db
         self._mutex = threading.RLock()
@@ -121,9 +123,10 @@ class AIStore:
                 root = Path("/data/mira/ai-private")
         self.root = root.resolve()
         with self.transaction() as cur:
-            for statement in SCHEMA.split(";"):
+            for statement in (SCHEMA + FINDING_QUEUE_SCHEMA + FINDING_THREAD_SCHEMA).split(";"):
                 if statement.strip():
                     cur.execute(statement)
+            self._seed_finding_threads(cur)
 
     @contextmanager
     def transaction(self, *, write: bool = False) -> Iterator[Any]:

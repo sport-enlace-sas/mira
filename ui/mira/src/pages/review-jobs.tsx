@@ -9,6 +9,7 @@ import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
+import { FindingVerificationProgress } from "@/components/finding-verification-progress"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import { Input } from "@/components/ui/input"
 import { api, type ReviewJobModel } from "@/lib/api"
@@ -98,10 +99,11 @@ function currentSummary(job: ReviewJobModel) {
 
 function matchesStatus(job: ReviewJobModel, status: Filter) {
   if (status === "all") return true
-  if (status === "active") return job.status === "running" || job.status === "cancelling"
+  if (status === "active") return job.status === "running" || job.status === "cancelling" ||
+    !!(job.finding_queue?.counts.queued || job.finding_queue?.counts.running)
   if (status === "issues") {
     const summary = currentSummary(job)
-    return job.status === "failed" || !!summary?.has_stage_failures
+    return job.status === "failed" || !!summary?.has_stage_failures || !!job.finding_queue?.counts.inconclusive || !!job.finding_queue?.publication_error
       || ["partial", "failed"].includes(job.report_delivery?.status ?? "")
       || ["findings", "incomplete", "failure", "review_failed"].includes(summary?.result?.conclusion ?? "")
   }
@@ -268,7 +270,10 @@ function JobCard({
     }
   }
   const title = job.pr_title || "Pull request #" + job.pr_number
-  const conclusion = result ? CONCLUSION[result.conclusion] : null
+  const queue = job.finding_queue
+  const conclusion = queue
+    ? queue.counts.queued || queue.counts.running ? "Verifying findings" : queue.counts.inconclusive ? "Human review needed" : "Findings verified"
+    : result ? CONCLUSION[result.conclusion] : null
 
   return (
     <li className="min-w-0">
@@ -380,7 +385,7 @@ function JobCard({
                 </dd>
               </div>
               <div className="min-w-0">
-                <dt className="text-xs text-muted-foreground">Total duration</dt>
+                <dt className="text-xs text-muted-foreground">{queue ? "Review and report duration" : "Total duration"}</dt>
                 <dd className="mt-0.5 text-sm font-medium tabular-nums">
                   {duration ?? "Not recorded"}
                 </dd>
@@ -393,7 +398,7 @@ function JobCard({
               )}
               {showTotals && (
                 <div className="col-span-2 min-w-0 text-xs">
-                  <dt className="mb-0.5 text-muted-foreground">Total tokens{totals?.tokens_partial && tokensKnown ? " · recorded minimum" : ""}</dt>
+                  <dt className="mb-0.5 text-muted-foreground">{queue ? "Review and report tokens" : "Total tokens"}{totals?.tokens_partial && tokensKnown ? " · recorded minimum" : ""}</dt>
                   <dd className="flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums text-muted-foreground">
                     <span className="font-medium text-foreground">{tokenTotal ?? "Not recorded"}</span>
                     {tokensKnown && (
@@ -406,9 +411,10 @@ function JobCard({
                 </div>
               )}
             </dl>
+            {queue && <section className="rounded-lg border px-3.5 py-3"><FindingVerificationProgress queue={queue} /></section>}
             {result && (
               <section aria-label="Review result" className="rounded-lg border border-sky-600/20 bg-sky-600/5 px-3.5 py-3">
-                <h3 className="text-sm font-semibold">MIRA result</h3>
+                <h3 className="text-sm font-semibold">{queue ? "Initial technical review" : "MIRA result"}</h3>
                 <p className="mt-1 text-sm">{CONCLUSION[result.conclusion] ?? "View result on the PR"}</p>
                 <div className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
                   {result.files_reviewed != null && result.files_total != null && (

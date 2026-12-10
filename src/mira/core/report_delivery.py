@@ -548,12 +548,19 @@ async def attempt_report_delivery(
             if not allowed():
                 return None
             return replace_narrative_section(
-                body, pr.head_sha, lines, base_sha=report.get("marker_base_sha", "")
+                body,
+                pr.head_sha,
+                lines,
+                base_sha=report.get("marker_base_sha", ""),
+                manifest_id=report.get("coverage_manifest_id", ""),
             )
 
         options = {"expected_author": report["bot_name"]} if report.get("bot_name") else {}
         try:
-            delivered = await provider.edit_audit_comment(pr, comment_id, rewrite, **options)
+            from mira.core.finding_delivery import audit_comment_lock
+
+            async with store.session_lock(audit_comment_lock(pr, comment_id)):
+                delivered = await provider.edit_audit_comment(pr, comment_id, rewrite, **options)
         except Exception as exc:
             delivered = False
             reason = type(exc).__name__

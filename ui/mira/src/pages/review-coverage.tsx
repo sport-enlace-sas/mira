@@ -1,6 +1,9 @@
+import { useEffect, useState } from "react"
 import { ArrowLeft } from "lucide-react"
 import { Link, useParams } from "react-router"
 
+import { FindingVerificationProgress } from "@/components/finding-verification-progress"
+import type { FindingQueue, FindingQueueStatus } from "@/lib/api/types"
 import { fetchJson } from "@/lib/api/http"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 
@@ -76,6 +79,20 @@ interface FindingVerdict {
   line: number
   reason: string
   sources?: RelatedReference[]
+  candidate_key?: string
+  candidate_label?: string
+  anchor?: RelatedReference
+  historical_sources?: RelatedReference[]
+  thread_delivery?: { status: string; url?: string; error?: string }
+  queue_status?: FindingQueueStatus
+  attempt?: number
+  next_attempt_at?: number
+  error?: string
+  question?: string
+  history?: { attempt: number; outcome: string; error?: string; metrics: {
+    duration_ms?: number; input_tokens?: number; output_tokens?: number; tokens_partial?: boolean
+  } }[]
+  highlights?: (RelatedReference & { quote: string })[]
 }
 
 const priorStatuses = {
@@ -132,6 +149,7 @@ interface CoverageManifest {
   groups: CoverageGroup[]
   related_context: RelatedReference[]
   verification_pending?: boolean
+  finding_queue?: FindingQueue
   validation?: { kind: string; original_manifest_id: string; app_revision: string; reused_review_batches: number }
   technical_verdict?: { score: number; reason: string; counts: { new: number; prior: number; pending: number; discarded: number } }
   finding_verification?: {
@@ -192,8 +210,17 @@ export function CoveragePaths({ rows, status }: { rows: CoverageEntry[]; status:
 export function ReviewCoveragePage() {
   const { reportId = "" } = useParams<{ reportId: string }>()
   const endpoint = "/api/review-coverage/" + encodeURIComponent(reportId)
-  const { data, loading, error } = useAsync(() => fetchJson<CoverageManifest>(endpoint), [endpoint])
+  const [refresh, setRefresh] = useState(0)
+  const { data, loading, error } = useAsync(() => fetchJson<CoverageManifest>(endpoint), [endpoint, refresh])
   const manifest = data?.id === reportId ? data : null
+  const queue = manifest?.finding_queue
+  const pending = queue && (queue.counts.queued > 0 || queue.counts.running > 0 ||
+    (queue.has_github_target && (queue.generation > queue.published_generation || (queue.threads_pending ?? 0) > 0)))
+  useEffect(() => {
+    if (!pending) return
+    const timer = window.setInterval(() => setRefresh((value) => value + 1), 10000)
+    return () => window.clearInterval(timer)
+  }, [pending])
   useDocumentTitle("Review coverage")
 
   return (
@@ -218,13 +245,17 @@ export function ReviewCoveragePage() {
               </p>
             )}
             <p className="text-sm">{manifest.complete ? "File coverage complete" : "File coverage incomplete"} · {formatDateTime(manifest.created_at)}</p>
+            {queue && <FindingVerificationProgress queue={queue} />}
+            {queue && (queue.counts.confirmed > 0 || queue.counts.inconclusive > 0) && (
+              <p className="text-sm">On the current PR revision, MIRA opens a review conversation for each confirmed finding or question requiring a human response.</p>
+            )}
             {manifest.technical_verdict && (
               <div className="space-y-1 rounded-md border px-3 py-2 text-sm">
                 <p className="font-medium">Technical approval confidence · {manifest.technical_verdict.score}/5</p>
                 <p>{manifest.technical_verdict.reason}</p>
                 <p className="text-muted-foreground">
                   New {manifest.technical_verdict.counts.new} · Previously reported and still open {manifest.technical_verdict.counts.prior}
-                  {" · "}Pending verification {manifest.technical_verdict.counts.pending} · Dismissed {manifest.technical_verdict.counts.discarded}
+                  {" · "}{queue ? "Unresolved evidence" : "Pending verification"} {manifest.technical_verdict.counts.pending} · Dismissed {manifest.technical_verdict.counts.discarded}
                 </p>
               </div>
             )}
@@ -323,16 +354,56 @@ export function ReviewCoveragePage() {
               <ul className="divide-y text-sm">
                 {manifest.finding_verification.verdicts.map((item, index) => {
                   const disposition = item.disposition ?? (item.stage === "self_critique_verified" ? "accepted" : "pending")
-                  const label = item.publication_status === "unanchorable"
+                  const queueLabels = { queued: item.attempt && item.next_attempt_at ? "Retry scheduled" : "Queued", running: "In progress",
+                    confirmed: "Confirmed", rejected: "Dismissed", inconclusive: "Needs human review" }
+                  const label = item.queue_status ? queueLabels[item.queue_status] : item.publication_status === "unanchorable"
                     ? "Verified · inline publication pending"
                     : { accepted: "Verified", pending: "Pending", discarded: "Dismissed" }[disposition]
+                  const location = item.anchor ?? { repository: manifest.repository, sha: manifest.head_sha, path: item.path, line: item.line }
+                  const anchor = item.queue_status && manifest.platform === "github" ? relatedSourceUrl(location) : null
                   return (
-                    <li className="space-y-1.5 break-words py-2" key={index}>
-                      <p><strong>{label}</strong>{item.title && ` · ${item.title}`}</p>
-                      <code className="block break-all text-xs text-muted-foreground">{item.path}:{item.line}</code>
+                    <li className="space-y-1.5 break-words py-2" key={item.candidate_key ?? index}>
+                      <p><strong>{label}</strong>{item.title && ` · ${item.candidate_label ?? item.title}`}</p>
+                      <code className="block break-all text-xs text-muted-foreground">
+                        {anchor
+                          ? <a className="underline" href={anchor}
+                               target="_blank" rel="noreferrer">{location.sha === manifest.base_sha && location.sha !== manifest.head_sha ? "Historical base · " : ""}{location.path}:{location.line}</a>
+                          : <>{item.path}:{item.line}</>}
+                      </code>
                       <p>{item.reason}</p>
+                      {item.question && <p className="font-medium">{item.question}</p>}
+                      {item.thread_delivery?.url
+                        ? <a className="underline" href={item.thread_delivery.url} target="_blank" rel="noreferrer">Open GitHub conversation</a>
+                        : item.thread_delivery && <p className="text-xs text-muted-foreground">
+                          {item.thread_delivery.status === "superseded" ? "The PR moved on before this conversation opened."
+                            : item.thread_delivery.error ? "GitHub conversation delivery will retry." : "GitHub conversation pending."}
+                        </p>}
+                      {item.queue_status && <p className="text-xs text-muted-foreground">
+                        {item.attempt ? `Attempt ${item.attempt}` : "Awaiting first attempt"}
+                        {item.error && item.queue_status === "queued" ? " · Technical retry scheduled" : ""}
+                      </p>}
+                      {item.highlights?.map(ref => (
+                        <pre className="overflow-x-auto rounded bg-muted p-2 text-xs" key={ref.path + ref.line}>
+                          <code>{ref.sha === manifest.base_sha && ref.sha !== manifest.head_sha ? "Historical base · " : ""}{ref.path}:{ref.line}{"\n"}{ref.quote}</code>
+                        </pre>
+                      ))}
+                      {!!item.history?.length && <details className="mt-1 text-xs">
+                        <summary className="cursor-pointer">Verification attempts ({item.history.length})</summary>
+                        <ul className="mt-1 space-y-1">{item.history.map(attempt => (
+                          <li key={attempt.attempt}>Attempt {attempt.attempt} · {attempt.outcome}
+                            {attempt.error ? ` · ${attempt.error}` : ""}
+                            {attempt.metrics.duration_ms != null ? ` · ${formatDuration(attempt.metrics.duration_ms)}` : ""}
+                            {attempt.metrics.input_tokens != null || attempt.metrics.output_tokens != null
+                              ? ` · ${attempt.metrics.tokens_partial ? "≥ " : ""}${TOKEN_FORMATTER.format((attempt.metrics.input_tokens ?? 0) + (attempt.metrics.output_tokens ?? 0))} tokens` : ""}
+                          </li>
+                        ))}</ul>
+                      </details>}
                       {item.publication_reason && <p>{item.publication_reason}</p>}
                       <EvidenceLinks sources={item.sources} platform={manifest.platform} />
+                      {!!item.historical_sources?.length && <details className="text-xs">
+                        <summary className="cursor-pointer">Historical base evidence</summary>
+                        <EvidenceLinks sources={item.historical_sources} platform={manifest.platform} />
+                      </details>}
                     </li>
                   )
                 })}
@@ -386,7 +457,7 @@ export function ReviewCoveragePage() {
               </ul>
             </details>
           )}
-          {manifest.verification_pending && <p role="status">Finding verification is pending.</p>}
+          {manifest.verification_pending && !queue && <p role="status">Finding verification is pending.</p>}
           {Boolean(manifest.findings?.length) && (
             <details className="rounded-lg border bg-card p-3">
               <summary className="cursor-pointer font-medium">Findings for this revision ({manifest.findings?.length})</summary>

@@ -4015,3 +4015,119 @@ async def test_reuse_equal_inputs_across_heads_rechecks_security_and_invalidates
     assert not (await run("f", 14, fresh=True))["groups"][0]["reused"]
     assert not (await run("1", 15, patch=diff.replace("+new", "+different")))["groups"][0]["reused"]
     assert mock_llm.review.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_managed_exact_review_queues_every_draft_before_grading(
+    mock_provider, mock_llm, monkeypatch, tmp_path
+):
+    from mira.ai.store import AIStore
+    from mira.core.review_snapshot import ChangedPath, ReviewSnapshot
+    from mira.dashboard.db import AppDatabase
+
+    path = "src/payments/ledger.py"
+    diff = (
+        f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+apply()\n"
+    )
+    store = AIStore(AppDatabase(str(tmp_path / "audit.db")))
+    monkeypatch.setattr("mira.ai.api.get_store", lambda _: store)
+    config = MiraConfig()
+    config.review.exact_coverage = True
+    config.review.security_pass = config.review.walkthrough = config.review.agentic_tools = False
+    config.review.self_critique = True
+    mock_llm.review.return_value = json.dumps(
+        {
+            "comments": [
+                {
+                    "path": path,
+                    "line": 1,
+                    "severity": "warning",
+                    "category": "bug",
+                    "title": "Repeated write",
+                    "body": "A repeated delivery may write twice.",
+                    "confidence": 0.96,
+                }
+            ],
+            "metadata": {"reviewed_files": 1},
+            "summary": "Check repeated writes.",
+        }
+    )
+    engine = ReviewEngine(
+        config,
+        mock_llm,
+        provider=mock_provider,
+        installation_id=42,
+        trace=ReviewTrace(SimpleNamespace(store=store, submit=MagicMock()), 55, 1, 1),
+    )
+    engine._defer_narrative = True
+    engine._review_snapshot = ReviewSnapshot(diff, (ChangedPath(path),), (), "c" * 40)
+    engine._pr_info = mock_provider.get_pr_info.return_value
+    result = await engine._review_diff_internal(diff, pr_title="Update ledger")
+    assert [c.title for c in result.verification_candidates] == ["Repeated write"]
+    assert result.comments == [] and result.verification_pending
+    assert (
+        result.coverage_manifest["finding_verification"]["verdicts"][0]["disposition"] == "pending"
+    )
+
+
+@pytest.mark.asyncio
+async def test_queue_is_bound_to_original_report_and_check_through_the_review_entrypoint(
+    mock_provider, mock_llm, monkeypatch, tmp_path
+):
+    from mira.ai.store import AIStore
+    from mira.core.review_snapshot import ChangedPath, ReviewSnapshot
+    from mira.dashboard.db import AppDatabase
+
+    monkeypatch.setattr(engine_mod, "_load_review_lineage", lambda _pr, **kw: ("", False))
+    monkeypatch.setenv("MIRA_PUBLIC_ORIGIN", "https://mira.example.test")
+    store = AIStore(AppDatabase(str(tmp_path / "advisory.db")))
+    monkeypatch.setattr("mira.ai.api.get_store", lambda _: store)
+    path = "src/orders.py"
+    diff = (
+        f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old()\n+new()\n"
+    )
+    config = MiraConfig()
+    config.review.exact_coverage = True
+    config.review.agentic_tools = config.review.security_pass = False
+    mock_llm.review.return_value = json.dumps(
+        {
+            "comments": [
+                {
+                    "path": path,
+                    "line": 1,
+                    "severity": "warning",
+                    "category": "bug",
+                    "title": "Duplicate dispatch",
+                    "body": "A repeated job can dispatch twice.",
+                    "confidence": 0.98,
+                }
+            ],
+            "metadata": {"reviewed_files": 1},
+            "summary": "Check idempotency.",
+        }
+    )
+    mock_provider.get_review_snapshot.return_value = ReviewSnapshot(
+        diff, (ChangedPath(path),), (), "c" * 40
+    )
+    mock_provider.get_file_history.return_value = {}
+    mock_provider.find_consumer_uses.return_value = []
+    mock_provider.find_bot_comment.return_value = 731
+    mock_provider.start_check_run.return_value = 823
+    trace = ReviewTrace(SimpleNamespace(submit=MagicMock(), store=store), 9, 1, 1)
+    engine = ReviewEngine(config, mock_llm, provider=mock_provider, trace=trace, installation_id=91)
+    result = await engine.review_pr("https://github.com/test/repo/pull/1")
+    detail = store.finding_verification_detail(result.coverage_manifest["id"])
+    assert (detail["counts"]["queued"], detail["comment_id"], detail["check_run_id"]) == (
+        1,
+        731,
+        823,
+    )
+    assert detail["context"]["initial_comment_id"] == 731
+    assert (
+        detail["items"][0]["candidate_key"]
+        == result.coverage_manifest["finding_verification"]["verdicts"][0]["candidate_key"]
+    )
+    assert result.coverage_manifest["id"] in mock_provider.update_comment.await_args.args[2]
+    assert trace.result["coverage_manifest_id"] == result.coverage_manifest["id"]
+    assert mock_provider.finish_check_run.await_args.args[2] == "neutral"
+    mock_provider.post_review.assert_not_awaited()

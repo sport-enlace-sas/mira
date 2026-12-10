@@ -459,10 +459,20 @@ def list_review_jobs(limit: int = 200, prioritize_active: bool = False) -> list[
     trial_arms = job_arms(_api._app_db, job_ids) if configured_trial() else {}
     traces = store.review_traces(job_ids)
     deliveries = store.review_report_summaries([job.id for job in jobs if job.base_sha])
+    summaries = {
+        job.id: _audit_summary(job, entries[0][0] if (entries := traces.get(job.id)) else None)
+        for job in jobs
+    }
+    manifest_ids = [
+        summary.result.coverage_manifest_id
+        for summary in summaries.values()
+        if summary and summary.result and summary.result.coverage_manifest_id
+    ]
+    queues = store.finding_verification_summaries(manifest_ids) if manifest_ids else {}
     result = []
     for job in jobs:
         attempts = traces.get(job.id, [])
-        summary = _audit_summary(job, attempts[0][0] if attempts else None)
+        summary = summaries[job.id]
         result.append(
             ReviewJobModel(
                 **job.__dict__,
@@ -470,6 +480,9 @@ def list_review_jobs(limit: int = 200, prioritize_active: bool = False) -> list[
                 audit_summary=summary,
                 audit_totals=_audit_totals(job, attempts, summary, deliveries.get(job.id)),
                 report_delivery=deliveries.get(job.id),
+                finding_queue=queues.get(summary.result.coverage_manifest_id)
+                if summary and summary.result
+                else None,
             )
         )
     return result
@@ -595,10 +608,16 @@ def review_job_report(job_id: int, response: Response) -> dict:
 @router.get("/api/review-coverage/{report_id}")
 def review_coverage(report_id: str, response: Response) -> dict:
     from mira.ai.api import get_store
+    from mira.core.finding_delivery import project_finding_verification
 
-    report = get_store(_api._app_db).review_coverage(report_id)
+    store = get_store(_api._app_db)
+    report = store.review_coverage(report_id)
     if report is None:
         raise HTTPException(status_code=404, detail="Review coverage not found")
+    if queue := store.finding_verification_detail(report_id):
+        report, _ = project_finding_verification(
+            report, queue, threads=store.finding_thread_deliveries(report_id)
+        )
     response.headers["Cache-Control"] = "private, no-store"
     return report
 

@@ -1232,6 +1232,13 @@ class ReviewEngine:
         return result
 
     async def _review_pr(self, pr_info: PRInfo, *, run_id: int | None = None) -> ReviewResult:
+        async with contextlib.AsyncExitStack() as delivery_locks:
+            result = await self._run_pr(pr_info, run_id=run_id, delivery_locks=delivery_locks)
+        return result
+
+    async def _run_pr(
+        self, pr_info: PRInfo, *, run_id: int | None, delivery_locks: contextlib.AsyncExitStack
+    ) -> ReviewResult:
         """Core review pipeline: review the fetched PR and post results.
 
         Runs thread resolution and diff fetching in parallel to reduce latency.
@@ -1799,7 +1806,50 @@ class ReviewEngine:
                 }
                 for c in technical_verdict.new_findings(result.comments)
             ]
-            result.coverage_manifest = await save_coverage_manifest(manifest, trace=self.trace)
+            if result.verification_candidates:
+                from mira.core.finding_work import finding_context, queue_records
+
+                records = queue_records(result.verification_candidates)
+                assert self._review_snapshot is not None and self.trace is not None
+                prior_pending = not prior_inventory_available or any(
+                    t.status == "unverifiable" and t.thread_id not in previously_resolved
+                    for t in prior_findings
+                )
+                context = await finding_context(
+                    pr_info,
+                    manifest,
+                    self.config,
+                    installation_id=self._installation_id,
+                    exclusions=self._review_snapshot.exclusions,
+                    trial_arm=self.trial_arm,
+                    bot_name=self.bot_name or "miracodeai",
+                    baseline={
+                        "failed_chunks": len(result.failed_chunks),
+                        "total_chunks": result.total_chunks,
+                        "security_failed": bool(result.security_failures),
+                        "dependency_failed": bool(result.dependency_failures),
+                        "prior_verification_pending": prior_pending,
+                        "walkthrough_confidence": asdict(compact_walkthrough.confidence_score)
+                        if compact_walkthrough and compact_walkthrough.confidence_score
+                        else None,
+                    },
+                )
+                context["initial_comment_id"] = (
+                    placeholder_id if type(placeholder_id) is int else None
+                )
+                context["initial_check_run_id"] = run_id if type(run_id) is int else None
+                result.coverage_manifest = await save_coverage_manifest(
+                    manifest, trace=self.trace, candidates=records, verification_context=context
+                )
+                self.trace.record_result(
+                    {
+                        **(self.trace.result or {}),
+                        "coverage_manifest_id": manifest["id"],
+                        "conclusion": "incomplete",
+                    }
+                )
+            else:
+                result.coverage_manifest = await save_coverage_manifest(manifest, trace=self.trace)
             public_result = technical_verdict.public_review(result)
 
         if (
@@ -1862,6 +1912,19 @@ class ReviewEngine:
         result.thread_decisions = thread_decisions
 
         if self._defer_narrative:
+            if result.verification_candidates and self.trace:
+                from mira.core.finding_delivery import audit_comment_lock
+
+                verification_store = self.trace.writer.store
+                await delivery_locks.enter_async_context(
+                    verification_store.session_lock(
+                        f"finding-publication:{self.trace.job_id}:{pr_info.base_sha}:{pr_info.head_sha}"
+                    )
+                )
+                if type(placeholder_id) is int:
+                    await delivery_locks.enter_async_context(
+                        verification_store.session_lock(audit_comment_lock(pr_info, placeholder_id))
+                    )
             status = self._check_status_key(pr_info, result)
             # A check already opened by this attempt belongs to this immutable
             # SHA, even when a synchronize event archived it during analysis.
@@ -1907,6 +1970,12 @@ class ReviewEngine:
             and self.trace.result
             and self.trace.result.get("trial_verified")
         )
+        replace_finding_report = bool(
+            result.verification_candidates
+            and current_sha_already_recorded
+            and placeholder_id
+            and (self._can_publish() or self._historical_delivery_allowed())
+        )
         if repair_report:
             current_sha_already_recorded = prior_delivery_exists = False
 
@@ -1922,7 +1991,11 @@ class ReviewEngine:
         if (
             not self.dry_run
             and compact_walkthrough is not None
-            and (finalize_history or (self._can_publish() and not current_sha_already_recorded))
+            and (
+                replace_finding_report
+                or finalize_history
+                or (self._can_publish() and not current_sha_already_recorded)
+            )
         ):
             blast_radius_paths: list[str] = []
             impact_store = None
@@ -2004,7 +2077,34 @@ class ReviewEngine:
                 comment_id = placeholder_id
                 if comment_id is None and (self._can_publish() or finalize_history):
                     comment_id = await self.provider.find_bot_comment(pr_info, walkthrough_marker)
-                if self._can_publish() and not current_sha_already_recorded:
+                if replace_finding_report and isinstance(comment_id, int):
+                    from mira.core.finding_work import preserve_verified_narrative, rebind_narrative
+
+                    updated = await self.provider.edit_audit_comment(
+                        pr_info,
+                        comment_id,
+                        lambda old: (
+                            preserve_verified_narrative(
+                                old, markdown, report_scope, marker_base_sha
+                            )
+                            if self._can_publish() or self._historical_delivery_allowed()
+                            else None
+                        ),
+                        expected_author=self.bot_name or "miracodeai",
+                    )
+                    if not updated:
+                        raise RuntimeError("Could not replace the original audit on this revision")
+                    self._published_walkthrough_id = comment_id
+                    assert self.trace and result.coverage_manifest
+                    await _asyncio.to_thread(
+                        rebind_narrative,
+                        self.trace.writer.store,
+                        self.trace.job_id,
+                        pr_info,
+                        comment_id,
+                        result.coverage_manifest["id"],
+                    )
+                elif self._can_publish() and not current_sha_already_recorded:
                     if comment_id is not None:
                         await self.provider.update_comment(pr_info, comment_id, markdown)
                         self._published_walkthrough_id = comment_id
@@ -2018,6 +2118,8 @@ class ReviewEngine:
                     self._published_walkthrough_id = comment_id
             except Exception as exc:
                 logger.warning("Failed to publish compact audit report: %s", exc)
+                if replace_finding_report:
+                    raise
                 if placeholder_id is not None:
                     await self._finalize_placeholder(
                         pr_info,
@@ -2029,6 +2131,22 @@ class ReviewEngine:
                     )
 
         if self._defer_narrative:
+            if result.verification_candidates and self.trace is not None:
+                # Both outputs belong to this immutable pair. Register only after
+                # the initial check and comment have finished writing their headers.
+                assert result.coverage_manifest is not None
+                comment_id = self._published_walkthrough_id
+                if replace_finding_report and comment_id is None:
+                    # Retry the parent before transferring ownership to a mismatched header.
+                    raise RuntimeError("Re-audit report could not adopt the original comment")
+                comment_id = comment_id or placeholder_id
+                await _asyncio.to_thread(
+                    self.trace.writer.store.attach_finding_delivery,
+                    result.coverage_manifest["id"],
+                    comment_id=comment_id if isinstance(comment_id, int) else None,
+                    check_run_id=run_id if check_allowed else None,
+                )
+                await delivery_locks.aclose()
             self._progress_comment = None
             if self._published_walkthrough_id is not None and self.trace and self.trace.result:
                 self.trace.record_result(
@@ -2088,6 +2206,7 @@ class ReviewEngine:
                             "comment_id": self._published_walkthrough_id,
                             "bot_name": self.bot_name or "miracodeai",
                             "marker_base_sha": marker_base_sha,
+                            "coverage_manifest_id": (result.coverage_manifest or {}).get("id"),
                             "trial_arm": self.trial_arm,
                             **(
                                 {"repair_attempt": prior["attempts"]}
@@ -3733,7 +3852,32 @@ class ReviewEngine:
         verification_pending = False
         verification_sources: list[RelatedContext] = []
         source_status = "not_required"
-        if final_comments and self.config.review.self_critique:
+        verification_candidates = []
+        if (
+            final_comments
+            and self._defer_narrative
+            and snapshot is not None
+            and self._installation_id
+        ):
+            from mira.core.finding_work import finding_from_record, queue_records
+            from mira.core.passes import pending_finding_verdict
+
+            for key, record in queue_records(final_comments).items():
+                candidate = finding_from_record(record)
+                verification_candidates.append(candidate)
+                audit.append(
+                    {
+                        **pending_finding_verdict(
+                            candidate, "Queued for verification against the pinned repository."
+                        ),
+                        "candidate_key": key,
+                    }
+                )
+            held_back.extend(verification_candidates)
+            final_comments = []
+            verification_pending = True
+            source_status = "queued"
+        elif final_comments and self.config.review.self_critique:
             # A dependency finding can land on a manifest that lost the size
             # cull and so isn't in `filtered`. The critic grades on the hunk
             # covering a comment; with no hunk it reads as "unsupported" and
@@ -4051,4 +4195,5 @@ class ReviewEngine:
             verification_pending=verification_pending,
             audit=audit,
             unverified_findings=held_back,
+            verification_candidates=verification_candidates,
         )

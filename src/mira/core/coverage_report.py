@@ -188,7 +188,13 @@ async def persist_coverage_manifest(
     )
 
 
-async def save_coverage_manifest(report: dict, *, trace: ReviewTrace | None = None) -> dict:
+async def save_coverage_manifest(
+    report: dict,
+    *,
+    trace: ReviewTrace | None = None,
+    candidates: dict | None = None,
+    verification_context: dict | None = None,
+) -> dict:
     """Save the immutable inventory with the technical assessment of that same inventory."""
     from mira.ai.api import get_store
     from mira.dashboard.api import _app_db
@@ -203,5 +209,42 @@ async def save_coverage_manifest(report: dict, *, trace: ReviewTrace | None = No
             report["metrics"]["observed_queue_ms"] = round(
                 (trace.started_at - float(queue[0][0])) * 1000
             )
-    await asyncio.to_thread(store.save_review_coverage, report)
+    if candidates is not None and verification_context is not None:
+        import hashlib
+        import json
+
+        # Retries of the same work must converge, even across a process restart.
+        # A fresh set of claims, evidence policy or independent technical outcome
+        # needs its own audit record even if a manual re-audit reused the job ID.
+        identity = [
+            report["job_id"],
+            report["repository"],
+            report["pr_number"],
+            report["base_sha"],
+            report["head_sha"],
+            report["policy_digest"],
+            verification_context["scope"],
+            verification_context["baseline"],
+            sorted(candidates),
+            report["finding_verification"].get("prior_findings", []),
+            report["counts"],
+        ]
+        report_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:32]
+        report["id"] = report_id
+        if report["url"]:
+            report["url"] = report["url"].rsplit("/", 1)[0] + "/" + report_id
+        report["finding_queue"] = {
+            "counts": {
+                "queued": len(candidates),
+                "running": 0,
+                "confirmed": 0,
+                "rejected": 0,
+                "inconclusive": 0,
+            }
+        }
+        await asyncio.to_thread(
+            store.enqueue_finding_verifications, report, verification_context, candidates
+        )
+    else:
+        await asyncio.to_thread(store.save_review_coverage, report)
     return report

@@ -115,10 +115,12 @@ class ThreadAnchor:
     reply: str
     actor: str
     finding_node_id: str = ""
+    surface: str = "review_comment"
 
     @property
     def audit_key(self) -> str:
-        return f"thread:{self.comment_id}:{self.reply_id}:{self.sha}"
+        surface = "issue-finding" if self.surface == "issue_comment" else "thread"
+        return f"{surface}:{self.comment_id}:{self.reply_id}:{self.sha}"
 
 
 def _anchored_source(source: str, line: int) -> dict[int, str]:
@@ -224,9 +226,9 @@ class FeedbackBatch:
 
     async def submit(self, pr: PRInfo, anchor: ThreadAnchor, llm: Any, data: dict):
         future = asyncio.get_running_loop().create_future()
-        key = (pr.owner, pr.repo, pr.number, anchor.sha, anchor.reply_sha)
+        key = (pr.owner, pr.repo, pr.number, anchor.sha, anchor.reply_sha, anchor.surface)
         self.groups.setdefault(key, []).append((anchor.reply_id, llm, data, future))
-        self.arrived(anchor.reply_id)
+        self.arrived(-anchor.reply_id if anchor.surface == "issue_comment" else anchor.reply_id)
         return await future
 
     async def dispatch(self) -> None:
@@ -418,6 +420,7 @@ async def assess_thread(
     # adjudication and provider-attempt metadata for human audit.
     attempts = list(getattr(llm, "attempted_models", []) or []) if attempted else []
     llm_run = getattr(llm, "shared", {}) if attempted else {}
+    fragment = "issuecomment-" if anchor.surface == "issue_comment" else "discussion_r"
     evidence: dict[str, Any] = {
         "verdict": verdict.verdict,
         "reason": verdict.reason,
@@ -427,8 +430,8 @@ async def assess_thread(
         "pr_url": pr_info.url,
         "finding_comment_id": anchor.comment_id,
         "reply_comment_id": anchor.reply_id,
-        "finding_url": f"{pr_info.url}#discussion_r{anchor.comment_id}",
-        "reply_url": f"{pr_info.url}#discussion_r{anchor.reply_id}",
+        "finding_url": f"{pr_info.url}#{fragment}{anchor.comment_id}",
+        "reply_url": f"{pr_info.url}#{fragment}{anchor.reply_id}",
         "actor": anchor.actor,
         "path": anchor.path,
         "lines": sorted(set(verdict.lines) & source.keys()),
@@ -488,7 +491,9 @@ async def assess_thread(
         )
         if recovery_id:
             evidence["recovered_assessment_id"] = recovery_id
-    if original_review := store.find_thread_review(pr_info.number, anchor.comment_id):
+    if anchor.surface == "issue_comment":
+        evidence["surface"] = anchor.surface
+    elif original_review := store.find_thread_review(pr_info.number, anchor.comment_id):
         review_id, review_sha, reviewed_at = original_review
         evidence.update(review_id=review_id, review_sha=review_sha, reviewed_at=reviewed_at)
     proposals = [
@@ -543,13 +548,23 @@ def _anchor(parent: dict, comment: dict) -> ThreadAnchor | None:
         return None
     original = parent.get("original_commit_id") or ""
     reply_sha = comment.get("commit_id") or ""
+    line = (parent.get("original_line") or 0) if parent.get("side") != "LEFT" else 0
+    if not line and parent.get("subject_type") == "file" and _sha.fullmatch(original):
+        # GitHub omits original_line on file-level conversations. MIRA appends
+        # the pinned citation after its own finding, outside the author's reply.
+        footer = (parent.get("body") or "").rstrip().rpartition("\n")[2]
+        marker = re.fullmatch(
+            r"<!-- mira-finding-anchor:([0-9a-f]{40}):([1-9][0-9]{0,7}) -->", footer
+        )
+        if marker and marker[1] == original:
+            line = int(marker[2])
     return ThreadAnchor(
         comment_id=parent["id"],
         reply_id=comment["id"],
         sha=original if _sha.fullmatch(original) else "",
         reply_sha=reply_sha if _sha.fullmatch(reply_sha) else "",
         path=path,
-        line=(parent.get("original_line") or 0) if parent.get("side") != "LEFT" else 0,
+        line=line,
         finding=parent.get("body") or "",
         reply=comment.get("body") or "",
         actor=(comment.get("user") or {}).get("login") or "",
@@ -571,6 +586,117 @@ def enqueue_github_thread_feedback(payload: dict, db: AppDatabase) -> bool:
     if not all(fields):
         return False
     return db.enqueue_thread_feedback(*fields)
+
+
+def _finding_reply_command(body: str, names) -> tuple[str, str] | None:
+    """Only an unquoted command from the author can select a durable finding receipt."""
+    visible = []
+    fence = ""
+    for line in re.sub(r"<!--[\s\S]*?(?:-->|$)", "", body).splitlines():
+        if line.lstrip().startswith(">") or line.startswith(("    ", "\t")):
+            continue
+        if fence:
+            if re.fullmatch(rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}\s*", line):
+                fence = ""
+            continue
+        if opener := re.match(r" {0,3}(`{3,}|~{3,})", line):
+            fence = opener[1]
+            continue
+        visible.append(line)
+    aliases = "|".join(re.escape(name.removesuffix("[bot]")) for name in names if name)
+    match = re.fullmatch(
+        rf"@(?:{aliases})(?:\[bot\])?[ \t]+finding[ \t]+([0-9a-f]{{64}})[ \t]+(\S[\s\S]*)",
+        "\n".join(visible).strip(),
+        re.IGNORECASE,
+    )
+    if not match or match[2].strip() == "<your evidence or correction>":
+        return None
+    return match[1].lower(), match[2].strip()[:2500]
+
+
+def enqueue_issue_finding_feedback(payload: dict, db: AppDatabase, names: list[str]) -> bool:
+    from mira.ai.api import get_store
+
+    comment = payload.get("comment") or {}
+    repo = payload.get("repository") or {}
+    owner, name = (repo.get("owner") or {}).get("login"), repo.get("name")
+    number = (payload.get("issue") or {}).get("number")
+    installation = (payload.get("installation") or {}).get("id")
+    reply_id = comment.get("id")
+    command = _finding_reply_command(comment.get("body") or "", names)
+    if not command or not owner or not name or (comment.get("user") or {}).get("type") != "User":
+        return False
+    if not all(type(n) is int and n > 0 for n in (number, installation, reply_id)):
+        return False
+    receipt = get_store(db).finding_feedback_receipt(
+        f"{owner}/{name}", number, installation, command[0]
+    )
+    if not receipt or receipt["comment_id"] == reply_id:
+        return False
+    # Issue and review comments have independent GitHub ID spaces. The sign is local to the queue.
+    db.enqueue_thread_feedback(owner, name, number, installation, receipt["comment_id"], -reply_id)
+    return True
+
+
+async def _assess_issue_finding_reply(db, provider, pr, job, parent, reply, names, batch) -> bool:
+    from mira.ai.api import get_store
+
+    scope = f"/repos/{pr.owner}/{pr.repo}/issues/{pr.number}".casefold()
+    if any(
+        urlparse(row.get("issue_url") or "").path.casefold() != scope for row in (parent, reply)
+    ):
+        return False
+    author, actor = parent.get("user") or {}, reply.get("user") or {}
+    if (
+        author.get("type") != "Bot"
+        or author.get("login", "").removesuffix("[bot]").casefold() not in names
+        or actor.get("type") != "User"
+    ):
+        return False
+    command = _finding_reply_command(reply.get("body") or "", names)
+    if not command:
+        return False
+    reference, evidence = command
+    receipt = await asyncio.to_thread(
+        get_store(db).finding_feedback_receipt,
+        f"{pr.owner}/{pr.repo}",
+        pr.number,
+        job.installation_id,
+        reference,
+    )
+    if (
+        not receipt
+        or receipt["comment_id"] != parent["id"]
+        or not (parent.get("body") or "").startswith(
+            f"<!-- mira-finding-thread:{reference} -->\n<!-- mira-thread-revision:{receipt['base_sha']}:{receipt['head_sha']} -->\n"
+        )
+    ):
+        return False
+    candidate = receipt["candidate"]
+    path, line = candidate.get("path"), candidate.get("line")
+    if (
+        not path
+        or PurePosixPath(path).is_absolute()
+        or ".." in PurePosixPath(path).parts
+        or type(line) is not int
+        or line <= 0
+    ):
+        return False
+    anchor = ThreadAnchor(
+        parent["id"],
+        reply["id"],
+        receipt["head_sha"],
+        "",
+        path,
+        line,
+        f"{candidate['title']}\n{candidate['body']}",
+        evidence,
+        actor.get("login") or "",
+        surface="issue_comment",
+    )
+    return await _assess_authorized_anchor(
+        provider, pr, anchor, actor, compare_fix=True, recovery_id=0, batch=batch
+    )
 
 
 async def _assess_github_reply(
@@ -605,9 +731,19 @@ async def _assess_github_reply(
         or actor.get("type") == "Bot"
     ):
         return False
-    config = load_config()
     anchor = _anchor(parent, reply)
-    if anchor is None or not await is_command_allowed(
+    if anchor is None:
+        return False
+    return await _assess_authorized_anchor(
+        provider, pr, anchor, actor, compare_fix=compare_fix, recovery_id=recovery_id, batch=batch
+    )
+
+
+async def _assess_authorized_anchor(
+    provider, pr, anchor, actor, *, compare_fix, recovery_id, batch
+) -> bool:
+    config = load_config()
+    if not await is_command_allowed(
         config,
         "ask",
         anchor.actor,
@@ -623,7 +759,8 @@ async def _assess_github_reply(
     try:
         llm = for_scenario(create_llm(llm_config_for("indexing", config.llm)), "learning")
         if isinstance(llm, FlowProvider):
-            llm.shared["job_id"] = f"thread-feedback:{pr.owner}/{pr.repo}#{pr.number}:{reply['id']}"
+            prefix = "issue-feedback" if anchor.surface == "issue_comment" else "thread-feedback"
+            llm.shared["job_id"] = f"{prefix}:{pr.owner}/{pr.repo}#{pr.number}:{anchor.reply_id}"
             llm.shared["adaptive_audit"] = compare_fix
             llm.shared["pr_key"] = f"{pr.owner}/{pr.repo}#{pr.number}"
         if compare_fix:
@@ -672,29 +809,39 @@ async def process_thread_feedback_job(
             )
             token = await app_auth.get_installation_token(installation)
             provider = create_provider("github", token)
-            parent, reply = await asyncio.gather(
-                provider.get_review_comment_data(pr, job.finding_comment_id),
-                provider.get_review_comment_data(pr, job.reply_comment_id),
+            issue_comment = job.reply_comment_id < 0
+            read = (
+                provider.get_issue_comment_data
+                if issue_comment
+                else provider.get_review_comment_data
             )
-            if (
-                parent.get("id") != job.finding_comment_id
-                or reply.get("id") != job.reply_comment_id
+            parent, reply = await asyncio.gather(
+                read(pr, job.finding_comment_id),
+                read(pr, abs(job.reply_comment_id)),
+            )
+            if parent.get("id") != job.finding_comment_id or reply.get("id") != abs(
+                job.reply_comment_id
             ):
                 raise ThreadAssessmentError("github_comment_mismatch", retry=False)
             names = {
                 name.removesuffix("[bot]").casefold()
                 for name in mention_names(bot_name, await app_auth.get_bot_identity())
             }
-            assessed = await _assess_github_reply(
-                provider,
-                pr,
-                parent,
-                reply,
-                names,
-                compare_fix=True,
-                recovery_id=job.recovery_id,
-                batch=batch,
-            )
+            if issue_comment:
+                assessed = await _assess_issue_finding_reply(
+                    db, provider, pr, job, parent, reply, names, batch
+                )
+            else:
+                assessed = await _assess_github_reply(
+                    provider,
+                    pr,
+                    parent,
+                    reply,
+                    names,
+                    compare_fix=True,
+                    recovery_id=job.recovery_id,
+                    batch=batch,
+                )
     except asyncio.CancelledError:
         # Its lease remains durable; another worker can reclaim it after expiry.
         raise

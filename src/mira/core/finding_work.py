@@ -1,0 +1,322 @@
+"""Resume individual finding investigations from the immutable review queue."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import time
+from dataclasses import asdict
+from functools import partial
+
+from mira.config import load_config
+from mira.core.passes import _verdict_text
+from mira.models import PRInfo, ReviewComment, Severity
+
+logger = logging.getLogger(__name__)
+
+_LEASE_SECONDS = 150
+
+
+def queue_records(drafts: list[ReviewComment]) -> dict[str, dict]:
+    from mira.core.pinned_finding_tree import redact_evidence
+
+    records = {}
+    for draft in drafts:
+        record = {
+            "path": draft.path,
+            "line": draft.line,
+            "end_line": draft.end_line,
+            "severity": draft.severity.name,
+            "category": _verdict_text(draft.category, 80),
+            "title": _verdict_text(redact_evidence(draft.title), 240),
+            "body": _verdict_text(redact_evidence(draft.body), 12_000),
+            "confidence": draft.confidence,
+            "source_pass": draft.source_pass,
+        }
+        identity = json.dumps(record, sort_keys=True, ensure_ascii=False).encode()
+        key = hashlib.sha256(identity).hexdigest()
+        records[key] = record
+    return records
+
+
+def finding_from_record(record: dict) -> ReviewComment:
+    severity = record["severity"]
+    return ReviewComment(
+        path=record["path"],
+        line=record["line"],
+        end_line=record.get("end_line"),
+        severity=Severity[severity.upper()] if isinstance(severity, str) else Severity(severity),
+        category=record["category"],
+        title=record["title"],
+        body=record["body"],
+        confidence=record["confidence"],
+        source_pass=record.get("source_pass", "main"),
+    )
+
+
+def allowed_consumers(pr: PRInfo, installation_id: int, names: set[str]) -> set[str]:
+    """Apply current installation, visibility and relationship constraints to pinned sources."""
+    if not names:
+        return set()
+    from mira.dashboard.api import _app_db
+    from mira.index.relationships import RelationshipStore
+
+    root = _app_db.get_repo(pr.owner, pr.repo, platform="github")
+    if not root or root.private is not True or root.installation_id != installation_id:
+        return set()
+    relations = RelationshipStore()
+    try:
+        denied = {
+            (r.source_repo.casefold(), r.target_repo.casefold())
+            for r in relations.list_overrides()
+            if r.status == "denied"
+        }
+    finally:
+        relations.close()
+    allowed = set()
+    target = f"{pr.owner}/{pr.repo}".casefold()
+    for name in names:
+        owner, sep, repo = name.partition("/")
+        if not sep or owner.casefold() != pr.owner.casefold() or name.casefold() == target:
+            continue
+        if (name.casefold(), target) in denied or (target, name.casefold()) in denied:
+            continue
+        record = _app_db.get_repo(owner, repo, platform="github")
+        if record and record.status == "ready" and record.installation_id == installation_id:
+            allowed.add(name)
+    return allowed
+
+
+async def finding_context(
+    pr, manifest, config, *, installation_id, exclusions, baseline, trial_arm, bot_name
+):
+    from mira.core.saved_finding_verifier import FindingVerificationUnavailable, build_finding_scope
+
+    # The inventory already records the consulted pins. Persist their coordinates
+    # first, and verify live authorization immediately before opening Git objects.
+    refs = [
+        *manifest.get("related_context", []),
+        *((manifest.get("finding_verification") or {}).get("sources") or []),
+    ]
+    names = {r["repository"] for r in refs if r.get("repository")}
+    try:
+        scope = build_finding_scope(config, pr, manifest, exclusions, permitted_repositories=names)
+    except FindingVerificationUnavailable:
+        scope = build_finding_scope(config, pr, manifest, exclusions)
+        scope["missing_consumer_evidence"] = True
+    if any(r.get("kind") == "pending" and not r.get("sha") for r in refs):
+        scope["missing_consumer_evidence"] = True
+    return {
+        "pr": {**asdict(pr), "description": "", "title": _verdict_text(pr.title, 300)},
+        "job_id": manifest["job_id"],
+        "repository": manifest["repository"],
+        "pr_number": pr.number,
+        "base_sha": pr.base_sha,
+        "head_sha": pr.head_sha,
+        "installation_id": installation_id,
+        "marker_base_sha": pr.base_sha,
+        "bot_name": bot_name,
+        "trial_arm": trial_arm,
+        "scope": scope,
+        "baseline": baseline,
+    }
+
+
+def preserve_verified_narrative(
+    old: str, replacement: str, head_sha: str, base_sha: str
+) -> str | None:
+    from mira.core.review_reports import (
+        _NARRATIVE_END,
+        _NARRATIVE_START,
+        audit_comment_marker,
+        replace_narrative_section,
+    )
+
+    marker = audit_comment_marker(head_sha, base_sha)
+    if any(body.partition("\n")[0] != marker for body in (old, replacement)):
+        return None
+    start, end = "\n" + _NARRATIVE_START + "\n", "\n" + _NARRATIVE_END + "\n"
+    if old.count(start) != 1 or old.count(end) != 1:
+        return replacement
+    previous = old.partition(start)[2].partition(end)[0].splitlines()
+    return (
+        replace_narrative_section(replacement, head_sha, previous, base_sha=base_sha) or replacement
+    )
+
+
+def rebind_narrative(store, job_id: int, pr: PRInfo, comment_id: int, manifest_id: str) -> bool:
+    """Keep completed narrative and fence an old in-flight writer on a manual re-audit."""
+    with store.transaction(write=True) as cur:
+        lock = "" if store.db._backend == "sqlite" else " FOR UPDATE"
+        cur.execute(
+            store.sql("SELECT status,data FROM ai_review_reports WHERE job_id=?" + lock), (job_id,)
+        )
+        row = cur.fetchone()
+        if not row:
+            return False
+        status, raw = row
+        report = json.loads(raw)
+        old_pr = report["pr"]
+        fields = ("owner", "repo", "number", "base_sha", "head_sha")
+        if report.get("comment_id") != comment_id or any(
+            old_pr[k] != getattr(pr, k) for k in fields
+        ):
+            return False
+        if report.get("coverage_manifest_id") == manifest_id:
+            return True
+        report["coverage_manifest_id"] = manifest_id
+        cur.execute(
+            store.sql(
+                "UPDATE ai_review_reports SET data=?,status=?,next_attempt_at=? WHERE job_id=?"
+            ),
+            (json.dumps(report), "pending" if status == "running" else status, time.time(), job_id),
+        )
+        return True
+
+
+async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SECONDS / 3):
+    """Keep the lease during inference and discard a late result if ownership changed."""
+    keys = (claim["manifest_id"], claim["candidate_key"], claim["claim_token"])
+    start = time.monotonic()
+
+    def metrics():
+        return {
+            **(meter.summary() if meter else {}),
+            "run_ids": list(meter.runs) if meter else [],
+            "duration_ms": round((time.monotonic() - start) * 1000),
+        }
+
+    async def monitor():
+        while True:
+            await asyncio.sleep(heartbeat)
+            if not await asyncio.to_thread(
+                store.renew_finding_claim, *keys, lease_seconds=_LEASE_SECONDS
+            ):
+                return
+
+    task = asyncio.create_task(verify())
+    renew = asyncio.create_task(monitor())
+    try:
+        done, _ = await asyncio.wait((task, renew), return_when=asyncio.FIRST_COMPLETED)
+        if renew in done:
+            renew.result()
+            return
+        try:
+            verdict = task.result()
+            if verdict.get("disposition") not in {"confirmed", "rejected", "inconclusive"}:
+                raise ValueError("Unknown finding disposition")
+        except Exception as exc:
+            # Provider exception messages can contain tool input or credentials.
+            from mira.core.saved_finding_verifier import FindingVerificationUnavailable
+
+            if type(exc) is FindingVerificationUnavailable:
+                reason = _verdict_text(str(exc))
+            elif isinstance(exc, TimeoutError):
+                reason = (
+                    "The evidence check reached its time limit. This candidate will be retried."
+                )
+            else:
+                reason = f"Verification attempt failed ({type(exc).__name__})."
+            delay = min(3600, 30 * 2 ** min(7, max(0, claim["attempt"] - 1)))
+            await asyncio.to_thread(
+                store.retry_finding_verification, *keys, reason, delay=delay, metrics=metrics()
+            )
+        else:
+            await asyncio.to_thread(
+                store.finish_finding_verification, *keys, {**verdict, "metrics": metrics()}
+            )
+    finally:
+        task.cancel()
+        renew.cancel()
+        await asyncio.gather(task, renew, return_exceptions=True)
+
+
+async def _consume_finding(store, app_auth, claim):
+    from mira.ai.runtime import FlowProvider, current
+    from mira.core.report_delivery import ReportMeter
+    from mira.core.saved_finding_verifier import verify_saved_finding
+    from mira.dashboard.models_config import llm_config_for
+    from mira.llm import create_llm
+    from mira.providers.github import GitHubProvider
+
+    runtime = current()
+    meter = ReportMeter(runtime.audit_writer) if runtime else None
+
+    async def verify():
+        context = claim["context"]
+        pr = PRInfo(**context["pr"])
+        installation = context["installation_id"]
+        provider = GitHubProvider(partial(app_auth.get_installation_token, installation))
+        scope = dict(context["scope"])
+        related = scope.get("related") or []
+        allowed = await asyncio.to_thread(
+            allowed_consumers, pr, installation, {r["repository"] for r in related}
+        )
+        if any(r["repository"] not in allowed for r in related):
+            scope["missing_consumer_evidence"] = True
+            scope["related"] = [r for r in related if r["repository"] in allowed]
+        config = load_config()
+        llm = create_llm(llm_config_for("self_critique", config.llm))
+        indexing = (
+            llm
+            if isinstance(llm, FlowProvider)
+            else create_llm(llm_config_for("indexing", config.llm))
+        )
+        if isinstance(llm, FlowProvider):
+            llm.shared.update(
+                job_id=str(claim["job_id"]),
+                live_trial=context.get("trial_arm"),
+                adaptive_audit=True,
+                background=True,
+                audit_trace=meter,
+                pr_key=f"{pr.owner}/{pr.repo}#{pr.number}",
+            )
+        async with asyncio.timeout(18 * 60):
+            result = await verify_saved_finding(
+                provider,
+                pr,
+                finding_from_record(claim["candidate"]),
+                llm=llm,
+                indexing_llm=indexing,
+                scope=scope,
+                reason=claim["candidate"].get("evidence_request", ""),
+            )
+        if scope.get("missing_consumer_evidence") and result.get("basis") in {
+            "caller",
+            "public_contract",
+        }:
+            return {
+                **result,
+                "disposition": "inconclusive",
+                "basis": "missing_context",
+                "reason": "A required consumer contract could not be verified at its pinned revision.",
+                "question": "Which consumer implementation or test settles this behavior for this revision?",
+            }
+        return result
+
+    await process_claim(store, claim, verify, meter=meter)
+
+
+async def supervise_finding_verification(store, app_auth):
+    async def lane(slot):
+        while True:
+            try:
+                # Database session locks bound verification concurrency across replicas.
+                async with store.session_lock(f"finding-verification-lane-{slot}"):
+                    while True:
+                        claim = await asyncio.to_thread(
+                            store.claim_finding_verification, lease_seconds=_LEASE_SECONDS
+                        )
+                        if claim is None:
+                            await asyncio.sleep(3)
+                        else:
+                            await _consume_finding(store, app_auth, claim)
+            except Exception as exc:
+                logger.warning("Finding verification worker will resume (%s)", type(exc).__name__)
+                await asyncio.sleep(5)
+
+    async with asyncio.TaskGroup() as workers:
+        for slot in range(load_config().review.codex_parallel_requests):
+            workers.create_task(lane(slot))

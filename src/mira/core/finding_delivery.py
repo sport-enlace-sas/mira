@@ -1,0 +1,498 @@
+"""Project durable finding decisions onto the registered audit for their exact revision."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+from collections import Counter
+from contextlib import AsyncExitStack
+from functools import partial
+
+from mira.core.review_reports import (
+    TechnicalVerdict,
+    assess_technical_review,
+    finding_check_lines,
+    finding_counts_text,
+    recover_finding_audit,
+    replace_finding_verification,
+)
+from mira.models import PRInfo, ReviewComment, Severity, ThreadDecision, WalkthroughConfidenceScore
+from mira.providers.formatting import format_comment_body
+from mira.providers.github import GitHubProvider
+
+logger = logging.getLogger(__name__)
+
+
+def _comment(data: dict) -> ReviewComment:
+    severity = data.get("severity", "suggestion")
+    return ReviewComment(
+        path=data["path"],
+        line=data.get("line") or 0,
+        end_line=data.get("end_line"),
+        severity=Severity(severity) if isinstance(severity, int) else Severity.from_str(severity),
+        category=data.get("category") or "bug",
+        title=data["title"],
+        body=data.get("body") or "",
+        confidence=data.get("confidence") or 0,
+        source_pass=data.get("source_pass") or "main",
+    )
+
+
+def _identity(row: dict) -> tuple:
+    return row.get("path"), row.get("line"), " ".join((row.get("title") or "").casefold().split())
+
+
+def _same_manifest(manifest: dict, detail: dict) -> bool:
+    return manifest.get("id") == detail["manifest_id"] and all(
+        manifest.get(key) == detail[key]
+        for key in ("job_id", "repository", "pr_number", "head_sha", "base_sha")
+    )
+
+
+def project_finding_verification(
+    manifest: dict, detail: dict, *, threads: dict | None = None
+) -> tuple[dict, TechnicalVerdict]:
+    """Overlay an immutable inventory, exposing decisions and selected evidence from each attempt."""
+    if not _same_manifest(manifest, detail):
+        raise ValueError("Finding verification manifest does not match its registered revision")
+    baseline = detail["context"].get("baseline", {})
+    original = manifest.get("finding_verification") or {}
+    original_rows = original.get("verdicts") or []
+    by_anchor = {
+        _identity(row): row
+        for row in original_rows
+        if isinstance(row, dict) and not row.get("candidate_key")
+    }
+    by_key = {
+        row["candidate_key"]: row
+        for row in original_rows
+        if isinstance(row, dict) and row.get("candidate_key")
+    }
+    candidate_keys = {item["candidate_key"] for item in detail["items"]}
+    threads = threads or {}
+    threads_pending = 0
+    previous_paths = {f["path"]: f.get("previous_path") for f in manifest.get("files", ())}
+    items = detail["items"]
+    anchors = Counter(_identity(item["candidate"]) for item in items)
+    rows = []
+    comments = [
+        _comment(row) for row in manifest.get("findings", []) if _identity(row) not in anchors
+    ]
+    for item in items:
+        candidate = item["candidate"]
+        anchor = _identity(candidate)
+        status = item["status"]
+        decision = item.get("verdict") or {}
+        row = {
+            **by_key.get(item["candidate_key"], by_anchor.get(anchor, {})),
+            **{k: candidate.get(k) for k in ("path", "line", "title", "category")},
+        }
+        row.update(
+            severity=_comment(candidate).severity.name.lower(),
+            stage="durable_verification",
+            disposition={"confirmed": "accepted", "rejected": "discarded"}.get(status, "pending"),
+            queue_status=status,
+            candidate_key=item["candidate_key"],
+            attempt=item["attempt"],
+            reason=decision.get("reason") or row.get("reason") or "Waiting for verification.",
+            sources=decision.get("sources") or [],
+        )
+        for key in (
+            "lookup_status",
+            "basis",
+            "evidence",
+            "inspected_sources",
+            "historical_sources",
+            "question",
+            "highlights",
+        ):
+            if key in decision:
+                row[key] = decision[key]
+        # A removed/renamed line may exist only in the base tree. Prefer the
+        # inspected head anchor when it exists; a historical source stays labelled.
+        anchors_read = [
+            ref
+            for ref in (decision.get("inspected_sources") or [])
+            if isinstance(ref, dict)
+            and str(ref.get("repository") or "").casefold() == manifest["repository"].casefold()
+            and ref.get("sha") in {manifest["head_sha"], manifest["base_sha"]}
+            and ref.get("path") in {candidate["path"], previous_paths.get(candidate["path"])}
+            and ref.get("path")
+            and isinstance(ref.get("line"), int)
+            and ref["line"] > 0
+        ]
+        primary = next(
+            (
+                ref
+                for ref in anchors_read
+                if ref["sha"] == manifest["head_sha"] and ref.get("kind") == "anchor"
+            ),
+            None,
+        )
+        historical = next((ref for ref in anchors_read if ref["sha"] == manifest["base_sha"]), None)
+        if location := primary or historical:
+            row["anchor"] = {key: location[key] for key in ("repository", "sha", "path", "line")}
+        if status == "inconclusive" and not row.get("question"):
+            row["question"] = (
+                f"What evidence settles the finding “{candidate['title']}” at {candidate['path']}:{candidate['line']}?"
+            )
+        for key in ("started_at", "finished_at", "next_attempt_at", "error"):
+            if item.get(key):
+                row[key] = item[key]
+        if history := item.get("history"):
+            metric_fields = (
+                "duration_ms",
+                "input_tokens",
+                "output_tokens",
+                "tokens_partial",
+                "models",
+                "run_ids",
+            )
+            row["history"] = [
+                {
+                    **{
+                        k: attempt[k]
+                        for k in (
+                            "attempt",
+                            "started_at",
+                            "finished_at",
+                            "outcome",
+                            "error",
+                            "trace_id",
+                        )
+                        if attempt.get(k) is not None
+                    },
+                    "metrics": {
+                        k: attempt["metrics"][k]
+                        for k in metric_fields
+                        if (attempt.get("metrics") or {}).get(k) is not None
+                    },
+                }
+                for attempt in history
+            ]
+        if status in {"confirmed", "inconclusive"}:
+            receipt = threads.get(item["candidate_key"]) or {"status": "queued"}
+            thread = {
+                k: receipt[k]
+                for k in ("status", "surface", "attempt", "next_attempt_at", "error")
+                if k in receipt
+            }
+            if (
+                receipt.get("status") in {"posted", "existing"}
+                and type(receipt.get("comment_id")) is int
+                and receipt["comment_id"] > 0
+            ):
+                anchor_type = (
+                    "issuecomment-" if receipt.get("surface") == "issue_comment" else "discussion_r"
+                )
+                thread["url"] = (
+                    f"https://github.com/{manifest['repository']}/pull/{manifest['pr_number']}#{anchor_type}{receipt['comment_id']}"
+                )
+            if thread["status"] in {"queued", "running"}:
+                threads_pending += 1
+            row["thread_delivery"] = thread
+        # Two drafts may share a location and title but describe different claims.
+        # Retain the original title in the receipt and disambiguate the public list.
+        if anchors[anchor] > 1:
+            reference = hashlib.sha256(item["candidate_key"].encode()).hexdigest()[:8]
+            row["candidate_label"] = f"{row['title']} ({reference})"
+        rows.append(row)
+        if status == "confirmed":
+            comments.append(
+                _comment({**candidate, "title": row.get("candidate_label", row["title"])})
+            )
+
+    other_rows = [
+        row
+        for row in original_rows
+        if (
+            row["candidate_key"] not in candidate_keys
+            if row.get("candidate_key")
+            else _identity(row) not in anchors
+        )
+    ]
+    previous = original.get("prior_findings") or []
+    prior = []
+    for row in previous:
+        prior.append(
+            ThreadDecision(
+                thread_id=row["thread_id"],
+                path=row["path"],
+                line=row["line"],
+                body=format_comment_body(_comment(row)),
+                fixed=row["status"] == "fixed_by_code",
+                status=row["status"],
+                evidence=row.get("reason") or "",
+                sources=tuple(row.get("sources") or ()),
+            )
+        )
+    counts = detail["counts"]
+    prior_pending = any(
+        row.get("status") == "unverifiable" and not row.get("previously_resolved")
+        for row in previous
+    )
+    verification_pending = bool(
+        counts["queued"]
+        or counts["running"]
+        or counts["inconclusive"]
+        or prior_pending
+        or baseline.get("prior_verification_pending")
+        or original.get("prior_inventory") == "unavailable"
+        or any(row.get("disposition") == "pending" for row in other_rows)
+    )
+    projected = {
+        **manifest,
+        "finding_verification": {**original, "verdicts": [*other_rows, *rows]},
+        "verification_pending": verification_pending,
+        "finding_queue": {
+            k: detail[k]
+            for k in ("counts", "generation", "published_generation", "publication_error")
+            if k in detail
+        },
+    }
+    projected["finding_queue"]["threads_pending"] = threads_pending
+    projected["finding_queue"]["retrying"] = sum(
+        item["status"] == "queued" and item["attempt"] > 0 and bool(item.get("next_attempt_at"))
+        for item in detail["items"]
+    )
+    projected["finding_queue"]["has_github_target"] = not detail.get("superseded_by") and bool(
+        detail.get("comment_id") or detail.get("check_run_id")
+    )
+    verdict = assess_technical_review(
+        {
+            **projected,
+            "finding_verification": {
+                **projected["finding_verification"],
+                "verdicts": [
+                    *other_rows,
+                    *({**row, "title": row.get("candidate_label", row["title"])} for row in rows),
+                ],
+            },
+        },
+        comments=comments,
+        prior=prior,
+        held=[],
+        previously_resolved={
+            row["thread_id"] for row in previous if row.get("previously_resolved")
+        },
+        failed_chunks=baseline.get("failed_chunks", 0),
+        total_chunks=baseline.get("total_chunks", 0),
+        security_failed=bool(baseline.get("security_failed")),
+        dependency_failed=bool(baseline.get("dependency_failed")),
+        walkthrough_confidence=WalkthroughConfidenceScore(**baseline["walkthrough_confidence"])
+        if baseline.get("walkthrough_confidence")
+        else None,
+    )
+    projected["technical_verdict"] = verdict.record()
+    projected["findings"] = [
+        {
+            "path": c.path,
+            "line": c.line,
+            "title": c.title,
+            "body": c.body,
+            "category": c.category,
+            "source_pass": c.source_pass,
+            "severity": c.severity.name.lower(),
+        }
+        for c in verdict.new_findings(comments)
+    ]
+    return projected, verdict
+
+
+def finding_check(manifest: dict, verdict: TechnicalVerdict, baseline: dict) -> dict:
+    counts = manifest["finding_queue"]["counts"]
+    if (
+        baseline.get("total_chunks")
+        and baseline.get("failed_chunks", 0) >= baseline["total_chunks"]
+    ):
+        conclusion, title = "failure", "Code Review Failed"
+    elif (
+        not manifest["complete"]
+        or manifest["verification_pending"]
+        or baseline.get("failed_chunks")
+        or baseline.get("security_failed")
+        or baseline.get("dependency_failed")
+        or baseline.get("failure_notice")
+        or not manifest["counts"].get("reviewed")
+    ):
+        conclusion, title = "neutral", "Code Review Incomplete"
+    elif any(verdict.groups[key] for key in ("new", "prior", "pending")):
+        conclusion, title = "neutral", "Code Review Completed with Findings"
+    else:
+        conclusion, title = "success", "Code Review Complete"
+    return {
+        "conclusion": conclusion,
+        "title": title,
+        "summary": f"Advisory review for `{manifest['head_sha']}`. {finding_counts_text(counts)}.",
+        "details": "\n".join(finding_check_lines(manifest, verdict, byte_budget=40000)),
+    }
+
+
+def audit_comment_lock(pr: PRInfo, comment_id: int) -> str:
+    """Serialize independent read/modify/write operations on this GitHub comment."""
+    return (
+        f"github-audit-comment:{pr.owner.casefold()}/{pr.repo.casefold()}:{pr.number}:{comment_id}"
+    )
+
+
+async def publish_finding_verification(
+    store, detail: dict, provider: GitHubProvider, expected_app: str
+) -> None:
+    manifest_id = detail["manifest_id"]
+    generation = detail["generation"]
+    try:
+        ctx = detail["context"]
+        pr = PRInfo(**ctx["pr"])
+        if (
+            pr.platform != "github"
+            or f"{pr.owner}/{pr.repo}" != detail["repository"]
+            or (pr.number, pr.base_sha, pr.head_sha)
+            != (detail["pr_number"], detail["base_sha"], detail["head_sha"])
+        ):
+            raise ValueError("finding_revision_mismatch")
+        comment_id = detail.get("comment_id")
+        # A retry or another worker may have finished a newer projection before this lock.
+        version_lock = f"finding-publication:{detail['job_id']}:{pr.base_sha}:{pr.head_sha}"
+        async with store.session_lock(version_lock), AsyncExitStack() as held:
+            if comment_id:
+                await held.enter_async_context(
+                    store.session_lock(audit_comment_lock(pr, comment_id))
+                )
+            current = await asyncio.to_thread(store.finding_verification_detail, manifest_id)
+            if not current or current["published_generation"] >= generation:
+                return
+            if current["generation"] != generation:
+                await asyncio.to_thread(store.release_finding_publication, manifest_id, generation)
+                return
+            if (current.get("comment_id"), current.get("check_run_id")) != (
+                comment_id,
+                detail.get("check_run_id"),
+            ):
+                return
+
+            def allowed():
+                return store.is_finding_publication_current(
+                    manifest_id, generation
+                ) and store.review_report_delivery_allowed(current["job_id"], ctx)
+
+            if not await asyncio.to_thread(
+                store.is_finding_publication_current, manifest_id, generation
+            ):
+                await asyncio.to_thread(store.release_finding_publication, manifest_id, generation)
+                return
+            if not await asyncio.to_thread(
+                store.review_report_delivery_allowed, current["job_id"], ctx
+            ):
+                await asyncio.to_thread(
+                    store.mark_finding_publication,
+                    manifest_id,
+                    generation,
+                    error="audit_cancelled_or_replaced",
+                    delay=3600,
+                )
+                return
+            raw = await asyncio.to_thread(store.review_coverage, manifest_id)
+            threads = await asyncio.to_thread(store.finding_thread_deliveries, manifest_id)
+            projected, verdict = project_finding_verification(raw, current, threads=threads)
+            baseline = ctx.get("baseline", {})
+            if not expected_app and (comment_id or current.get("check_run_id")):
+                raise ValueError("audit_app_identity_unavailable")
+            errors = []
+            if comment_id:
+
+                def rewrite(body):
+                    if not allowed():
+                        return None
+                    marker_base = ctx.get("marker_base_sha", "")
+                    updated = replace_finding_verification(
+                        body, projected, verdict, base_sha=marker_base, baseline=baseline
+                    )
+                    if updated is not None:
+                        return updated
+                    predecessors = store.finding_predecessor_manifest_ids(
+                        manifest_id, comment_id=comment_id
+                    )
+                    return recover_finding_audit(
+                        body,
+                        projected,
+                        verdict,
+                        base_sha=marker_base,
+                        baseline=baseline,
+                        bot_name=expected_app,
+                        original_placeholder=comment_id == ctx.get("initial_comment_id"),
+                        predecessor_ids=tuple(predecessors),
+                    )
+
+                try:
+                    if not await provider.edit_audit_comment(
+                        pr, comment_id, rewrite, expected_author=expected_app
+                    ):
+                        errors.append("audit_comment_mismatch")
+                    else:
+                        from mira.core.finding_work import rebind_narrative
+
+                        await asyncio.to_thread(
+                            rebind_narrative, store, current["job_id"], pr, comment_id, manifest_id
+                        )
+                except Exception as exc:
+                    errors.append(type(exc).__name__)
+            if current.get("check_run_id"):
+                if not await asyncio.to_thread(allowed):
+                    raise ValueError("audit_cancelled_or_replaced")
+                if not await provider.update_audit_check(
+                    pr,
+                    current["check_run_id"],
+                    expected_app=expected_app,
+                    can_publish=allowed,
+                    **finding_check(projected, verdict, baseline),
+                ):
+                    errors.append("audit_check_mismatch")
+            if not await asyncio.to_thread(
+                store.is_finding_publication_current, manifest_id, generation
+            ):
+                await asyncio.to_thread(store.release_finding_publication, manifest_id, generation)
+                return
+            if errors:
+                await asyncio.to_thread(
+                    store.mark_finding_publication,
+                    manifest_id,
+                    generation,
+                    error=",".join(errors),
+                    delay=30,
+                )
+                return
+            await asyncio.to_thread(store.mark_finding_publication, manifest_id, generation)
+    except Exception as exc:
+        reason = (
+            str(exc)
+            if isinstance(exc, ValueError) and str(exc).startswith("audit_")
+            else type(exc).__name__
+        )
+        logger.warning(
+            "Could not publish finding decisions for manifest %s (%s)", manifest_id, reason
+        )
+        await asyncio.to_thread(
+            store.mark_finding_publication, manifest_id, generation, error=reason, delay=30
+        )
+
+
+async def supervise_finding_publication(store, app_auth) -> None:
+    while True:
+        try:
+            await asyncio.to_thread(store.recover_finding_delivery_targets, limit=10)
+            pending = await asyncio.to_thread(store.pending_finding_publications, limit=1)
+            for detail in pending:
+                ctx = detail["context"]
+                provider = GitHubProvider(
+                    partial(app_auth.get_installation_token, ctx["installation_id"])
+                )
+                await publish_finding_verification(
+                    store,
+                    detail,
+                    provider,
+                    await app_auth.get_bot_identity() or await app_auth.get_app_slug() or "",
+                )
+        except Exception as exc:
+            logger.warning("Finding publication temporarily unavailable (%s)", type(exc).__name__)
+        await asyncio.sleep(2)

@@ -512,6 +512,9 @@ def create_app(
         from mira.ai.api import get_store
         from mira.ai.catalog import maintain_codex_catalogs
         from mira.analysis.thread_learning import supervise_thread_feedback
+        from mira.core.finding_delivery import supervise_finding_publication
+        from mira.core.finding_threads import supervise_finding_threads
+        from mira.core.finding_work import supervise_finding_verification
         from mira.core.report_delivery import supervise_report_delivery
         from mira.dashboard.api import _app_db
 
@@ -553,6 +556,19 @@ def create_app(
             asyncio.create_task(supervise_report_delivery(get_store(_app_db), app_auth))
             if deliver_adaptive
             else None
+        )
+
+        finding_tasks = (
+            [
+                asyncio.create_task(supervise(get_store(_app_db), app_auth))
+                for supervise in (
+                    supervise_finding_verification,
+                    supervise_finding_publication,
+                    supervise_finding_threads,
+                )
+            ]
+            if app_auth is not None
+            else []
         )
 
         # GitLab's equivalent: discover the projects the token can access and
@@ -613,6 +629,9 @@ def create_app(
             yield
         finally:
             catalog_task.cancel()
+            for task in finding_tasks:
+                task.cancel()
+            await asyncio.gather(*finding_tasks, return_exceptions=True)
             if report_delivery_task is not None:
                 report_delivery_task.cancel()
                 await asyncio.gather(report_delivery_task, return_exceptions=True)

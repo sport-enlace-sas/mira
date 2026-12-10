@@ -79,6 +79,9 @@ jobs:
           tests/test_report_delivery.py::test_postgres_report_preserves_exact_base_head_pair
           tests/test_thread_learning.py::test_postgres_thread_feedback_queue_claim_is_atomic_and_idempotent
           tests/test_thread_learning.py::test_postgres_thread_assessment_bundle_and_scoped_retirement
+          'tests/test_finding_queue.py::test_parallel_consumers_share_work_and_rotate_between_manifests[postgres]'
+          'tests/test_finding_queue.py::test_expired_claim_recovers_one_item_and_fences_late_results[postgres]'
+          'tests/test_finding_queue.py::test_thread_outbox_recovers_a_lost_receipt_and_deduplicates_reaudits[postgres]'
 
   ui:
     runs-on: ubuntu-latest
