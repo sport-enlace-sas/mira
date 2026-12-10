@@ -510,7 +510,9 @@ async def test_preexisting_confirmed_legacy_thread_is_reused_only_at_its_origina
     assert not remote.posts and receipt["comment_id"] == 65 and receipt["status"] == "existing"
 
 
-@pytest.mark.parametrize("legacy_match", ["confirmed", "inconclusive", "ambiguous"])
+@pytest.mark.parametrize(
+    "legacy_match", ["confirmed", "already_linked", "inconclusive", "ambiguous"]
+)
 async def test_legacy_migration_groups_only_new_findings_and_rejects_ambiguous_identities(
     legacy_match,
 ):
@@ -536,11 +538,105 @@ async def test_legacy_migration_groups_only_new_findings_and_rejects_ambiguous_i
             "body": "Old confirmed issue\n" + identity,
         }
     ]
-    result = await deliver(remote, rows)
+    url = "https://github.com/acme/library/pull/7#discussion_r65"
+    summary = SUMMARY
+    if legacy_match == "already_linked":
+        summary += f"\n\n### Previously Published Discussions\n\n- [Existing discussion]({url})"
+    result = await deliver(remote, rows, summary=summary)
     assert len(remote.posts) == 1 and result["new"]["surface"] == "inline"
-    if legacy_match == "confirmed":
+    if legacy_match in {"confirmed", "already_linked"}:
+        assert remote.reviews[0]["body"].count(url) == 1
+        assert result["new"]["url"] not in remote.reviews[0]["body"]
         assert len(remote.posts[0][1]["comments"]) == 1 and result["old"]["comment_id"] == 65
         assert result["old"]["review_id"] == 40 and result["new"]["review_id"] != 40
     else:
         assert len(remote.posts[0][1]["comments"]) == len(rows)
         assert all(result[e["key"]]["comment_id"] != 65 for e in rows)
+
+
+@pytest.mark.parametrize("rejection", ["indexed", "draft"])
+async def test_server_rejected_anchors_repartition_oversized_review_and_resume_only_missing_parts(
+    rejection,
+):
+    remote = GitHub()
+    path = f"src/{'component/' * 22}module.py"
+    remote.files = [{**FILE, "filename": path}]
+    rows = [entry(f"record-{i:03}", path=path, line=11 if i == 0 else 12) for i in range(174)]
+    unrelated = {
+        "id": 80,
+        "node_id": "OTHER",
+        "user": {"login": "other[bot]", "type": "Bot"},
+        "state": "PENDING",
+        "body": "A different pending review.",
+        "commit_id": HEAD,
+    }
+    remote.reviews.append(unrelated)
+    deleted = []
+    delayed = False
+
+    def scripted(url, payload, request):
+        nonlocal delayed
+        if request.method == "DELETE":
+            rid = int(url.split("/")[-1])
+            row = next(r for r in remote.reviews if r["id"] == rid)
+            assert (
+                row["state"] == "PENDING"
+                and row["user"] == BOT
+                and row["body"].splitlines()[0] == MARKER
+            )
+            deleted.append(rid)
+            remote.reviews.remove(row)
+            remote.comments[:] = [c for c in remote.comments if c["pull_request_review_id"] != rid]
+            return httpx.Response(200, json={})
+        if url == "/graphql":
+            arg = payload["variables"]["input"]
+            if arg["line"] == 12:
+                return httpx.Response(
+                    200, json={"errors": [{"message": "Line could not be resolved"}]}
+                )
+            rid = int(arg["pullRequestReviewId"].split("_")[1])
+            remote.comment(rid, arg)
+            return httpx.Response(
+                200, json={"data": {"addPullRequestReviewThread": {"thread": {"id": "THREAD"}}}}
+            )
+        if url.endswith("/reviews") and payload.get("event"):
+            comments = payload.get("comments", [])
+            bad = [i for i, comment in enumerate(comments) if comment["line"] == 12]
+            if bad:
+                errors = [
+                    {"field": f"comments[{i}].line", "message": "Line could not be resolved"}
+                    for i in bad
+                ]
+                return httpx.Response(
+                    422,
+                    json={
+                        "message": "Validation Failed",
+                        "errors": errors
+                        if rejection == "indexed"
+                        else ["Line must be part of the diff"],
+                    },
+                )
+            if any(r["state"] == "COMMENTED" for r in remote.reviews) and not delayed:
+                delayed = True
+                return httpx.Response(503, json={"message": "retry"})
+        return None
+
+    remote.on_post = scripted
+    with pytest.raises(httpx.HTTPStatusError):
+        await deliver(remote, rows)
+    result = await deliver(remote, rows)
+    again = await deliver(remote, rows)
+    published = [r for r in remote.reviews if r["state"] == "COMMENTED"]
+    assert unrelated in remote.reviews and len(published) == 2
+    assert bool(deleted) == (rejection == "draft")
+    assert all(f"Review {i} of 2" in r["body"] for i, r in enumerate(published, 1))
+    assert all(len(r["body"].encode()) <= 65536 for r in published)
+    assert len(remote.comments) == 1 and result[rows[0]["key"]]["surface"] == "inline"
+    for row in rows[1:]:
+        actual = next(r for r in published if row["marker"] in r["body"].splitlines())
+        assert sum(row["marker"] in r["body"].splitlines() for r in published) == 1
+        assert (
+            result[row["key"]]["review_marker"]
+            == again[row["key"]]["review_marker"]
+            == actual["body"].splitlines()[0]
+        )

@@ -333,6 +333,28 @@ def _part_marker(marker, ordinal):
     return f"<!-- mira-finding-review:{digest} -->"
 
 
+def _link_reused_discussions(summary, receipts, same_series):
+    """Keep authenticated pre-existing discussions reachable from the new review."""
+    seen = set(re.findall(r"https://github\.com/[^\s<>()]+", summary))
+    links = []
+    for receipt in receipts.values():
+        url = receipt["url"]
+        if url in seen or receipt.get("review_marker") in same_series:
+            continue
+        seen.add(url)
+        label = "Review" if receipt["surface"] == "review_summary" else "Discussion"
+        links.append(f"- [{label} {receipt.get('comment_id') or receipt.get('review_id')}]({url})")
+    if not links:
+        return summary
+    heading = "### Previously Published Discussions"
+    block = heading + "\n\n" + "\n".join(links)
+    if heading in summary.splitlines():
+        return summary.replace(heading, block, 1)
+    # Place the links near the overview so a long optional issue table can be truncated.
+    overview = summary.split("\n\n", 2)
+    return "\n\n".join([*overview[:2], block, *overview[2:]])
+
+
 def _summary_label(pr, entry, app):
     finding = entry["candidate"]
     path = entry.get("anchor_path") or finding.path
@@ -502,7 +524,17 @@ async def deliver_finding_review(
 
 
 async def _deliver_review_page(
-    client, pr, entries, expected_app, can_publish, review_marker, summary, *, page=None, files=None
+    client,
+    pr,
+    entries,
+    expected_app,
+    can_publish,
+    review_marker,
+    summary,
+    *,
+    page=None,
+    files=None,
+    rejected=frozenset(),
 ):
     """All mutating requests reconcile a potentially committed result before a retry."""
     app = expected_app.removesuffix("[bot]").casefold()
@@ -548,7 +580,10 @@ async def _deliver_review_page(
 
     previous = {}
     known_reviews = {}
-    reported_limit = 0
+    reported_limit = page[3] if page else 0
+    last_page = (0, 0)
+    same_series = {review_marker}
+    parent_identity = page[0] if page else review_marker.split(":")[1][:64]
 
     def authenticated_marker(row):
         lines = (row.get("body") or "").splitlines()
@@ -588,7 +623,7 @@ async def _deliver_review_page(
         return receipts
 
     async def find_review():
-        nonlocal reported_limit
+        nonlocal reported_limit, last_page
         async for row in _review_pages(client, reviews):
             marker = authenticated_marker(row)
             if marker and row.get("state") == "COMMENTED":
@@ -597,8 +632,11 @@ async def _deliver_review_page(
                     if not line or _MARKER.fullmatch(line):
                         continue
                     series = _PAGE.fullmatch(line)
+                    if series and series[1] == parent_identity:
+                        same_series.add(marker)
                     if series and _part_marker(review_marker, int(series[2])) == marker:
                         reported_limit = max(reported_limit, int(series[4]))
+                        last_page = max(last_page, (int(series[2]), int(series[3])))
                     break
             if marker == review_marker:
                 return row
@@ -690,6 +728,26 @@ async def _deliver_review_page(
     pending = [k for k in by_key if k not in previous]
     if by_key and not pending and not draft:
         return previous
+    summary = _link_reused_discussions(summary, previous, same_series)
+    if not draft and last_page[0]:
+        # Prior pages have irrevocably assigned receipts. Resume their numbered series
+        # with only the unpublished candidates, even if GitHub rejected a whole hunk
+        # that the files endpoint still presents as commentable.
+        ordinal = last_page[0] + 1
+        parent = review_marker.split(":")[1][:64]
+        remaining = await _deliver_review_page(
+            client,
+            pr,
+            [by_key[k] for k in pending],
+            app,
+            can_publish,
+            _part_marker(review_marker, ordinal),
+            summary,
+            page=(parent, ordinal, max(ordinal, last_page[1]), reported_limit),
+            files=files,
+            rejected=rejected,
+        )
+        return {**previous, **remaining}
     if files is None:
         paths = {entry.get("anchor_path") or entry["candidate"].path for entry in by_key.values()}
         files = {}
@@ -711,28 +769,42 @@ async def _deliver_review_page(
     available = {
         k: c
         for k, entry in by_key.items()
-        if (c := _review_inline(entry, files, revision, pr.base_sha))
+        if k not in rejected and (c := _review_inline(entry, files, revision, pr.base_sha))
     }
     comments = {k: available[k] for k in pending if k in available}
     fallback = [k for k in pending if k not in comments]
 
-    async def split_pages(limit):
+    async def split_pages(limit, *, retire_draft=False):
         groups = _review_parts(pr, by_key, available, app, review_marker, revision, summary, limit)
         if len(groups) < 2:
             return None
+        if retire_draft:
+            # The exclusive pending review may already hold valid draft threads. They
+            # are recreated in the submitted pages. A submitted review is never deleted.
+            if (
+                not draft
+                or authenticated_marker(draft) != review_marker
+                or draft.get("state") != "PENDING"
+            ):
+                raise ValueError("GitHub did not identify the owned draft to replace.")
+            await withdraw()
         receipts = {}
-        parent = _REVIEW_MARKER.fullmatch(review_marker)[0].split(":")[1][:64]
-        for ordinal, group in enumerate(groups, 1):
+        parent = page[0] if page else review_marker.split(":")[1][:64]
+        parent_marker = f"<!-- mira-finding-review:{parent} -->"
+        first = page[1] if page else 1
+        total = max(page[2] if page else 0, first + len(groups) - 1)
+        for ordinal, group in enumerate(groups, first):
             part = await _deliver_review_page(
                 client,
                 pr,
                 group,
                 app,
                 can_publish,
-                _part_marker(review_marker, ordinal),
+                _part_marker(parent_marker, ordinal),
                 summary,
-                page=(parent, ordinal, len(groups), limit),
+                page=(parent, ordinal, total, limit),
                 files=files,
+                rejected={e["key"] for e in group if e["key"] not in available},
             )
             receipts.update(part)
         return receipts
@@ -785,6 +857,9 @@ async def _deliver_review_page(
             for key in [k for i, k in enumerate(comments) if i in invalid]:
                 fallback.append(key)
                 del comments[key]
+                del available[key]
+            if parts := await split_pages(reported_limit):
+                return parts
             continue
         if not await active():
             return superseded
@@ -825,6 +900,7 @@ async def _deliver_review_page(
             errors = outcome.get("errors")
             if errors and all(_ANCHOR_ERROR.search(str(e.get("message", ""))) for e in errors):
                 fallback.append(key)
+                del available[key]
                 continue
             if errors or not (
                 (outcome.get("data") or {}).get("addPullRequestReviewThread") or {}
@@ -833,6 +909,8 @@ async def _deliver_review_page(
         except (httpx.HTTPError, ValueError):
             if key not in await roots(draft_comments, review=draft):
                 raise
+    if parts := await split_pages(reported_limit, retire_draft=True):
+        return parts
     body = _review_body(pr, by_key, fallback, summary, app, review_marker, revision, page)
     if not await active():
         return await withdraw()
