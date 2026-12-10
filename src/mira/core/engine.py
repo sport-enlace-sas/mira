@@ -823,7 +823,7 @@ class ReviewEngine:
         "findings": (
             "neutral",
             "Code Review Completed with Findings",
-            "Review finished and posted findings that warrant attention.",
+            "The audit summary contains findings that warrant attention.",
         ),
         "cancelled": (
             "neutral",
@@ -866,6 +866,14 @@ class ReviewEngine:
             )
         ):
             return "incomplete"
+        verification = (result.coverage_manifest or {}).get("finding_verification") or {}
+        if pr_info.platform == "github" and any(
+            row.get("disposition") == "accepted"
+            and row.get("publication_status") == "unanchorable"
+            and str(row.get("severity", "")).lower() in {"warning", "blocker"}
+            for row in verification.get("verdicts", ())
+        ):
+            return "findings"
         # Neutral only when a walkthrough was enabled AND generation was
         # genuinely attempted but produced nothing (e.g. the LLM call failed).
         # A disabled walkthrough, or a review skipped before any generation

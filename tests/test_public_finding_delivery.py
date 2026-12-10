@@ -55,6 +55,7 @@ def publish(monkeypatch, tmp_path):
     provider.get_all_bot_threads.return_value = []
     provider.get_unresolved_bot_threads.return_value = []
     provider.find_bot_comment.return_value = 10
+    provider.start_check_run.return_value = 12
     provider.post_review.return_value = [111, 112, 113]
     config = MiraConfig()
     config.review.pr_summary = "append"
@@ -221,7 +222,9 @@ async def test_accepted_unanchorable_range_remains_visible_for_action(publish, s
         comments=[comment],
         coverage_manifest=_manifest(_accepted(comment, "acme/api", "api.py", reason)),
     )
-    provider, manifest = await publish(result)
+    provider, manifest = await publish(result, deferred_notes=[])
+    concluded = provider.finish_check_run.await_args
+    assert concluded.kwargs["title"] == "Code Review Completed with Findings"
 
     verdict = manifest["technical_verdict"]
     assert verdict["counts"] == {"new": 0, "pending": 1, "discarded": 0, "prior": 0}
