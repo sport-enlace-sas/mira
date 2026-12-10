@@ -106,6 +106,45 @@ def _flow_diagrams_lines(flows: list[dict], *, retrying: bool, failed: bool, url
     return lines
 
 
+_IMPLEMENTATION_SENTENCE = re.compile(
+    r"^(?:(?:the|a|an|shared|updated|new)\s+)?(?:[\w-]+\s+){0,3}"
+    r"(?:facades?|schemas?|type (?:definitions?|aliases)|shared contracts?|test fixtures?|"
+    r"mappers?|adapters?|documentation)\s+"
+    r"(?:add|expos|describ|defin|introduc|register|export|import)\w*\b",
+    re.I,
+)
+_READER_OUTCOME = re.compile(
+    r"\b(?:users?|staff|operators?|members?|players?|customers?|reviewers?|merchants?|"
+    r"clients?|consumers?|callers?|visitors?|subscribers?|administrators?)\b",
+    re.I,
+)
+_QUALIFICATION = re.compile(
+    r"\b(?:only|unless|except|before|after|requires?|must|cannot|never|without|rejects?|"
+    r"denies|blocked|fails?|however|otherwise|instead|if|when|until)\b|"
+    r"\b(?:for|to|from|by)\s+(?:the |an? )?" + _READER_OUTCOME.pattern,
+    re.I,
+)
+
+
+def _summary_for_cover(value: str) -> tuple[str, str]:
+    """Fold code-structure notes only when a reader's outcome stands on its own."""
+    if re.search(r"\b(?:e\.g|i\.e|etc|(?:[A-Z]\.)+[A-Z])\.\s+[A-Z]", value):
+        return value, ""
+    sentences = re.split(r"(?<=[.!?])\s+(?=[A-Z])", value)
+    visible = [
+        sentence
+        for sentence in sentences
+        if not _IMPLEMENTATION_SENTENCE.match(sentence) or _QUALIFICATION.search(sentence)
+    ]
+    if len(visible) == len(sentences) or not any(
+        _READER_OUTCOME.search(s)
+        and not re.match(r"(?:To verify|To check|Verify|Check|Try)\b", s, re.I)
+        for s in visible
+    ):
+        return value, ""
+    return " ".join(visible), value
+
+
 def narrative_status_lines(
     summary: str,
     diagram: str | None,
@@ -134,7 +173,7 @@ def narrative_status_lines(
         if retrying
         else "Pending"
     )
-    product = summary or product_summary
+    product, full_description = _summary_for_cover(summary or product_summary)
     if product:
         intro = _public_prose(product, 700)
     elif failed:
@@ -166,6 +205,24 @@ def narrative_status_lines(
     def fits(extra: list[str]) -> bool:
         return len("\n".join([*start, *extra, *end]).encode()) <= _NARRATIVE_BYTES
 
+    if full_description:
+        detail = [
+            "",
+            "**Full change description**",
+            "",
+            _public_prose(full_description, _NARRATIVE_BYTES),
+        ]
+        if fits(detail):
+            start.extend(detail)
+        elif not report_url:
+            excerpt = [
+                "",
+                "**Extended change description (excerpt)**",
+                "",
+                _public_prose(full_description, 700),
+            ]
+            if fits(excerpt):
+                start.extend(excerpt)
     if diagram:
         technical = [
             "",
@@ -1591,7 +1648,17 @@ def build_compact_audit_report(
         )
 
     elif walkthrough.summary:
-        cover.extend([_public_prose(walkthrough.summary, 700), ""])
+        product, full_description = _summary_for_cover(walkthrough.summary)
+        cover.extend([_public_prose(product, 700), ""])
+        if full_description:
+            parts.extend(
+                [
+                    "",
+                    "**Full change description**",
+                    "",
+                    _public_prose(full_description, _NARRATIVE_BYTES),
+                ]
+            )
     if scope := _scope_line(impact, narrative_flows):
         cover.extend(["", scope])
     if coverage_manifest is not None and technical_verdict is not None:

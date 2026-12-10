@@ -669,3 +669,62 @@ def test_generated_summary_cannot_supply_clickable_actions_or_disclosure_markup(
     assert "https://example.test" not in visible and "www.example.test" not in visible
     assert "#42" not in visible and "@team" not in visible
     assert "&lt;details&gt;" in visible and "Approval confidence 5/5" in visible
+
+
+@pytest.mark.parametrize("deferred", [True, False])
+def test_mixed_product_and_implementation_summary_keeps_actions_visible(deferred):
+    first = "Staff can open a payment alert and land on the specific error."
+    internal = "The payment facade adds classification entry points."
+    contract = "Shared contracts add audit categories and response types."
+    action = "To verify this, open an alert for a known provider."
+    story = " ".join((first, internal, contract, action))
+    options = (
+        {"pending_narrative_diagram": False, "product_summary": story}
+        if deferred
+        else {"walkthrough": WalkthroughResult(summary=story)}
+    )
+    body = _render(**options)
+    visible = _visible_comment(body)
+    assert first in visible and action in visible
+    assert internal not in visible and contract not in visible
+    assert story in body and "Full change description" in body
+    if deferred:
+        updated = replace_narrative_section(
+            body,
+            HEAD,
+            narrative_status_lines(story, None, diagram_requested=False, retrying=False),
+            base_sha=BASE,
+        )
+        assert updated and story in updated and internal not in _visible_comment(updated)
+
+
+def test_consumer_contracts_and_conditions_keep_their_meaning_on_the_cover():
+    for story in (
+        "The payment facade adds new entry points. Shared contracts add audit categories.",
+        "Clients now receive an error before a duplicate refund is issued. The API contract requires a refund key.",
+        "Members can submit requests online. The shared schema rejects requests without approval.",
+        "Members can submit requests online. The adapter exposes the approval form when a request is eligible.",
+        "Members can submit requests online. The schema adds an appeal option for customers.",
+        "The payment facade adds token fields. To verify the client, check its request.",
+        "Staff can open alerts. The mapper adds v1.2 support in payments.facade.ts, e.g. U.S. accounts.",
+        "The back office opens the item's details, e.g. on mobile. Previously it opened the overview.",
+    ):
+        body = _render(walkthrough=WalkthroughResult(summary=story))
+        assert story in _visible_comment(body) and "Full change description" not in body
+
+
+@pytest.mark.parametrize("deferred", [True, False])
+def test_long_mixed_story_keeps_its_final_action_and_full_evidence(deferred):
+    first = "Staff can open a provider alert from the back office."
+    internal = "Shared contracts add " + ", ".join(f"sample{n}" for n in range(100)) + "."
+    action = "To verify it, open an alert with an error and no higher-priority operation."
+    story = " ".join((first, internal, action))
+    assert len(story) > 700
+    options = (
+        {"pending_narrative_diagram": True, "product_summary": story}
+        if deferred
+        else {"walkthrough": WalkthroughResult(summary=story)}
+    )
+    report = _render(**options)
+    assert action in _visible_comment(report) and internal not in _visible_comment(report)
+    assert story in report
