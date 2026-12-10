@@ -166,6 +166,7 @@ def capture(case: dict, mirrors: Path, defaults: list[dict]):
     import yaml
 
     from mira.core.review_snapshot import ReviewSnapshot, parse_exclusions, parse_name_status
+    from mira.core.review_surfaces import registered_web_files
 
     repository = mirror(mirrors, case["repository"])
     base, head = case["base"], case["head"]
@@ -230,7 +231,12 @@ def capture(case: dict, mirrors: Path, defaults: list[dict]):
         )
     )
     return ReviewSnapshot(
-        git_patch.decode("utf-8", errors="replace"), inventory, policy, merge_base, policy_source
+        git_patch.decode("utf-8", errors="replace"),
+        inventory,
+        policy,
+        merge_base,
+        policy_source,
+        registered_web_files(git(repository, "ls-tree", "-rz", "--name-only", head)),
     ), digest
 
 
@@ -1197,19 +1203,19 @@ def preflight(args, shared_database):
 
 def write_blind_markdown(path, bundle):
     lines = [
-        "# Revisión ciega de MIRA",
+        "# Blind review of MIRA findings",
         "",
-        "Las observaciones están numeradas desde 0. Usa el identificador de revisión y el índice al adjudicar cada una.",
+        "Observations are numbered from zero. Record the review ID and observation number with each decision.",
         "",
     ]
     for card in sorted(bundle["cards"], key=lambda row: row["case"]):
-        lines.extend([f"## Caso {card['case']} · Revisión {card['run']}", ""])
+        lines.extend([f"## Case {card['case']} · Review {card['run']}", ""])
         if not card["observations"]:
-            lines.extend(["Sin observaciones.", ""])
+            lines.extend(["No observations.", ""])
         for index, item in enumerate(card["observations"]):
             title = " ".join((item.get("title") or "").split())
             source = f"{item.get('path')}:{item.get('line')}".replace("\x60", "'")
-            lines.extend([f"### Observación {index} · {title}", "", f"\x60{source}\x60", ""])
+            lines.extend([f"### Observation {index} · {title}", "", f"\x60{source}\x60", ""])
             lines.extend("> " + line for line in (item.get("body") or "").splitlines())
             lines.append("")
     with tempfile.NamedTemporaryFile(

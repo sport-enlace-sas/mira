@@ -44,7 +44,7 @@ class TestRunner:
         key = os.environ.get("MIRA_CI_AWS_ACCESS_KEY_ID")
         secret = os.environ.get("MIRA_CI_AWS_SECRET_ACCESS_KEY")
         if bool(key) != bool(secret):
-            raise TestRunnerError("Faltan credenciales del ejecutor de tests")
+            raise TestRunnerError("The test runner credentials are missing")
         session = boto3.Session(
             aws_access_key_id=key,
             aws_secret_access_key=secret,
@@ -62,22 +62,20 @@ class TestRunner:
         self, target: PullTarget, request_id: str, suite: str, actor: str, token: str
     ) -> dict:
         if f"{target.owner}/{target.repo}".lower() != REPOSITORY:
-            raise TestRunnerError("Este ejecutor está configurado para Gannar", 409)
+            raise TestRunnerError("This runner is configured for Gannar", 409)
         if target.draft:
-            raise TestRunnerError("Los tests internos requieren un PR fuera de borrador", 409)
+            raise TestRunnerError("Internal tests require a PR that is ready for review", 409)
         if target.base_ref not in {"dev", "main"}:
-            raise TestRunnerError("Los tests internos están configurados para dev y main", 409)
+            raise TestRunnerError("Internal tests are configured for dev and main", 409)
 
         from botocore.exceptions import BotoCoreError, ClientError
 
         if not _SNAPSHOT_SLOT.acquire(blocking=False):
-            raise TestRunnerError("Se está preparando otro snapshot. Inténtalo más tarde.", 409)
+            raise TestRunnerError("Another snapshot is being prepared. Try again later.", 409)
         try:
             key = prepare_snapshot(self.s3, self.bucket, target, token)
         except (BotoCoreError, ClientError, OSError, subprocess.SubprocessError) as exc:
-            raise TestRunnerError(
-                "No se pudo preparar el código exacto del PR para el ejecutor"
-            ) from exc
+            raise TestRunnerError("The test runner could not prepare the exact PR source") from exc
         finally:
             _SNAPSHOT_SLOT.release()
 
@@ -101,12 +99,10 @@ class TestRunner:
             )
         except ClientError as exc:
             if exc.response.get("Error", {}).get("Code") == "AccountLimitExceededException":
-                raise TestRunnerError(
-                    "El ejecutor está ocupado. Inténtalo más tarde.", 409
-                ) from exc
-            raise TestRunnerError("AWS no pudo iniciar los tests internos") from exc
+                raise TestRunnerError("The test runner is busy. Try again later.", 409) from exc
+            raise TestRunnerError("AWS could not start the internal tests") from exc
         except BotoCoreError as exc:
-            raise TestRunnerError("AWS no pudo iniciar los tests internos") from exc
+            raise TestRunnerError("AWS could not start the internal tests") from exc
 
         return self._public(result["build"])
 
@@ -119,7 +115,7 @@ class TestRunner:
                 return []
             builds = self.client.batch_get_builds(ids=ids)["builds"]
         except (BotoCoreError, ClientError) as exc:
-            raise TestRunnerError("AWS no pudo consultar las ejecuciones internas") from exc
+            raise TestRunnerError("AWS could not retrieve the internal test runs") from exc
         by_id = {build["id"]: build for build in builds}
         return [self._public(by_id[build_id]) for build_id in ids if build_id in by_id]
 

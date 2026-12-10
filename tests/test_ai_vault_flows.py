@@ -99,7 +99,7 @@ def test_vault_encrypts_and_authenticates_identity(store):
     assert "test-secret" not in ciphertext
     assert "test-secret" not in json.dumps(store.connections() + store.credentials(cid))
     store.execute("UPDATE ai_credentials SET ciphertext=? WHERE id=?", (ciphertext, second))
-    with pytest.raises(ValueError, match="No se puede abrir"):
+    with pytest.raises(ValueError, match="Cannot open the credential"):
         Vault(store).read(second)
     assert (store.root / "vault.key").stat().st_mode & 0o777 == 0o600
 
@@ -107,7 +107,7 @@ def test_vault_encrypts_and_authenticates_identity(store):
 def test_missing_key_never_replaces_existing_ciphertext(store):
     cid, credential = connection(store)
     (store.root / "vault.key").unlink()
-    with pytest.raises(ValueError, match="respaldo|recuperación"):
+    with pytest.raises(ValueError, match="backup|recovery"):
         Vault(store).read(credential)
     assert not (store.root / "vault.key").exists()
 
@@ -983,7 +983,7 @@ def test_activation_requires_verified_models_and_database_failure_is_closed(stor
     cid, credential = connection(store)
     chain(store, cid, ("gpt-6.1-sol",))
     runtime = AIRuntime(store)
-    with pytest.raises(ValueError, match="Comprueba"):
+    with pytest.raises(ValueError, match="Verify"):
         runtime.activate(1)
     store.set_state(f"access:{credential}:gpt-6.1-sol:off", {"status": "verified"})
     runtime.activate(1)
@@ -1004,6 +1004,36 @@ def api_client(store, user):
 
     app.include_router(create_ai_router(store.db))
     return TestClient(app)
+
+
+def test_run_views_translate_historical_system_actions_and_preserve_operator_names(store):
+    old = {
+        "id": "past",
+        "created_at": 123,
+        "flow_id": "diagnostic",
+        "steps": [
+            {
+                "node_id": "connection-test",
+                "node_name": "Prueba de conexión",
+                "action": "Reconectar o rotar la credencial",
+            },
+            {
+                "node_id": "custom",
+                "node_name": "Prueba de conexión",
+                "action": "La solicitud requiere aproximadamente 1200 tokens y el nodo admite 900. Ajusta el contexto o elige otro modelo",
+            },
+        ],
+    }
+    store.save_run(old)
+    with api_client(store, SimpleNamespace(id=1, is_admin=True)) as client:
+        listed = client.get("/api/ai/runs").json()
+        detail = client.get("/api/ai/runs/past").json()
+    assert listed == [detail]
+    first, second = detail["steps"]
+    assert first["node_name"] == "Connection test" and "rotate" in first["action"]
+    assert second["node_name"] == "Prueba de conexión"
+    assert "1200 tokens" in second["action"] and "supports 900" in second["action"]
+    assert json.loads(store.rows("SELECT data FROM ai_runs WHERE id=?", ("past",))[0][0]) == old
 
 
 def test_catalog_keeps_verified_unlisted_models_after_native_refresh(store, monkeypatch):
@@ -1223,7 +1253,7 @@ def test_delete_connection_requires_permissions_and_removes_only_owned_sessions(
         assert store.connection(cid)["active_credential"] == ""
         assert client.delete(path).status_code == 204
     assert store.connection(other)["active_credential"] == other_credential
-    with pytest.raises(ValueError, match="Conexión inexistente"):
+    with pytest.raises(ValueError, match="Connection not found"):
         store.connection(cid)
 
 
@@ -1275,7 +1305,7 @@ def test_postgres_retirement_preserves_the_current_flow_and_its_history(tmp_path
     flow_id = chain(store, cid, models=("test-model",))
     old = store.flow(flow_id)
 
-    with pytest.raises(ConflictError, match="flujo publicado"):
+    with pytest.raises(ConflictError, match="published flow"):
         store.delete_credential(cid, active, 1)
     assert store.connection(cid)["active_credential"] == active
 
@@ -1623,7 +1653,7 @@ def test_imported_renewable_sessions_cannot_be_forked_or_reintroduced_after_refr
     secret["auth"] = fresh
     Vault(store).update(credential, revision, secret)
     for duplicate in (old, fresh):
-        with pytest.raises(ConflictError, match="sesión ya existe"):
+        with pytest.raises(ConflictError, match="session already exists"):
             Vault(store).stage(cid, "session", duplicate, 1)
     assert len(store.credentials(cid)) == 1
     assert Vault(store).read(credential)[0]["auth"] == fresh

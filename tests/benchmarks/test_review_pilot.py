@@ -128,7 +128,7 @@ def test_blind_markdown_gives_reviewers_human_readable_observations(tmp_path):
     report = tmp_path / "blind-review.md"
     write_blind_markdown(report, bundle)
     body = report.read_text()
-    assert "Observación 0" in body
+    assert "Observation 0" in body and "Blind review" in body
     assert "payment.ts:2" in body
     assert "baseline" not in body and "candidate" not in body
 

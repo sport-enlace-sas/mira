@@ -35,7 +35,7 @@ import {
 import { useAuth } from "@/lib/auth"
 import { useDocumentTitle } from "@/lib/hooks"
 
-import { connectionState, effortNames, efforts, friendlyError, providerNames, selectClass, statusLabel } from "./ai-display"
+import { connectionLabels, connectionState, effortNames, efforts, friendlyError, issueLabels, providerNames, selectClass, statusLabel } from "./ai-display"
 import { FlowEditor } from "./ai-flow-editor"
 import { SessionUsagePanel } from "./ai-session-usage"
 
@@ -55,41 +55,28 @@ function Label({
   )
 }
 const date = (value?: number | null) =>
-  value ? new Date(value * 1000).toLocaleString() : "Sin comprobar"
+  value ? new Date(value * 1000).toLocaleString("en-US") : "Not checked"
 const phaseNames: Record<string, string> = {
-  waiting_for_session: "Esperando disponibilidad de la cuenta",
-  requesting: "Proveedor procesando la solicitud",
-  saving: "Guardando el estado de la conexión",
+  waiting_for_session: "Waiting for the account to become available",
+  requesting: "Provider is processing the request",
+  saving: "Saving connection status",
 }
 
 const scenarioNames: Record<string, string> = {
-  review: "Revisión de PR",
-  security: "Seguridad",
-  indexing: "Indexación",
+  review: "PR review",
+  security: "Security",
+  indexing: "Indexing",
   walkthrough: "Walkthrough",
-  summary: "Resúmenes",
-  self_critique: "Autocrítica",
-  fix_verification: "Verificación de correcciones",
-  conversation: "Conversaciones",
-  thread_reply: "Respuestas a hilos",
-  learning: "Aprendizaje",
-  dependencies: "Dependencias",
-  overlap: "Solapamientos",
-  diagnostic: "Prueba de conexión",
+  summary: "Summaries",
+  self_critique: "Self-critique",
+  fix_verification: "Fix verification",
+  conversation: "Conversations",
+  thread_reply: "Thread replies",
+  learning: "Learning",
+  dependencies: "Dependencies",
+  overlap: "PR overlap",
+  diagnostic: "Connection test",
 }
-const causeNames: Record<string, string> = {
-  quota: "Cuota del modelo agotada",
-  auth: "Acceso no válido",
-  access: "Modelo no disponible para esta cuenta",
-  timeout: "Tiempo de espera agotado",
-  invalid: "Respuesta no válida",
-  context_incompatible: "Contexto insuficiente",
-  reasoning_incompatible: "Razonamiento no compatible",
-  tools_incompatible: "Herramientas no compatibles",
-  connection_disabled: "Conexión desactivada",
-  cancelled: "Solicitud cancelada",
-}
-
 export function RunTrace({ run }: { run: Run }) {
   return (
     <Card className="overflow-hidden rounded-2xl">
@@ -107,8 +94,8 @@ export function RunTrace({ run }: { run: Run }) {
         </div>
         <p className="text-xs text-muted-foreground">
           {run.mode === "simulation"
-            ? "Simulación · sin solicitudes a los proveedores"
-            : "Prueba real · con consumo del proveedor"}{" "}
+            ? "Simulation · no provider requests"
+            : "Live test · uses provider quota"}{" "}
           · {date(run.created_at)}
         </p>
       </CardHeader>
@@ -141,36 +128,36 @@ export function RunTrace({ run }: { run: Run }) {
                 {step.cause && (
                   <div className="rounded-lg bg-muted/40 p-2.5 text-xs">
                     <p className="font-medium">
-                      {causeNames[step.cause] || step.cause}
+                      {issueLabels[step.cause] || step.cause}
                     </p>
                     <p className="mt-1 text-muted-foreground">
                       {step.action}
                       {step.reset_at
-                        ? ` · reinicio informado: ${date(step.reset_at)}`
+                        ? ` · reported reset: ${date(step.reset_at)}`
                         : step.retry_at
-                          ? ` · próximo intento: ${date(step.retry_at)}`
+                          ? ` · next attempt: ${date(step.retry_at)}`
                           : ""}
                     </p>
                   </div>
                 )}
                 <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
-                  <span>Intento {step.attempt}</span>
+                  <span>Attempt {step.attempt}</span>
                   <span>
                     {step.result === "running"
-                      ? phaseNames[step.phase || ""] || "Preparando solicitud"
+                      ? phaseNames[step.phase || ""] || "Preparing request"
                       : step.result === "skipped"
-                        ? "Sin ejecutar"
+                        ? "Not run"
                         : `${(step.duration_ms / 1000).toFixed(1)} s`}
                   </span>
                   <span>
-                    Entrada:{" "}
-                    {step.usage.prompt_tokens?.toLocaleString() ??
-                      "no informada"}{" "}
-                    · salida:{" "}
-                    {step.usage.completion_tokens?.toLocaleString() ??
-                      "no informada"}
+                    Input:{" "}
+                    {step.usage.prompt_tokens?.toLocaleString("en-US") ??
+                      "not reported"}{" "}
+                    · output:{" "}
+                    {step.usage.completion_tokens?.toLocaleString("en-US") ??
+                      "not reported"}
                   </span>
-                  {step.refresh_attempted && <span>Renovación intentada</span>}
+                  {step.refresh_attempted && <span>Renewal attempted</span>}
                 </div>
               </div>
             </li>
@@ -178,10 +165,10 @@ export function RunTrace({ run }: { run: Run }) {
         </ol>
         <details className="text-xs text-muted-foreground">
           <summary className="cursor-pointer">
-            Identificadores de soporte
+            Support IDs
           </summary>
           <p className="mt-2 break-all">
-            Ejecución {run.id} · versión del flujo {run.flow_version}
+            Run {run.id} · flow version {run.flow_version}
             {run.job_id ? ` · job ${run.job_id}` : ""}
           </p>
         </details>
@@ -196,10 +183,10 @@ const pendingTone =
   "border-amber-500/20 bg-amber-500/10 text-amber-700 dark:text-amber-300"
 
 const credentialKind: Record<string, string> = {
-  session: "Sesión",
-  api_key: "Clave API",
-  oauth_token: "Token OAuth",
-  aws: "Credencial AWS",
+  session: "Session",
+  api_key: "API key",
+  oauth_token: "OAuth token",
+  aws: "AWS credential",
 }
 
 type ConnectionControls = {
@@ -244,7 +231,7 @@ function SessionCard({
   const autoCatalog = active && connection.enabled && connection.provider === "codex-cli" && session.status === "ready"
   const expired = !!session.expires_at && session.expires_at <= now
   const providerName = providerNames[connection.provider] || connection.provider
-  const label = credentialKind[session.kind] || "Sesión"
+  const label = credentialKind[session.kind] || "Session"
   const reference = session.id.slice(0, 8)
   const running = diagnostic?.status === "running"
   const disabled = busy || testing
@@ -303,7 +290,7 @@ function SessionCard({
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
               <span className="font-medium">
-                {label} de {providerName}
+                {providerName} · {label}
               </span>
               <span className="rounded border bg-muted/40 px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
                 {reference}
@@ -313,18 +300,18 @@ function SessionCard({
                   variant="outline"
                   className={connection.enabled ? successTone : ""}
                 >
-                  {connection.enabled ? "En uso" : "Seleccionada"}
+                  {connection.enabled ? "In use" : "Selected"}
                 </Badge>
               )}
             </div>
             <p className="text-xs text-muted-foreground">
               {session.renewable
-                ? "Renovación automática"
-                : "Renovación manual"}
+                ? "Automatic renewal"
+                : "Manual renewal"}
               {" · "}
               {session.checked_at
-                ? `Probada el ${date(session.checked_at)}`
-                : "Pendiente de prueba"}
+                ? `Tested on ${date(session.checked_at)}`
+                : "Awaiting test"}
             </p>
           </div>
           <Badge
@@ -336,7 +323,7 @@ function SessionCard({
             }
           >
             {expired && !session.renewable
-              ? "Vencida"
+              ? "Expired"
               : statusLabel[session.status] || session.status}
           </Badge>
         </summary>
@@ -346,33 +333,33 @@ function SessionCard({
           )}
           <dl className="grid grid-cols-2 gap-3 rounded-lg border bg-muted/20 p-3 text-xs sm:grid-cols-3">
             <div>
-              <dt className="text-muted-foreground">Guardada</dt>
+              <dt className="text-muted-foreground">Saved</dt>
               <dd className="mt-1">{date(session.created_at)}</dd>
             </div>
             <div>
-              <dt className="text-muted-foreground">Vigencia informada</dt>
+              <dt className="text-muted-foreground">Reported expiration</dt>
               <dd className="mt-1">
-                {session.expires_at ? date(session.expires_at) : "Sin fecha"}
+                {session.expires_at ? date(session.expires_at) : "No date"}
               </dd>
             </div>
             <div>
-              <dt className="text-muted-foreground">Revisión</dt>
+              <dt className="text-muted-foreground">Revision</dt>
               <dd className="mt-1 tabular-nums">{session.revision}</dd>
             </div>
           </dl>
           <div className="space-y-3 rounded-lg border bg-background p-3 sm:p-4">
             <h4 className="flex items-center gap-2 text-sm font-semibold">
               <FlaskConical className="size-4 text-muted-foreground" />
-              Probar esta sesión
+              Test this session
             </h4>
             <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_10rem]">
               <div className="space-y-1.5">
-                <Label htmlFor={`model-${session.id}`}>Modelo</Label>
+                <Label htmlFor={`model-${session.id}`}>Model</Label>
                 <Input
                   id={`model-${session.id}`}
                   list={`models-${session.id}`}
                   value={model}
-                  placeholder="Selecciona o escribe un modelo"
+                  placeholder="Choose a model or enter its ID"
                   disabled={disabled}
                   onChange={(event) => setModel(event.target.value)}
                 />
@@ -385,7 +372,7 @@ function SessionCard({
                 </datalist>
               </div>
               <div className="space-y-1.5">
-                <Label htmlFor={`effort-${session.id}`}>Razonamiento</Label>
+                <Label htmlFor={`effort-${session.id}`}>Reasoning</Label>
                 <select
                   id={`effort-${session.id}`}
                   className={selectClass}
@@ -412,30 +399,30 @@ function SessionCard({
                 ) : (
                   <FlaskConical className="size-4" />
                 )}
-                Probar modelo
+                Test model
               </Button>
               {!active && canManage && (
                 <Button
                   disabled={!canProbe}
                   onClick={() => void action(() => probe("rotation"))}
                 >
-                  <ShieldCheck className="size-4" /> Probar y activar
+                  <ShieldCheck className="size-4" /> Test and activate
                 </Button>
               )}
               {!connection.enabled && (
                 <span className="self-center text-xs text-muted-foreground">
-                  Habilita la conexión para probar.
+                  Enable the connection to test it.
                 </span>
               )}
             </div>
             <details className="group/prompt rounded-lg border">
               <summary className="flex cursor-pointer list-none items-center justify-between gap-2 p-3 text-sm font-medium focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
-                Mensaje de prueba
+                Test message
                 <ChevronDown className="size-4 transition-transform group-open/prompt:rotate-180 motion-reduce:transition-none" />
               </summary>
               <div className="space-y-2 border-t p-3">
                 <Label htmlFor={`prompt-${session.id}`}>
-                  Mensaje para el modelo
+                  Message for the model
                 </Label>
                 <textarea
                   id={`prompt-${session.id}`}
@@ -444,7 +431,7 @@ function SessionCard({
                   disabled={disabled}
                   onChange={(event) => setPrompt(event.target.value)}
                   className="min-h-20 w-full rounded-md border border-input bg-background p-2.5 text-sm focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
-                  placeholder="Escribe un mensaje corto"
+                  placeholder="Enter a short message"
                 />
                 <Button
                   variant="outline"
@@ -453,12 +440,12 @@ function SessionCard({
                     void action(() => probe("model", prompt.trim()))
                   }
                 >
-                  Enviar mensaje
+                  Send message
                 </Button>
               </div>
             </details>
             <p className="text-xs text-muted-foreground">
-              Las pruebas hacen solicitudes reales y consumen cuota.
+              Tests send real requests and use provider quota.
             </p>
           </div>
           {diagnostic && (
@@ -469,7 +456,7 @@ function SessionCard({
               {running ? (
                 <div className="flex flex-wrap items-center gap-3">
                   <p className="flex items-center gap-2 text-sm">
-                    <Loader2 className="size-4 animate-spin" /> Prueba en curso
+                    <Loader2 className="size-4 animate-spin" /> Test in progress
                   </p>
                   <Button
                     variant="outline"
@@ -479,7 +466,7 @@ function SessionCard({
                       void action(() => aiApi.cancelDiagnostic(diagnostic.id))
                     }
                   >
-                    Cancelar prueba
+                    Cancel test
                   </Button>
                 </div>
               ) : (
@@ -500,7 +487,7 @@ function SessionCard({
                   {diagnostic.result && (
                     <details className="rounded-lg border">
                       <summary className="cursor-pointer p-3 text-sm font-medium">
-                        Ver recorrido
+                        View trace
                       </summary>
                       <div className="border-t p-2 sm:p-3">
                         <RunTrace run={diagnostic.result} />
@@ -514,7 +501,7 @@ function SessionCard({
           <details className="group/catalog rounded-lg border bg-background">
             <summary className="flex cursor-pointer list-none items-center justify-between gap-2 p-3 text-sm font-medium focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
               <span>
-                Modelos y comprobaciones{" "}
+                Models and checks{" "}
                 <span className="text-xs text-muted-foreground">
                   ({models.length})
                 </span>
@@ -536,18 +523,18 @@ function SessionCard({
                   })
                 }
               >
-                <RefreshCw className="size-3.5" /> Actualizar catálogo
+                <RefreshCw className="size-3.5" /> Refresh catalog
               </Button>
               <div className="space-y-1 text-xs text-muted-foreground">
-                {autoCatalog && <p>Actualización automática cada hora</p>}
-                {modelCatalog?.checked_at != null && <p>Última consulta válida · {date(modelCatalog.checked_at)}</p>}
+                {autoCatalog && <p>Refreshes automatically every hour</p>}
+                {modelCatalog?.checked_at != null && <p>Last successful check · {date(modelCatalog.checked_at)}</p>}
                 {modelCatalog?.cause === "catalog_unavailable" && (
-                  <p role="status">El proveedor no respondió al último intento. Se conserva el listado disponible.</p>
+                  <p role="status">The provider did not respond to the last request. Showing the last available list.</p>
                 )}
               </div>
               {models.length === 0 && (
                 <p className="text-xs text-muted-foreground">
-                  Puedes escribir el identificador del modelo para probarlo.
+                  Enter the model ID to test it.
                 </p>
               )}
               <div className="max-h-72 divide-y overflow-auto rounded-lg border empty:hidden">
@@ -556,7 +543,7 @@ function SessionCard({
                     <p className="font-mono break-all">{entry.id}</p>
                     {connection.provider === "codex-cli" && (
                       <p className="text-muted-foreground">
-                        {entry.source === "codex:model/list" ? "Listado por Codex" : "Referencia de MIRA"}
+                        {entry.source === "codex:model/list" ? "Listed by Codex" : "MIRA reference"}
                       </p>
                     )}
                     {Object.entries(entry.access || {}).map(
@@ -570,7 +557,7 @@ function SessionCard({
                     )}
                     {entry.quota?.until && entry.quota.until > now && (
                       <p className="text-muted-foreground">
-                        Próximo intento desde {date(entry.quota.until)}
+                        Next attempt available at {date(entry.quota.until)}
                       </p>
                     )}
                   </div>
@@ -585,8 +572,8 @@ function SessionCard({
           type="button"
           size="icon"
           variant="outline"
-          aria-label={`Eliminar ${label.toLowerCase()} de ${providerName} ${reference}`}
-          title="Eliminar sesión"
+          aria-label={`Delete ${providerName} ${label} ${reference}`}
+          title="Delete session"
           disabled={busy || running}
           className="absolute top-4 right-3 size-10 text-destructive hover:text-destructive"
           onClick={() => {
@@ -612,10 +599,10 @@ function SessionCard({
         }}
         destructive
         loading={busy}
-        title="¿Eliminar esta sesión?"
-        description={`La sesión ${reference} de ${providerName} se eliminará de MIRA. Los informes anteriores seguirán disponibles.${active ? " Si la conexión está en un flujo publicado, activa otra sesión primero." : ""}`}
-        confirmLabel="Eliminar sesión"
-        cancelLabel="Cancelar"
+        title="Delete this session?"
+        description={`The ${providerName} session ${reference} will be deleted from MIRA. Earlier reports will remain available.${active ? " If a published flow uses this connection, activate another session first." : ""}`}
+        confirmLabel="Delete session"
+        cancelLabel="Cancel"
         onConfirm={() =>
           void action(async () => {
             setConfirm(false)
@@ -705,7 +692,7 @@ function ConnectionCard({
       try {
         value = JSON.parse(secret)
       } catch {
-        throw new Error("El archivo debe contener JSON válido.")
+        throw new Error("The file must contain valid JSON.")
       }
     }
     await aiApi.importCredential(connection.id, kind, value)
@@ -730,13 +717,13 @@ function ConnectionCard({
           <div className="min-w-0">
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
               <h3 className="font-semibold wrap-anywhere">{connection.name}</h3>
-              <Badge variant="outline" className={state === "Lista para usar" ? successTone : connection.enabled ? pendingTone : "text-muted-foreground"}>
-                {state}
+              <Badge variant="outline" className={state === "ready" ? successTone : connection.enabled ? pendingTone : "text-muted-foreground"}>
+                {connectionLabels[state]}
               </Badge>
             </div>
             <p className="text-xs text-muted-foreground">
               {providerName} · {sessions.length}{" "}
-              {sessions.length === 1 ? "sesión" : "sesiones"}
+              {sessions.length === 1 ? "session" : "sessions"}
             </p>
           </div>
         </div>
@@ -748,7 +735,7 @@ function ConnectionCard({
               aria-expanded={adding}
               onClick={() => setAdding((value) => !value)}
             >
-              <Plus aria-hidden="true" className="size-4" /> {adding ? "Cerrar formulario" : "Añadir sesión"}
+              <Plus aria-hidden="true" className="size-4" /> {adding ? "Close form" : "Add session"}
             </Button>
             <Button
               className="h-8"
@@ -770,14 +757,14 @@ function ConnectionCard({
                 })
               }
             >
-              {connection.enabled ? "Desactivar" : "Habilitar"}
+              {connection.enabled ? "Disable" : "Enable"}
             </Button>
             {sessions.length === 0 && (
               <Button
                 size="icon"
                 variant="outline"
-                aria-label={`Eliminar conexión ${connection.name}`}
-                title="Eliminar conexión"
+                aria-label={`Delete connection ${connection.name}`}
+                title="Delete connection"
                 className="size-8 text-destructive hover:text-destructive"
                 disabled={busy || loginPending}
                 onClick={() => setConfirm(true)}
@@ -804,7 +791,7 @@ function ConnectionCard({
       ))}
       {sessions.length === 0 && (!adding || !canManage) && (
         <p className="px-1 pb-2 text-sm text-muted-foreground">
-          Esta conexión todavía no tiene sesiones.
+          This connection has no sessions yet.
         </p>
       )}
       {canManage && adding && (
@@ -819,7 +806,7 @@ function ConnectionCard({
                 )
               }
             >
-              <KeyRound className="size-4" /> Conectar cuenta de {providerName}
+              <KeyRound className="size-4" /> Connect your account with {providerName}
             </Button>
           )}
           {loginPending && login && (
@@ -828,24 +815,23 @@ function ConnectionCard({
               role="status"
             >
               <p className="text-sm font-medium">
-                Autoriza tu cuenta de {providerName}
+                Authorize your account with {providerName}
               </p>
               {login.url ? (
                 <Button asChild variant="outline" size="sm">
                   <a href={login.url} target="_blank" rel="noreferrer">
-                    Abrir acceso oficial <ExternalLink className="size-3.5" />
+                    Open provider sign-in <ExternalLink className="size-3.5" />
                   </a>
                 </Button>
               ) : (
                 <p className="flex items-center gap-2 text-sm">
-                  <Loader2 className="size-4 animate-spin" /> Preparando el
-                  enlace…
+                  <Loader2 className="size-4 animate-spin" /> Preparing sign-in link…
                 </p>
               )}
               {login.user_code && (
                 <div className="rounded-lg border bg-background p-3">
                   <p className="text-xs text-muted-foreground">
-                    Introduce este código en la página de Codex
+                    Enter this code on the Codex sign-in page
                   </p>
                   <code className="text-xl font-semibold tracking-widest">
                     {login.user_code}
@@ -855,7 +841,7 @@ function ConnectionCard({
               {connection.provider === "claude-cli" && (
                 <div className="space-y-2">
                   <Label htmlFor={`login-code-${connection.id}`}>
-                    Código de autorización de Claude
+                    Claude authorization code
                   </Label>
                   <div className="flex flex-wrap gap-2">
                     <Input
@@ -876,15 +862,15 @@ function ConnectionCard({
                         })
                       }
                     >
-                      Enviar código
+                      Submit code
                     </Button>
                   </div>
                 </div>
               )}
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
                 <span>
-                  Vence a las{" "}
-                  {new Date(login.expires_at * 1000).toLocaleTimeString()}
+                  Expires at{" "}
+                  {new Date(login.expires_at * 1000).toLocaleTimeString("en-US")}
                 </span>
                 <Button
                   variant="outline"
@@ -898,7 +884,7 @@ function ConnectionCard({
                     })
                   }
                 >
-                  Cancelar conexión
+                  Cancel sign-in
                 </Button>
               </div>
             </div>
@@ -907,8 +893,7 @@ function ConnectionCard({
             !loginPending &&
             ["pending", "failed"].includes(login.status) && (
               <p role="status" className="text-sm text-destructive">
-                La autorización venció o falló. Puedes volver a conectar la
-                cuenta.
+                Authorization expired or failed. Reconnect the account to try again.
               </p>
             )}
           <details
@@ -916,11 +901,11 @@ function ConnectionCard({
             className="rounded-lg border"
           >
             <summary className="cursor-pointer p-3 text-sm font-medium">
-              Importar clave o archivo de sesión
+              Import a key or session file
             </summary>
             <div className="space-y-3 border-t p-3">
               <Label htmlFor={`kind-${connection.id}`}>
-                Tipo de credencial
+                Credential type
               </Label>
               <select
                 id={`kind-${connection.id}`}
@@ -932,22 +917,22 @@ function ConnectionCard({
                 }}
               >
                 {connection.provider !== "bedrock" && (
-                  <option value="api_key">Clave API</option>
+                  <option value="api_key">API key</option>
                 )}
                 {native && (
-                  <option value="session">Archivo de sesión JSON</option>
+                  <option value="session">JSON session file</option>
                 )}
                 {connection.provider === "claude-cli" && (
-                  <option value="oauth_token">Token OAuth manual</option>
+                  <option value="oauth_token">Manual OAuth token</option>
                 )}
                 {connection.provider === "bedrock" && (
-                  <option value="aws">Credencial AWS JSON</option>
+                  <option value="aws">AWS credential JSON</option>
                 )}
               </select>
               {["session", "aws"].includes(kind) ? (
                 <Input
                   type="file"
-                  aria-label={`Archivo de credenciales de ${providerName}`}
+                  aria-label={`Credential file for ${providerName}`}
                   accept="application/json,.json"
                   onChange={(event) => {
                     const file = event.target.files?.[0]
@@ -956,13 +941,13 @@ function ConnectionCard({
                       void file
                         .text()
                         .then(setSecret)
-                        .catch(() => setError("No se pudo leer el archivo."))
+                        .catch(() => setError("Couldn't read the file."))
                   }}
                 />
               ) : (
                 <Input
                   type="password"
-                  aria-label={`Clave de ${providerName}`}
+                  aria-label={`Key for ${providerName}`}
                   autoComplete="new-password"
                   value={secret}
                   onChange={(event) => setSecret(event.target.value)}
@@ -973,7 +958,7 @@ function ConnectionCard({
                 disabled={!secret.trim() || disabled}
                 onClick={() => void action(save)}
               >
-                Guardar sesión
+                Save session
               </Button>
             </div>
           </details>
@@ -994,10 +979,10 @@ function ConnectionCard({
         }}
         destructive
         loading={busy}
-        title="¿Eliminar esta conexión?"
-        description={`La conexión «${connection.name}» se eliminará de MIRA. Los informes anteriores seguirán disponibles.`}
-        confirmLabel="Eliminar conexión"
-        cancelLabel="Cancelar"
+        title="Delete this connection?"
+        description={`Connection “${connection.name}” will be deleted from MIRA. Earlier reports will remain available.`}
+        confirmLabel="Delete connection"
+        cancelLabel="Cancel"
         onConfirm={() =>
           void action(async () => {
             setConfirm(false)
@@ -1011,7 +996,7 @@ function ConnectionCard({
 }
 
 export function AIPage() {
-  useDocumentTitle("Configuración de IA")
+  useDocumentTitle("AI settings")
   const { user } = useAuth()
   const [query] = useSearchParams()
   const [now, setNow] = useState(() => Date.now() / 1000)
@@ -1119,7 +1104,7 @@ export function AIPage() {
   }
   const perform = async (input: DiagnosticInput) => {
     if (startingRef.current || diagnostic?.status === "running") {
-      throw new Error("Ya hay una prueba en curso.")
+      throw new Error("A test is already running.")
     }
     startingRef.current = true
     setStartingDiagnostic(true)
@@ -1176,34 +1161,34 @@ export function AIPage() {
     const published = { ...draft, id: result.id, version: draft.version + 1 }
     setFlows((previous) => [...previous.filter((entry) => entry.id !== published.id), {
       id: published.id, name: published.name, version: published.version,
-    }].sort((left, right) => left.name.localeCompare(right.name)))
+    }].sort((left, right) => left.name.localeCompare(right.name, "en-US")))
     setFlow(published)
     setVersions((previous) => [published.version, ...previous])
     setFlowDirty(false)
-    setMessage(draft.id ? "Nueva versión publicada." : "Flujo publicado. Puedes asignarlo a un escenario.")
+    setMessage(draft.id ? "New version published." : "Flow published. You can now assign it to a scenario.")
   }
   const activeConnections = connections.filter(
-    (connection) => connectionState(connection, now) === "Lista para usar"
+    (connection) => connectionState(connection, now) === "ready"
   )
   const assignedCount = Object.keys(assignments).length
   const scenarioCount = Object.keys(status?.scenarios || {}).length
   if (!can("ai.view"))
     return (
       <div className="p-6">
-        Se requiere el permiso ai.view para consultar esta sección.
+        You need the ai.view permission to view this section.
       </div>
     )
   if (!status)
     return (
       <div className="mx-auto max-w-7xl space-y-4 p-6">
-        <h1 className="text-2xl font-semibold">Conexiones y flujos de IA</h1>
+        <h1 className="text-2xl font-semibold">AI connections and flows</h1>
         {error ? (
           <>
             <p role="alert" className="text-sm text-destructive">
               {error}
             </p>
             <Button variant="outline" onClick={() => void action(reload)}>
-              Volver a intentar
+              Try again
             </Button>
           </>
         ) : (
@@ -1212,7 +1197,7 @@ export function AIPage() {
             className="flex items-center gap-2 text-sm text-muted-foreground"
           >
             <Loader2 className="size-4 animate-spin" />
-            Cargando tus conexiones y flujos…
+            Loading your connections and flows…
           </p>
         )}
       </div>
@@ -1225,43 +1210,42 @@ export function AIPage() {
             <Sparkles aria-hidden="true" className="size-5" />
           </span>
           <div className="min-w-0">
-            <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">Conexiones y flujos de IA</h1>
-            <p className="mt-1 text-sm text-muted-foreground">Administra tus cuentas y el orden de los modelos que usa MIRA.</p>
+            <h1 className="text-xl font-semibold tracking-tight sm:text-2xl">AI connections and flows</h1>
+            <p className="mt-1 text-sm text-muted-foreground">Manage your accounts and the order in which MIRA uses models.</p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="outline" className={status.mode === "managed" ? successTone : pendingTone}>
             <Database aria-hidden="true" className="size-3.5" />
-            {status.mode === "managed" ? "Configuración activa" : "Configuración por activar"}
+            {status.mode === "managed" ? "Configuration active" : "Activation pending"}
           </Badge>
           <Button type="button" variant="outline" className="h-8 px-2.5" disabled={busy} onClick={() => void action(reload)}>
-            <RefreshCw aria-hidden="true" className={busy ? "motion-safe:animate-spin" : undefined} />Actualizar
+            <RefreshCw aria-hidden="true" className={busy ? "motion-safe:animate-spin" : undefined} />Refresh
           </Button>
         </div>
       </header>
       {status?.mode === "legacy" && (
         <div className="rounded-2xl border bg-muted/20 p-4 sm:p-5">
-          <p className="font-medium">Prepara MIRA en tres pasos</p>
+          <p className="font-medium">Set up MIRA in three steps</p>
           <p className="mt-1 text-sm text-muted-foreground">
-            La configuración anterior sigue en uso hasta completar la
-            activación.
+            MIRA will use the existing configuration until you finish activation.
           </p>
           <div className="mt-4 grid gap-3 sm:grid-cols-3">
             {[
               {
-                label: "Conecta tus cuentas",
+                label: "Connect your accounts",
                 done: connections.some((c) => c.credentials.length > 0),
-                text: "Autoriza el acceso oficial o importa una clave.",
+                text: "Sign in with the provider or import a key.",
               },
               {
-                label: "Prueba y activa",
+                label: "Test and activate",
                 done: activeConnections.length > 0,
-                text: "Comprueba un modelo y activa su credencial.",
+                text: "Test a model and activate its credential.",
               },
               {
-                label: "Activa tus flujos",
+                label: "Activate your flows",
                 done: false,
-                text: "Asigna los escenarios y termina la configuración.",
+                text: "Assign flows to scenarios and finish setup.",
               },
             ].map((step, i) => (
               <div key={step.label} className="flex gap-2.5">
@@ -1281,11 +1265,11 @@ export function AIPage() {
           </div>
         </div>
       )}
-      <nav aria-label="Secciones de configuración de IA" className="flex flex-wrap gap-1.5 rounded-xl border bg-muted/20 p-1.5">
+      <nav aria-label="AI settings sections" className="flex flex-wrap gap-1.5 rounded-xl border bg-muted/20 p-1.5">
         {[
-          { key: "connections", label: "Conexiones", icon: KeyRound },
-          { key: "flows", label: "Flujos y alternativas", icon: Route },
-          { key: "diagnostics", label: "Diagnóstico", icon: FlaskConical },
+          { key: "connections", label: "Connections", icon: KeyRound },
+          { key: "flows", label: "Flows and fallbacks", icon: Route },
+          { key: "diagnostics", label: "Diagnostics", icon: FlaskConical },
         ].map(({ key, label, icon: Icon }) => (
           <Button key={key} type="button" variant="ghost" aria-current={section === key ? "page" : undefined}
             disabled={busy} onClick={() => selectSection(key)}
@@ -1295,8 +1279,8 @@ export function AIPage() {
         ))}
       </nav>
       <ConfirmDialog open={leaveDraft !== null} onOpenChange={(open) => { if (!open) setLeaveDraft(null) }}
-        title="¿Salir del editor de flujo?" description="Los cambios de este borrador aún no se han publicado."
-        confirmLabel="Descartar cambios" cancelLabel="Seguir editando"
+        title="Leave the flow editor?" description="This draft has unpublished changes."
+        confirmLabel="Discard changes" cancelLabel="Keep editing"
         onConfirm={() => {
           const navigate = leaveDraft
           setLeaveDraft(null)
@@ -1317,10 +1301,10 @@ export function AIPage() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-lg font-semibold">Conexiones guardadas</h2>
-                <Badge variant="outline">{activeConnections.length} de {connections.length} listas</Badge>
+                <h2 className="text-lg font-semibold">Saved connections</h2>
+                <Badge variant="outline">{activeConnections.length} of {connections.length} ready</Badge>
               </div>
-              <p className="mt-1 text-sm text-muted-foreground">Abre una sesión para ver sus modelos, comprobar el acceso o renovar la credencial.</p>
+              <p className="mt-1 text-sm text-muted-foreground">Open a session to see its models, check access, or renew its credential.</p>
             </div>
             <Button
               className="h-9 px-3"
@@ -1329,16 +1313,16 @@ export function AIPage() {
               onClick={() => setShowConnectionForm((value) => !value)}
             >
               <Plus className="mr-2 size-4" />
-              {showConnectionForm ? "Cerrar formulario" : "Añadir conexión"}
+              {showConnectionForm ? "Close form" : "Add connection"}
             </Button>
           </div>
           {(showConnectionForm ||
             (connections.length === 0 && can("ai.credentials.manage"))) && (
             <Card className="rounded-2xl border">
               <CardHeader>
-                <CardTitle className="text-base">Añadir una conexión</CardTitle>
+                <CardTitle className="text-base">Add a connection</CardTitle>
                 <p className="text-sm text-muted-foreground">
-                  Asigna un nombre para identificar esta cuenta en tus flujos.
+                  Give this account a name so you can identify it in your flows.
                 </p>
               </CardHeader>
               <CardContent>
@@ -1359,14 +1343,14 @@ export function AIPage() {
                       setFirstConnection(created.id)
                       await reload()
                       setMessage(
-                        "Conexión creada. Conecta la cuenta o importa su credencial para continuar."
+                        "Connection created. Sign in or import the account credential to continue."
                       )
                     })
                   }}
                 >
                   <div className="space-y-1">
                     <Label htmlFor="new-connection-name">
-                      Nombre de la conexión
+                      Connection name
                     </Label>
                     <Input
                       id="new-connection-name"
@@ -1377,7 +1361,7 @@ export function AIPage() {
                     />
                   </div>
                   <div className="space-y-1">
-                    <Label htmlFor="new-connection-provider">Proveedor</Label>
+                    <Label htmlFor="new-connection-provider">Provider</Label>
                     <select
                       id="new-connection-provider"
                       className={selectClass}
@@ -1411,7 +1395,7 @@ export function AIPage() {
                   )}
                   {provider === "bedrock" && (
                     <div className="space-y-1">
-                      <Label htmlFor="new-connection-region">Región AWS</Label>
+                      <Label htmlFor="new-connection-region">AWS region</Label>
                       <Input
                         id="new-connection-region"
                         value={region}
@@ -1427,7 +1411,7 @@ export function AIPage() {
                       !connectionName.trim()
                     }
                   >
-                    Crear conexión
+                    Create connection
                   </Button>
                 </form>
               </CardContent>
@@ -1460,15 +1444,12 @@ export function AIPage() {
             <Card>
               <CardHeader>
                 <CardTitle className="text-base">
-                  Último paso: activar los flujos de MIRA
+                  Activate MIRA flows
                 </CardTitle>
               </CardHeader>
               <CardContent className="space-y-3">
                 <p className="text-sm text-muted-foreground">
-                  Cuando las cuentas estén activas y los modelos comprobados,
-                  activa los flujos asignados a cada escenario. Desde ese
-                  momento MIRA usará la configuración guardada en la base de
-                  datos.
+                  After activating your accounts and testing the models, activate the flows assigned to each scenario. MIRA will then use the configuration stored in the database.
                 </p>
                 <div className="flex flex-wrap gap-2">
                   <Button
@@ -1479,12 +1460,12 @@ export function AIPage() {
                         await aiApi.migrate()
                         await reload()
                         setMessage(
-                          "Configuración importada. Las credenciales candidatas requieren prueba y activación."
+                          "Configuration imported. Test and activate the imported credentials."
                         )
                       })
                     }
                   >
-                    Importar configuración actual
+                    Import current configuration
                   </Button>
                   <Button
                     disabled={busy}
@@ -1492,11 +1473,11 @@ export function AIPage() {
                       void action(async () => {
                         await aiApi.activate()
                         await reload()
-                        setMessage("Configuración de BD activada.")
+                        setMessage("Database configuration activated.")
                       })
                     }
                   >
-                    Activar configuración de MIRA
+                    Activate MIRA configuration
                   </Button>
                 </div>
               </CardContent>
@@ -1508,29 +1489,29 @@ export function AIPage() {
         <section aria-labelledby="flow-settings-heading" className="min-w-0 space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <h2 id="flow-settings-heading" className="text-lg font-semibold">Flujos de IA</h2>
-              <p className="mt-1 text-sm text-muted-foreground">Crea una secuencia de modelos y asigna dónde debe usarla MIRA.</p>
+              <h2 id="flow-settings-heading" className="text-lg font-semibold">AI flows</h2>
+              <p className="mt-1 text-sm text-muted-foreground">Arrange models in the order MIRA should try them and assign the flow to a scenario.</p>
             </div>
             <Button type="button" className="h-9 px-3" disabled={!can("ai.flows.manage") || busy} onClick={createFlow}>
-              <Plus aria-hidden="true" />Nuevo flujo
+              <Plus aria-hidden="true" />New flow
             </Button>
           </div>
           {(flows.length > 0 || !!flow) && (
             <div className="grid gap-3 rounded-xl border bg-muted/15 p-3 sm:grid-cols-[1fr_14rem] sm:p-4">
               <div className="min-w-0 space-y-1">
-                <Label htmlFor="ai-flow-selection">Flujo guardado</Label>
+                <Label htmlFor="ai-flow-selection">Saved flow</Label>
                 <select id="ai-flow-selection" className={selectClass} value={flow?.id || ""} disabled={busy}
                   onChange={(event) => {
                     const id = event.target.value
                     guardDraft(() => void action(() => chooseFlow(id)))
                   }}>
-                  <option value="">{flow && !flow.id ? "Borrador nuevo" : "Selecciona un flujo"}</option>
+                  <option value="">{flow && !flow.id ? "New draft" : "Choose a flow"}</option>
                   {flows.map((entry) => <option key={entry.id} value={entry.id}>{entry.name} · v{entry.version}</option>)}
                 </select>
               </div>
               {!!flow?.id && (
                 <div className="min-w-0 space-y-1">
-                  <Label htmlFor="ai-flow-version">Versión</Label>
+                  <Label htmlFor="ai-flow-version">Version</Label>
                   <select id="ai-flow-version" className={selectClass} value={flow.version} disabled={busy}
                     onChange={(event) => {
                       const version = Number(event.target.value)
@@ -1542,7 +1523,7 @@ export function AIPage() {
                     }}>
                     {versions.map((version) => (
                       <option key={version} value={version}>
-                        v{version} {version === flows.find((entry) => entry.id === flow.id)?.version ? "· Actual" : "· Histórica"}
+                        v{version} {version === flows.find((entry) => entry.id === flow.id)?.version ? "· Current" : "· Historical"}
                       </option>
                     ))}
                   </select>
@@ -1562,14 +1543,14 @@ export function AIPage() {
             />
           ) : (
             <p className="rounded-xl border border-dashed px-4 py-6 text-sm text-muted-foreground">
-              {busy ? "Cargando flujo…" : flows.length ? "Selecciona un flujo para ver o modificar su orden." : "Todavía no hay flujos publicados. Empieza eligiendo la conexión y el modelo principal."}
+              {busy ? "Loading flow…" : flows.length ? "Choose a flow to view or edit its execution order." : "No flows have been published. Choose a connection and primary model to get started."}
             </p>
           )}
           <details className="group/assign rounded-xl border bg-card">
             <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 rounded-xl px-4 py-3 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
               <ChevronDown aria-hidden="true" className="size-4 transition-transform group-open/assign:rotate-180 motion-reduce:transition-none" />
-              <span className="font-semibold">Asignaciones por escenario</span>
-              <Badge variant="outline">{assignedCount} de {scenarioCount} asignados</Badge>
+              <span className="font-semibold">Scenario assignments</span>
+              <Badge variant="outline">{assignedCount} of {scenarioCount} assigned</Badge>
             </summary>
             <div className="space-y-3 border-t p-4">
               <div className="grid gap-3 sm:grid-cols-2">
@@ -1579,7 +1560,7 @@ export function AIPage() {
                     <select id={"ai-scenario-" + scenario} disabled={!can("ai.flows.manage") || busy}
                       className={selectClass} value={assignments[scenario] || ""}
                       onChange={(event) => setAssignments((previous) => ({ ...previous, [scenario]: event.target.value }))}>
-                      <option value="" disabled>Seleccionar flujo</option>
+                      <option value="" disabled>Choose a flow</option>
                       {flows.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
                     </select>
                   </div>
@@ -1588,8 +1569,8 @@ export function AIPage() {
               <Button disabled={!can("ai.flows.manage") || busy || !flows.length}
                 onClick={() => void action(async () => {
                   await aiApi.assign(assignments)
-                  setMessage("Asignaciones guardadas.")
-                })}>Guardar asignaciones</Button>
+                  setMessage("Assignments saved.")
+                })}>Save assignments</Button>
             </div>
           </details>
         </section>
@@ -1599,17 +1580,17 @@ export function AIPage() {
           <Card>
             <CardHeader>
               <CardTitle className="text-base">
-                Probar flujo publicado
+                Test a published flow
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-3">
               <select
-                aria-label="Flujo a probar"
+                aria-label="Flow to test"
                 className={selectClass}
                 value={flow?.id || ""}
                 onChange={(e) => void action(() => chooseFlow(e.target.value))}
               >
-                <option value="">Selecciona un flujo</option>
+                <option value="">Choose a flow</option>
                 {flows.map((f) => (
                   <option key={f.id} value={f.id}>
                     {f.name} · v{f.version}
@@ -1617,7 +1598,7 @@ export function AIPage() {
                 ))}
               </select>
               <select
-                aria-label="Modo de prueba"
+                aria-label="Test mode"
                 className={selectClass}
                 value={mode}
                 onChange={(e) =>
@@ -1625,10 +1606,10 @@ export function AIPage() {
                 }
               >
                 <option value="simulation">
-                  Simulación · no altera la salud real
+                  Simulation · leaves live connection health unchanged
                 </option>
                 <option value="real">
-                  Prueba real · consume uso del proveedor
+                  Live test · uses provider quota
                 </option>
               </select>
               {mode === "simulation" &&
@@ -1646,11 +1627,11 @@ export function AIPage() {
                       }
                     >
                       {[
-                        ["success", "Respuesta válida"],
-                        ["quota", "Cuota agotada"],
-                        ["auth", "Autenticación inválida"],
+                        ["success", "Valid response"],
+                        ["quota", "Quota exhausted"],
+                        ["auth", "Invalid authentication"],
                         ["timeout", "Timeout"],
-                        ["invalid", "Respuesta inválida"],
+                        ["invalid", "Invalid response"],
                       ].map(([key, label]) => (
                         <option key={key} value={key}>
                           {label}
@@ -1671,7 +1652,7 @@ export function AIPage() {
                   )
                 }
               >
-                Probar flujo
+                Test flow
               </Button>
               {diagnostic?.status === "running" && (
                 <Button
@@ -1680,7 +1661,7 @@ export function AIPage() {
                     void action(() => aiApi.cancelDiagnostic(diagnostic.id))
                   }
                 >
-                  Cancelar cadena
+                  Cancel run
                 </Button>
               )}
               {diagnostic?.error && <p role="alert">{diagnostic.error}</p>}
@@ -1688,44 +1669,44 @@ export function AIPage() {
           </Card>
           {diagnostic?.result && <RunTrace run={diagnostic.result} />}
           {diagnostic?.status === "running" && (
-            <p role="status">Prueba en curso…</p>
+            <p role="status">Test in progress…</p>
           )}
           {query.get("job") && (
             <p className="text-sm">
-              Recorridos del advisory job {query.get("job")} ·{" "}
+              Advisory job traces {query.get("job")} ·{" "}
               <Link className="underline" to="/advisory-jobs">
-                Volver a jobs
+                Back to jobs
               </Link>
             </p>
           )}
           <div className="flex items-center justify-between">
-            <h2 className="font-semibold">Historial de ejecuciones</h2>
+            <h2 className="font-semibold">Run history</h2>
             <Button variant="ghost" onClick={() => void action(reload)}>
-              Actualizar
+              Refresh
             </Button>
           </div>
           {runs.map((r) => (
             <details key={r.id} open={query.get("run") === r.id}>
               <summary className="cursor-pointer rounded-md border p-3 text-sm">
                 {date(r.created_at)} · {r.scenario} · {r.mode} ·{" "}
-                {statusLabel[r.status] || r.status} · {r.steps.length} pasos
+                {statusLabel[r.status] || r.status} · {r.steps.length} steps
               </summary>
               <RunTrace run={r} />
             </details>
           ))}
           {runs.length === 0 && (
             <p className="text-sm text-muted-foreground">
-              Todavía no hay recorridos para esta selección.
+              No traces are available for this selection.
             </p>
           )}
           <details>
             <summary className="cursor-pointer font-semibold">
-              Historial de administración
+              Administrative activity
             </summary>
             <div className="mt-3 max-h-96 overflow-auto text-xs">
               {audit.map((a) => (
                 <p key={a.id} className="border-b py-2">
-                  {date(a.created_at)} · usuario {a.actor} · {a.action} ·{" "}
+                  {date(a.created_at)} · user {a.actor} · {a.action} ·{" "}
                   {a.resource}
                 </p>
               ))}

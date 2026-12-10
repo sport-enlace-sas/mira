@@ -61,28 +61,28 @@ const SIGNAL_LABEL: Record<string, string> = {
   reject_pattern: "Rejected pattern",
   accept_pattern: "Accepted pattern",
   human_pattern: "Human reviewer style",
-  thread_assessment: "Evaluación de hilo",
-  thread_pattern: "Propuesta desde hilo",
-  thread_conflict: "Contradicción de aprendizaje",
+  thread_assessment: "Thread assessment",
+  thread_pattern: "Proposal from thread",
+  thread_conflict: "Conflicting learning",
   manual: "Added by admin",
 }
 
 const VERDICT_LABEL = {
-  correct: "Acertado",
-  incorrect: "Incorrecto",
-  inconclusive: "Inconcluso",
+  correct: "Correct",
+  incorrect: "Incorrect",
+  inconclusive: "Inconclusive",
 } as const
 const FIX_LABEL = {
-  fixed: "Corregido en el código",
-  still_present: "Sigue presente",
-  inconclusive: "Corrección sin verificar",
-  not_applicable: "Corrección no aplicable",
+  fixed: "Fixed in code",
+  still_present: "Still present",
+  inconclusive: "Fix unverified",
+  not_applicable: "Fix not applicable",
 } as const
 const FEEDBACK_JOB_LABEL = {
-  pending: "En cola",
-  running: "Evaluando",
-  failed: "Falla técnica",
-  completed: "Evaluado",
+  pending: "Queued",
+  running: "Evaluating",
+  failed: "Technical failure",
+  completed: "Evaluated",
 } as const
 
 type SortKey = "repo" | "learning" | "status" | "updated"
@@ -122,7 +122,7 @@ function AddedBy({
 
 function formatDate(epochSeconds: number) {
   if (!epochSeconds) return "—"
-  return new Date(epochSeconds * 1000).toLocaleString()
+  return new Date(epochSeconds * 1000).toLocaleString("en-US")
 }
 
 function relativeTime(epochSeconds: number) {
@@ -135,7 +135,7 @@ function relativeTime(epochSeconds: number) {
   if (h < 24) return `${h}h ago`
   const d = Math.floor(h / 24)
   if (d < 30) return `${d}d ago`
-  return new Date(epochSeconds * 1000).toLocaleDateString()
+  return new Date(epochSeconds * 1000).toLocaleDateString("en-US")
 }
 
 export function LearnedRulesPage() {
@@ -407,15 +407,15 @@ export function LearnedRulesPage() {
           <div className="mt-4 shrink-0">{filters}</div>
           {isAdmin && (assessments.correct + assessments.incorrect + assessments.inconclusive > 0) && (
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg border px-3 py-2.5 text-sm">
-              <span className="font-medium">Muestra de evaluaciones aprobadas</span>
-              <span>{assessments.correct} acertados</span>
-              <span>{assessments.incorrect} incorrectos</span>
-              <span>{assessments.inconclusive} inconclusos</span>
+              <span className="font-medium">Approved assessment sample</span>
+              <span>{assessments.correct} correct</span>
+              <span>{assessments.incorrect} incorrect</span>
+              <span>{assessments.inconclusive} inconclusive</span>
             </div>
           )}
           {isAdmin && !!feedbackJobs?.length && (
             <details className="shrink-0 rounded-lg border px-3 py-2 text-sm">
-              <summary className="cursor-pointer font-medium">Evaluaciones recientes de hilos</summary>
+              <summary className="cursor-pointer font-medium">Recent thread assessments</summary>
               <ul className="mt-3 max-h-64 space-y-2 overflow-y-auto">
                 {feedbackJobs.map((job) => (
                   <li key={`${job.owner}/${job.repo}/${job.reply_comment_id}`} className="flex flex-wrap items-center gap-2">
@@ -424,10 +424,10 @@ export function LearnedRulesPage() {
                       {job.owner}/{job.repo} #{job.pr_number}
                     </a>
                     <Badge variant={job.status === "failed" ? "destructive" : "outline"}>{FEEDBACK_JOB_LABEL[job.status]}</Badge>
-                    <span className="text-muted-foreground">Intentos {job.attempts}</span>
+                    <span className="text-muted-foreground">Attempts {job.attempts}</span>
                     {job.last_error && <code className="text-xs text-muted-foreground">{job.last_error}</code>}
                     {job.status === "pending" && job.last_error && (
-                      <span className="text-muted-foreground">Reintento {formatDate(job.next_attempt_at)}</span>
+                      <span className="text-muted-foreground">Retry {formatDate(job.next_attempt_at)}</span>
                     )}
                   </li>
                 ))}
@@ -512,12 +512,12 @@ export function LearnedRulesPage() {
                     {selected.source_signal === "thread_conflict" ? (
                       <ConfirmButton
                         destructive
-                        dialogTitle="¿Aprobar la resolución de la contradicción?"
-                        dialogDescription={`Se desactivará el aprendizaje #${selected.evidence?.target_rule_id}. Su historial se conserva.`}
-                        confirmLabel="Aprobar y desactivar"
+                        dialogTitle="Approve the conflict resolution?"
+                        dialogDescription={`This will disable learning #${selected.evidence?.target_rule_id}. Its history will remain available.`}
+                        confirmLabel="Approve and disable"
                         onConfirm={approveSel}
                       >
-                        <Check className="mr-1 h-4 w-4" /> Aprobar resolución
+                        <Check className="mr-1 h-4 w-4" /> Approve resolution
                       </ConfirmButton>
                     ) : (
                       <Button onClick={approveSel}>
@@ -596,9 +596,9 @@ function ThreadEvidence({ rule }: { rule: OrgLearnedRuleModel }) {
 
   const lines = evidence.lines?.join(", ") || String(evidence.anchor_line || "—")
   return (
-    <section className="space-y-3 rounded-lg border p-4" aria-label="Evidencia del hilo">
+    <section className="space-y-3 rounded-lg border p-4" aria-label="Thread evidence">
       <div className="flex flex-wrap items-center gap-2">
-        <h3 className="font-medium">Evidencia del hilo</h3>
+        <h3 className="font-medium">Thread evidence</h3>
         <Badge variant="outline">{VERDICT_LABEL[evidence.verdict]}</Badge>
         {evidence.fix_status && <Badge variant="outline">{FIX_LABEL[evidence.fix_status]}</Badge>}
       </div>
@@ -607,10 +607,10 @@ function ThreadEvidence({ rule }: { rule: OrgLearnedRuleModel }) {
       {evidence.context_status && (
         <details className="rounded-md border p-3 text-sm">
           <summary className="cursor-pointer font-medium">
-            Evidencia adicional del SHA original ({evidence.context_sources?.length ?? 0})
+            Additional evidence at the original SHA ({evidence.context_sources?.length ?? 0})
           </summary>
-          {evidence.context_status === "partial" && <p>La búsqueda quedó incompleta.</p>}
-          {!evidence.context_sources?.length && <p>Sin referencias adicionales verificables.</p>}
+          {evidence.context_status === "partial" && <p>The search was incomplete.</p>}
+          {!evidence.context_sources?.length && <p>No additional verifiable references.</p>}
           <ul className="divide-y">
             {evidence.context_sources?.map((item) => (
               <li key={`${item.sha}/${item.path}/${item.line}`} className="break-all py-1">
@@ -621,56 +621,56 @@ function ThreadEvidence({ rule }: { rule: OrgLearnedRuleModel }) {
         </details>
       )}
       <dl className="grid gap-3 sm:grid-cols-2">
-        <Meta label="SHA del hallazgo" value={evidence.sha || "No disponible"} />
-        {evidence.reply_sha && <Meta label="SHA de la respuesta" value={evidence.reply_sha} />}
-        {evidence.review_id && <Meta label="Registro de revisión" value={`#${evidence.review_id}`} />}
+        <Meta label="Finding SHA" value={evidence.sha || "Unavailable"} />
+        {evidence.reply_sha && <Meta label="Reply SHA" value={evidence.reply_sha} />}
+        {evidence.review_id && <Meta label="Review record" value={`#${evidence.review_id}`} />}
         {evidence.review_sha && evidence.review_sha !== evidence.sha && (
-          <Meta label="SHA de la revisión" value={evidence.review_sha} />
+          <Meta label="Review SHA" value={evidence.review_sha} />
         )}
         {evidence.reviewed_at && (
-          <Meta label="Fecha de revisión" value={new Date(evidence.reviewed_at * 1000).toLocaleString()} />
+          <Meta label="Review date" value={new Date(evidence.reviewed_at * 1000).toLocaleString("en-US")} />
         )}
-        <Meta label="Líneas" value={lines} />
+        <Meta label="Lines" value={lines} />
         {!!evidence.fix_lines?.length && (
-          <Meta label="Líneas en el SHA de respuesta" value={evidence.fix_lines.join(", ")} />
+          <Meta label="Lines at the reply SHA" value={evidence.fix_lines.join(", ")} />
         )}
-        <Meta label="Archivo" value={evidence.path || "—"} />
-        <Meta label="Autor de la respuesta" value={evidence.actor || "—"} />
+        <Meta label="File" value={evidence.path || "—"} />
+        <Meta label="Reply author" value={evidence.actor || "—"} />
         {evidence.model && (
-          <Meta label="Modelo del evaluador" value={[evidence.model, evidence.provider].filter(Boolean).join(" · ")} />
+          <Meta label="Evaluator model" value={[evidence.model, evidence.provider].filter(Boolean).join(" · ")} />
         )}
         {!!evidence.model_attempts?.length && (
-          <Meta label="Intentos de modelo" value={evidence.model_attempts.join(", ")} />
+          <Meta label="Model attempts" value={evidence.model_attempts.join(", ")} />
         )}
         {evidence.usage?.total_tokens != null && (
-          <Meta label="Tokens del evaluador" value={String(evidence.usage.total_tokens)} />
+          <Meta label="Evaluator tokens" value={String(evidence.usage.total_tokens)} />
         )}
         {evidence.evaluator_revision && (
-          <Meta label="Versión del evaluador" value={evidence.evaluator_revision} />
+          <Meta label="Evaluator version" value={evidence.evaluator_revision} />
         )}
         {evidence.duration_ms != null && (
-          <Meta label="Duración del evaluador" value={`${(evidence.duration_ms / 1000).toFixed(1)} s`} />
+          <Meta label="Evaluation time" value={`${(evidence.duration_ms / 1000).toFixed(1)} s`} />
         )}
-        {rule.decided_by && <Meta label="Decisión de" value={rule.decided_by} />}
+        {rule.decided_by && <Meta label="Decision by" value={rule.decided_by} />}
         {evidence.recovered_assessment_id && (
-          <Meta label="Evaluación técnica anterior" value={`#${evidence.recovered_assessment_id}`} />
+          <Meta label="Previous technical assessment" value={`#${evidence.recovered_assessment_id}`} />
         )}
       </dl>
       {evidence.target_rule_id && (
         <div className="rounded-md border bg-muted/30 p-3 text-sm">
-          <strong>Aprendizaje en conflicto #{evidence.target_rule_id}</strong>
+          <strong>Conflicting learning #{evidence.target_rule_id}</strong>
           <p className="mt-1">{evidence.target_rule_text}</p>
         </div>
       )}
       <div className="flex flex-wrap gap-3 text-sm">
         {evidence.finding_url && (
           <a href={evidence.finding_url} target="_blank" rel="noreferrer" className="underline">
-            Ver hallazgo en GitHub
+            View finding on GitHub
           </a>
         )}
         {evidence.reply_url && (
           <a href={evidence.reply_url} target="_blank" rel="noreferrer" className="underline">
-            Ver respuesta en GitHub
+            View reply on GitHub
           </a>
         )}
       </div>

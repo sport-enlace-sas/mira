@@ -27,20 +27,20 @@ class ErrorMessage:
 LLM_ERROR_MESSAGES: dict[str, ErrorMessage] = {
     "ai_flow_exhausted": ErrorMessage(
         full="AI flow exhausted; diagnostic run {run_id}",
-        safe="Todos los nodos fallaron; consulta el recorrido de IA",
+        safe="All nodes failed. Check the AI run details",
     ),
     "ai_scenario_unassigned": ErrorMessage(
         full="AI scenario {scenario} has no assigned flow",
-        safe="El escenario no tiene un flujo de IA asignado",
+        safe="No AI flow is assigned to this scenario",
     ),
     "ai_auth_required": ErrorMessage(
-        full="AI connection requires authentication", safe="Reconecta la cuenta de IA"
+        full="AI connection requires authentication", safe="Reconnect the AI account"
     ),
     "ai_provider_failed": ErrorMessage(
-        full="AI provider request failed", safe="Falló la solicitud al proveedor de IA"
+        full="AI provider request failed", safe="The AI provider request failed"
     ),
     "claude_auth_failed": ErrorMessage(
-        full="Claude session authentication failed", safe="La sesión Claude requiere reconexión"
+        full="Claude session authentication failed", safe="Reconnect the Claude session"
     ),
     "no_api_key": ErrorMessage(
         full=(

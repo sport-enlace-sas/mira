@@ -145,6 +145,7 @@ class TestComplete:
         assert "messages" not in body
         assert body["input"][0]["role"] == "user"
         assert body["input"][0]["content"] == "say hello"
+        assert "in English" in body["instructions"]
 
     @pytest.mark.asyncio
     async def test_json_mode_body(self, config: LLMConfig):

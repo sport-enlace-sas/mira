@@ -191,7 +191,7 @@ class AIStore:
 
     def grant(self, user_id: int, permissions: list[str], actor: int) -> None:
         if not set(permissions) <= set(PERMISSIONS):
-            raise ValueError("Permiso desconocido")
+            raise ValueError("Unknown permission")
         self.execute(
             "INSERT INTO ai_permissions(user_id,data) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET data=excluded.data",
             (user_id, json.dumps(sorted(set(permissions)))),
@@ -216,7 +216,7 @@ class AIStore:
             "SELECT data,active_credential FROM ai_connections WHERE id=?", (connection_id,)
         )
         if not rows:
-            raise ValueError("Conexión inexistente")
+            raise ValueError("Connection not found")
         return {**json.loads(rows[0][0]), "id": connection_id, "active_credential": rows[0][1]}
 
     def save_connection(self, data: dict, actor: int, connection_id: str | None = None) -> str:
@@ -234,11 +234,9 @@ class AIStore:
                 if previous["enabled"] != data["enabled"]:
                     action = "connection.enabled" if data["enabled"] else "connection.disabled"
                 if previous["provider"] != data["provider"]:
-                    raise ValueError("El proveedor de una conexión existente no puede cambiar")
+                    raise ValueError("You cannot change the provider of an existing connection")
                 if any(previous[field] != data[field] for field in ("base_url", "region")):
-                    raise ValueError(
-                        "El destino de una conexión existente no puede cambiar; crea una conexión nueva"
-                    )
+                    raise ValueError("Create a new connection to use a different endpoint")
                 cur.execute(
                     self.sql("UPDATE ai_connections SET data=? WHERE id=?"),
                     (json.dumps(data), connection_id),
@@ -253,7 +251,7 @@ class AIStore:
         cur.execute(self.sql(query), (connection_id,))
         row = cur.fetchone()
         if row is None:
-            raise ValueError("Conexión inexistente")
+            raise ValueError("Connection not found")
         return json.loads(row[0]), row[1]
 
     def _require_unused_connection(self, cur: Any, connection_id: str) -> None:
@@ -268,8 +266,8 @@ class AIStore:
             for node in json.loads(data)["nodes"]
         ):
             raise ConflictError(
-                "Esta conexión pertenece a un flujo publicado. Cambia la conexión del flujo "
-                "o activa otra sesión antes de eliminar la sesión activa."
+                "This connection belongs to a published flow. Change the flow connection "
+                "or activate another session before deleting the active session."
             )
 
     def delete_credential(self, connection_id: str, credential_id: str, actor: int) -> None:
@@ -280,7 +278,7 @@ class AIStore:
                 (credential_id, connection_id),
             )
             if cur.fetchone() is None:
-                raise ValueError("La sesión no pertenece a esta conexión")
+                raise ValueError("This session does not belong to this connection")
             if active == credential_id:
                 self._require_unused_connection(cur, connection_id)
                 cur.execute(
@@ -313,7 +311,9 @@ class AIStore:
                 (connection_id,),
             )
             if cur.fetchone():
-                raise ConflictError("Elimina las sesiones de esta conexión antes de borrarla")
+                raise ConflictError(
+                    "Delete this connection's sessions before deleting the connection"
+                )
             self._require_unused_connection(cur, connection_id)
             cur.execute(self.sql("DELETE FROM ai_connections WHERE id=?"), (connection_id,))
             cur.execute(
@@ -336,7 +336,7 @@ class AIStore:
             "SELECT connection_id,revision,data FROM ai_credentials WHERE id=?", (credential_id,)
         )
         if not rows:
-            raise ValueError("Credencial inexistente")
+            raise ValueError("Credential not found")
         return {
             "id": credential_id,
             "connection_id": rows[0][0],
@@ -354,13 +354,13 @@ class AIStore:
         if version is None:
             rows = self.rows("SELECT version FROM ai_flows WHERE id=?", (flow_id,))
             if not rows:
-                raise ValueError("Flujo inexistente")
+                raise ValueError("Flow not found")
             version = rows[0][0]
         rows = self.rows(
             "SELECT data FROM ai_flow_versions WHERE flow_id=? AND version=?", (flow_id, version)
         )
         if not rows:
-            raise ValueError("Versión de flujo inexistente")
+            raise ValueError("Flow version not found")
         return {**json.loads(rows[0][0]), "id": flow_id, "version": version}
 
     def publish(self, flow: FlowInput, actor: int, flow_id: str | None = None) -> str:
@@ -378,7 +378,7 @@ class AIStore:
                 (flow.name, flow_id, flow.expected_version),
             )
             if cur.rowcount != 1:
-                raise ConflictError("El flujo cambió; recarga antes de publicar")
+                raise ConflictError("The flow has changed. Reload before publishing")
             cur.execute(
                 self.sql("INSERT INTO ai_flow_versions VALUES(?,?,?)"),
                 (
@@ -397,7 +397,7 @@ class AIStore:
         from mira.ai.models import SCENARIOS
 
         if not set(assignments) <= set(SCENARIOS):
-            raise ValueError("Escenario desconocido")
+            raise ValueError("Unknown scenario")
         with self.transaction() as cur:
             for scenario, flow_id in assignments.items():
                 cur.execute(
@@ -748,7 +748,7 @@ class AIStore:
     def _private_dir(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         if self.root.is_symlink():
-            raise ValueError("El almacén privado no puede ser un enlace")
+            raise ValueError("The private vault cannot be a symbolic link")
         self.root.chmod(0o700)
 
     @asynccontextmanager
@@ -787,7 +787,7 @@ class AIStore:
                         if cur.fetchone()[0]:
                             break
                         if not wait:
-                            raise ConflictError("La sesión está en uso")
+                            raise ConflictError("The session is in use")
                         await asyncio.sleep(0.1)
                 yield
             finally:
@@ -806,7 +806,7 @@ class AIStore:
                         break
                     except BlockingIOError:
                         if not wait:
-                            raise ConflictError("La sesión está en uso") from None
+                            raise ConflictError("The session is in use") from None
                         await asyncio.sleep(0.05)
                 yield
             finally:
@@ -832,7 +832,7 @@ class Vault:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         except FileNotFoundError:
             if self.store.rows("SELECT id FROM ai_credentials LIMIT 1"):
-                raise ValueError("Falta la clave del almacén: restaura su respaldo") from None
+                raise ValueError("The vault key is missing. Restore it from backup") from None
             try:
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             except FileExistsError:
@@ -845,10 +845,10 @@ class Vault:
         with os.fdopen(fd, "rb") as handle:
             info = os.fstat(handle.fileno())
             if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
-                raise ValueError("La clave del almacén requiere un archivo privado con modo 0600")
+                raise ValueError("The vault key requires a private file with mode 0600")
             key = handle.read(33)
         if len(key) != 32:
-            raise ValueError("Clave de almacén inválida; restaura su respaldo")
+            raise ValueError("Invalid vault key. Restore it from backup")
         return key
 
     def seal(self, credential_id: str, secret: dict) -> str:
@@ -885,7 +885,7 @@ class Vault:
             )
             if cursor.fetchone()[0] != credential_id:
                 raise ConflictError(
-                    "Esta sesión ya existe en MIRA; reutiliza su conexión o inicia una sesión nueva"
+                    "This session already exists in MIRA. Reuse its connection or sign in again"
                 )
 
     def read(self, credential_id: str) -> tuple[dict, int]:
@@ -893,16 +893,14 @@ class Vault:
             "SELECT ciphertext,revision FROM ai_credentials WHERE id=?", (credential_id,)
         )
         if not rows:
-            raise ValueError("Credencial inexistente")
+            raise ValueError("Credential not found")
         blob = base64.b64decode(rows[0][0])
         try:
             secret = json.loads(
                 AESGCM(self._key()).decrypt(blob[:12], blob[12:], credential_id.encode())
             )
         except Exception:
-            raise ValueError(
-                "No se puede abrir la credencial; comprueba la clave de recuperación"
-            ) from None
+            raise ValueError("Cannot open the credential. Check the vault recovery key") from None
         return secret, rows[0][1]
 
     def stage(self, connection_id: str, kind: str, secret: dict | str, actor: int) -> str:
@@ -948,7 +946,7 @@ class Vault:
             )
             if cur.rowcount != 1:
                 raise ConflictError(
-                    "La credencial fue renovada por otra operación; se descartó la escritura antigua"
+                    "Another operation refreshed the credential. The stale update was discarded"
                 )
             self._register_session(cur, alias, credential_id)
 
@@ -957,12 +955,12 @@ class Vault:
     ) -> None:
         metadata = self.store.credential_metadata(credential_id)
         if metadata["connection_id"] != connection_id or metadata["status"] != "ready":
-            raise ValueError("Comprueba la credencial antes de activarla")
+            raise ValueError("Verify the credential before activating it")
         current = self.store.connection(connection_id)["active_credential"]
         if current and current != credential_id:
             previous = self.store.credential_metadata(current)
             if metadata["created_at"] < previous["created_at"]:
-                raise ConflictError("Una credencial más reciente ya está activa")
+                raise ConflictError("A newer credential is already active")
         expected = current if expected_active is None else expected_active
         if (
             self.store.execute(
@@ -972,6 +970,6 @@ class Vault:
             != 1
         ):
             raise ConflictError(
-                "La conexión cambió durante la prueba; se conservó la credencial activa"
+                "The connection changed during the test. The active credential was retained"
             )
         self.store.audit(actor, "credential.activated", credential_id)

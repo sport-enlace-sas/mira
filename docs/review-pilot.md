@@ -1,21 +1,21 @@
-# Piloto A/B del auditor
+# Auditor A/B pilot
 
-La cohorte privada contiene 30 revisiones, 15 de Gannar y 15 de seis repositorios de Commizzion. Cada caso fija base, head y los consumidores pertinentes. El control Gannar #1326 conserva dos defectos de comportamiento y tres brechas de pruebas respaldados por respuestas humanas. Los hilos de bot de Commizzion #174 son referencias pendientes de adjudicación.
+The private cohort contains 30 reviews: 15 from Gannar and 15 across six Commizzion repositories. Each case pins the base, head, and relevant consumers. The Gannar #1326 control retains two behavioral defects and three gaps in test coverage supported by human replies. The bot threads on Commizzion #174 are references awaiting adjudication.
 
-## Preparar la fuente
+## Prepare the inputs
 
-Con Python y las dependencias de MIRA más Git y una sesión autenticada de `gh`:
+Use Python with MIRA’s dependencies, Git, and an authenticated `gh` session.
 
 ```sh
 python scripts/run_review_pilot.py freeze --mirrors /tmp/mira-mirrors --fetch
 python scripts/bundle_review_pilot.py --mirrors /tmp/mira-mirrors --output /tmp/mira-pilot.tar.gz
 ```
 
-El paquete privado incluye `cohort.json` con los merge bases verificados y `mirrors/` con los objetos de los SHAs fijados. El exportador compara los 30 diffs y sus inventarios con los espejos originales. Empaqueta árboles, objetos modificados y archivos de contexto de los SHAs elegidos. Los repositorios exportados son bare y carecen de remotos y credenciales.
+The private bundle contains `cohort.json` with the verified merge bases and `mirrors/` with the objects for the pinned SHAs. The exporter compares all 30 diffs and their file inventories against the original mirrors. It packages trees, changed objects, and context files from the selected SHAs. The exported repositories are bare and contain no remotes or credentials.
 
-OCR requiere encontrar el merge base con Git. Los paquetes nuevos incluyen los commits necesarios entre el merge base y cada head. Para un paquete anterior, prepara `--ocr-ancestry-only` desde los espejos originales y extrae ese suplemento en la misma carpeta de los inputs. Conserva así las fronteras shallow y el contenido congelado sin traer más archivos.
+OCR needs Git to find the merge base. New bundles include the commits between the merge base and each head. For an older bundle, prepare an `--ocr-ancestry-only` supplement from the original mirrors and extract it into the input directory. This preserves the shallow boundaries and frozen content without fetching additional files.
 
-Transfiere el paquete y su `.sha256` por un canal privado autorizado. En el contenedor, usa un directorio dedicado y valida antes de extraer:
+Transfer the bundle and its `.sha256` file through an authorized private channel. In the container, use a dedicated directory and verify the checksum before extracting the bundle.
 
 ```sh
 umask 077
@@ -24,9 +24,9 @@ sha256sum -c mira-pilot.tar.gz.sha256
 tar --extract --gzip --file=mira-pilot.tar.gz --directory=/tmp/mira-pilot
 ```
 
-## Ejecutar o reanudar
+## Run or resume the pilot
 
-Usa el mismo paquete, binario de OCR, configuración y flujo de IA en las dos variantes. Conserva el código de cada variante en una ruta separada. El coordinador ejecuta cada pareja en serie, con 15 casos comenzando por baseline y 15 por candidato. La secuencia es estable al reanudar.
+Use the same bundle, OCR binary, configuration, and AI flow for both variants. Keep each variant’s code in a separate directory. The coordinator runs each pair sequentially. The baseline runs first in 15 cases and the candidate runs first in the other 15. Resuming preserves that order.
 
 ```sh
 PILOT=/tmp/mira-pilot
@@ -39,33 +39,33 @@ python "$RUNNER" --cohort "$PILOT/cohort.json" paired \
   --shared-broker
 ```
 
-Agrega `--plan-only` para consultar el orden sin conectar la sesión o `--pr 1326 --pr 174` para correr los controles. Repite el comando para completar el resto de la cohorte. Cada resultado se escribe de forma atómica. Repetir el comando salta resultados existentes. Usa `--retry-incomplete` para repetir una ejecución fallida con la misma revisión y configuración.
+Add `--plan-only` to inspect the order without connecting the session, or `--pr 1326 --pr 174` to run the controls. Repeat the command without the PR filter to finish the cohort. The runner writes each result atomically and skips existing results on subsequent runs. Use `--retry-incomplete` to retry a failed run with the same revision and configuration.
 
-El preflight comprueba el cableado de cada variante sin inferencias. Muestra la ruta de código, la huella de configuración, el acceso al almacén, el orden efectivo de los modelos y el estado de la cola:
+Preflight checks each variant’s setup without running inference. It reports the code path, configuration fingerprint, vault access, effective model order, and queue status.
 
 ```sh
 PYTHONPATH=/tmp/mira-baseline/src python "$RUNNER" --cohort "$PILOT/cohort.json" preflight \
   --config /app/deploy/inlaze-advisory.yaml --shared-broker
 ```
 
-Cambia el valor de `PYTHONPATH` para verificar el candidato. Debe mostrar `adaptive_audit_supported: true`. El modo `replay` permite ejecutar un brazo directamente con `--version baseline|candidate` y `--app-revision SHA`.
+Change `PYTHONPATH` to check the candidate. Its output must show `adaptive_audit_supported: true`. Use `replay` with `--version baseline|candidate` and `--app-revision SHA` to run one arm directly.
 
-`ocr-preview` ejecuta la preparación, la vista previa y el plan de reglas corporativo, sin inferencia. Corre la misma consulta con cada `PYTHONPATH` para comprobar las versiones y huellas del plan antes de iniciar el piloto:
+`ocr-preview` runs preparation, preview, and the organization’s rule plan without inference. Run the same query with each `PYTHONPATH` to check the plan versions and fingerprints before starting the pilot.
 
 ```sh
 PYTHONPATH=/tmp/mira-baseline/src python "$RUNNER" --cohort "$PILOT/cohort.json" ocr-preview \
   --config /app/deploy/inlaze-advisory.yaml --mirrors "$PILOT/mirrors" --pr 1326
 ```
 
-El perfil del piloto incluye las huellas del binario, las reglas y el contrato del checkout. Al incorporar OCR a un diagnóstico existente, usa otro directorio de resultados y una etiqueta de entorno nueva. El puntaje requiere que el plan efectivo de OCR coincida en ambos brazos.
+The pilot profile includes fingerprints for the binary, rules, and checkout contract. When adding OCR to an existing diagnostic, use a separate results directory and a new environment label. Scoring requires the effective OCR plan to match across both arms.
 
-`--shared-broker` requiere ejecutarse en el servicio Railway con el almacén gestionado existente. Si hay un trabajo listo para iniciar, el piloto cede un intervalo de sondeo antes de adquirir el lock PostgreSQL nativo. El límite de espera del modelo gobierna la adquisición y deja que la revisión continúe mientras haya capacidad, incluso con trabajos preparando sus entradas. Los pendientes diferidos aparecen en el preflight. Los bloqueos reales de cuota suspenden con código 75 y dejan el motivo en `suspensions/`; el horario de reintento solo aparece cuando el proveedor o el broker lo registra. El mismo comando vuelve a usar los tramos técnicos ya procesados y retoma el informe narrativo pendiente.
+`--shared-broker` runs on the Railway service that hosts the existing managed vault. If a job is ready to start, the pilot yields one polling interval before acquiring the native PostgreSQL lock. The model timeout governs lock acquisition. Reviews can continue while capacity is available, even when other jobs are preparing their inputs. Preflight lists deferred jobs. A confirmed quota block suspends the pilot with exit code 75 and records the reason in `suspensions/`. A retry time appears only when the provider or broker records one. Rerunning the same command reuses completed technical work and resumes the pending narrative report.
 
-Trabajos, índices, resultados, comentarios simulados y telemetría del piloto viven en archivos privados fuera de la cola de producción. Usa `--managed-state /ruta/sesion-aislada.sqlite` cuando exista un almacén de prueba gestionado. La comparación sigue usando la revisión de seguridad y excluye los datos volátiles de OSV y la detección de PR abiertos.
+The pilot stores jobs, indexes, results, simulated comments, and telemetry in private files outside the production queue. Use `--managed-state /ruta/sesion-aislada.sqlite` when a managed test store is available. The comparison includes the security review and excludes volatile OSV data and open PR detection.
 
-Cada variante conserva en `attempts/` los intentos por revisión de MIRA, perfil y SHA del PR. El tiempo al check técnico se mide desde el primer ingreso hasta el primer check efectivo. El reporte también muestra la duración integral, el tiempo activo, las pausas entre intentos y el tiempo cedido a producción. El total de tokens suma cada intento, incluidas las narrativas y las suspensiones. Una inferencia sin consumo comprobable impide aprobar la puerta. El historial de cola usa el ingreso y el inicio del primer intento del mismo SHA cuando quedaron registrados. Para el control #174, ambos brazos acreditan los tres consumidores a sus SHAs fijados y el candidato debe identificar al menos un uso real en cada uno.
+Each variant keeps its attempts in `attempts/`, keyed by MIRA revision, profile, and PR SHA. Time to the technical check runs from the first intake to the first actual check. The report also shows end-to-end duration, active time, pauses between attempts, and time yielded to production. Total tokens include every attempt, including narratives and suspensions. A model call without verifiable usage prevents the pilot from passing. When timestamps exist, queue history uses intake and first-attempt start times for the same SHA. For control #174, both arms must account for the three consumer repositories at their pinned SHAs. The candidate must identify at least one actual use in each.
 
-## Adjudicar a ciegas
+## Blind adjudication
 
 ```sh
 python "$RUNNER" --cohort "$PILOT/cohort.json" blind --output "$PILOT/results"
@@ -73,20 +73,20 @@ python "$RUNNER" --cohort "$PILOT/cohort.json" score --output "$PILOT/results" \
   --adjudication "$PILOT/adjudicated.json"
 ```
 
-Entrega al evaluador `blind-review.md` con las observaciones numeradas, `blind-context.private.json` con las referencias por caso y `adjudication.template.json` para registrar sus veredictos. Guarda `blind-key.private.json` con el operador hasta que el evaluador termine. La clave vincula el identificador aleatorio de cada revisión con su variante.
+Give the evaluator `blind-review.md` with the numbered observations, `blind-context.private.json` with references for each case, and `adjudication.template.json` to record verdicts. The operator keeps `blind-key.private.json` until the evaluator finishes. The key maps each review’s random ID to its variant.
 
-El evaluador copia `adjudication.template.json` a `adjudicated.json`, confirma los hallazgos independientes del diff con su evidencia y clasifica cada observación por causa raíz. Una observación sin coincidencia registra `addresses_finding: null` y el motivo. Los duplicados remiten al índice anterior. Los hallazgos confirmados por hilos conservan sus `human_reply_ids`. El evaluador registra su identificador y marca la revisión completa al terminar el caso. Un caso puede quedar sin hallazgos con adjudicación explícita.
+The evaluator copies `adjudication.template.json` to `adjudicated.json`, independently confirms findings in the diff with supporting evidence, and classifies each observation by root cause. An unmatched observation records `addresses_finding: null` and a reason. Duplicates refer to the earlier index. Findings confirmed by review threads retain their `human_reply_ids`. The evaluator records their ID and marks the review complete when they finish the case. A case may have zero findings after explicit adjudication.
 
-`score.json` conserva mediana y p90, cobertura por inventario, calidad por causa raíz y las puertas de publicación. Para aprobar necesita las 30 parejas comparables, reducciones de al menos 30% en la mediana de tiempo técnico y tokens totales, cobertura de todos los archivos elegibles, todos los graves confirmados detectados y precisión y recall al menos iguales al baseline. La publicación y la activación quedan bajo control del operador.
+`score.json` records medians and p90 values, file-inventory coverage, quality by root cause, and publication criteria. Passing requires all 30 pairs to be comparable, at least a 30% reduction in both median technical time and total tokens, coverage of every eligible file, detection of all confirmed severe findings, and precision and recall at least as high as the baseline. The operator controls publication and activation.
 
-## Reversión después de la activación
+## Roll back after activation
 
-La opción de despliegue `MIRA_ADAPTIVE_AUDIT` arranca desactivada. Al admitir la primera versión adaptativa, la cola pasa a identificar una revisión por repositorio, PR, base y head. Para pausar el piloto después de ese punto, usa esta versión compatible con la opción desactivada y conserva las filas históricas. Antes de volver a desplegar un binario anterior a esta migración, hay que reconciliar la clave de unicidad que ese binario usa al encolar.
+The `MIRA_ADAPTIVE_AUDIT` deployment option starts disabled. When the queue admits the first adaptive revision, it begins identifying reviews by repository, PR, base, and head. To pause the pilot after that point, use this compatible version with the option disabled and retain the historical rows. Before redeploying a binary that predates the migration, reconcile the uniqueness key that binary uses to enqueue reviews.
 
-## Piloto con PR entrantes
+## Pilot with incoming PRs
 
-El despliegue lee `MIRA_LIVE_TRIAL_ID` y la lista explícita `MIRA_LIVE_TRIAL_REPOS`, separada por comas. En producción se mantiene `MIRA_ADAPTIVE_AUDIT=false` como política general. La primera instancia sana con el ID registra la apertura y el cierre de admisión 48 horas después en la base compartida. Reiniciar con el mismo ID conserva el plazo. Los PR con revisiones anteriores a la apertura continúan con su política original.
+The deployment reads `MIRA_LIVE_TRIAL_ID` and the explicit, comma-separated `MIRA_LIVE_TRIAL_REPOS` list. Production keeps `MIRA_ADAPTIVE_AUDIT=false` as its general policy. The first healthy instance with that trial ID records enrollment opening and closing 48 hours later in the shared database. Restarting with the same ID preserves the deadline. PRs reviewed before enrollment opened keep their original policy.
 
-Cada nuevo PR elegible se asigna bajo un bloqueo transaccional. El número de PR de ambos grupos difiere como máximo en uno. Si están empatados se equilibra el repositorio y se sortea en caso de otro empate. Todos los pushes y reintentos del PR usan la misma variante. Los dos workers pueden atender ambas variantes. V1 ejecuta el flujo clásico y V2 el adaptativo en la misma imagen. El piloto congelado compara adicionalmente las dos revisiones de código exactas.
+Each new eligible PR is assigned under a transactional lock. The two groups’ PR counts differ by at most one. When the counts are tied, assignment balances the repository. A second tie is broken at random. Every push and retry on that PR uses the same variant. Both workers can serve either variant. V1 runs the classic flow and V2 runs the adaptive flow in the same image. The frozen pilot also compares the two exact code revisions.
 
-Al cumplirse el plazo cesa la incorporación de PR nuevos. Los ya inscritos conservan su variante. Advisory Jobs muestra el brazo en cada card y el desplegable **Comparación V1 y V2**. La exportación administrativa `/api/review-trial?trial_id=<id>` incluye los PR y SHA admitidos en la ventana, fallos y cancelaciones, tiempos de espera, worker, revisión del despliegue y tokens incluidos los informes. Los resultados sin medición quedan identificados. Los umbrales de adopción y la adjudicación humana siguen el protocolo de la cohorte congelada.
+Enrollment closes to new PRs at the deadline. Enrolled PRs keep their assigned variant. The **PR reviews** page shows the arm on each card and has an expandable **Pilot comparison · time, tokens, and accuracy** section. The administrative export at `/api/review-trial?trial_id=<id>` includes the PRs and SHAs enrolled during the window, failures and cancellations, wait times, worker, deployment revision, and token counts including reports. It identifies results without measurements. Adoption thresholds and human adjudication follow the frozen-cohort protocol.

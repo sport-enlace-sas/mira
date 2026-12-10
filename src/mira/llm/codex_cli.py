@@ -30,6 +30,7 @@ from tenacity import (
 
 from mira.config import LLMConfig
 from mira.exceptions import LLMError, NonRetriableLLMError
+from mira.llm.utils import OUTPUT_LANGUAGE
 from mira.subprocesses import terminate_process_tree
 
 logger = logging.getLogger(__name__)
@@ -318,6 +319,7 @@ class CodexCLIProvider:
         parts = [
             "You are running as Mira's model backend through Codex CLI.",
             "Follow the Mira review instructions exactly. Do not mention Codex CLI.",
+            OUTPUT_LANGUAGE,
             "Return only the requested final answer; no prose wrappers unless explicitly requested.",
             "",
             "## Mira messages",

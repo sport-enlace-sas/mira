@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from mira.core.patch_archive import ArchivedPatch, archive_lock
+from mira.core.review_surfaces import registered_web_files
 from mira.models import PRInfo
 
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
@@ -38,6 +39,7 @@ class ReviewSnapshot:
     exclusions: tuple[tuple[str, str], ...]
     merge_base: str
     policy_source: str = "repository"
+    route_files: tuple[str, ...] | None = None
 
     @property
     def policy_digest(self) -> str:
@@ -156,6 +158,7 @@ async def fetch_review_snapshot(
                 tuple(tuple(rule) for rule in data["exclusions"]),
                 data["merge_base"],
                 data["policy_source"],
+                tuple(data["route_files"]) if "route_files" in data else None,
             )
         return await _fetch(
             pr, await token() if callable(token) else token, fallback_exclusions, cache
@@ -266,6 +269,15 @@ async def _fetch(
         diff_args = ("diff", "--no-ext-diff", "--no-textconv", "--find-renames", base, pr.head_sha)
         inventory = parse_name_status(await git(*diff_args, "--name-status", "-z"))
         classification = ReviewSnapshot("", inventory, exclusions, base)
+        route_files = ()
+        if any(
+            file.path.endswith((".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte"))
+            and not classification.exclusion(file)
+            for file in inventory
+        ):
+            route_files = registered_web_files(
+                await git("ls-tree", "-rz", "--name-only", pr.head_sha)
+            )
         ignored = [
             path
             for file in inventory
@@ -288,15 +300,26 @@ async def _fetch(
                 "exclusions": exclusions,
                 "merge_base": base,
                 "policy_source": policy_source,
+                "route_files": route_files,
                 "size": size,
             }
             temp = cache / "inventory.tmp"
             temp.write_text(json.dumps(metadata, ensure_ascii=True))
             temp.replace(cache / "inventory.json")
             return ReviewSnapshot(
-                ArchivedPatch(cache / "patch.gz", size), inventory, exclusions, base, policy_source
+                ArchivedPatch(cache / "patch.gz", size),
+                inventory,
+                exclusions,
+                base,
+                policy_source,
+                route_files,
             )
         patch = await git(*args)
         return ReviewSnapshot(
-            patch.decode("utf-8", errors="replace"), inventory, exclusions, base, policy_source
+            patch.decode("utf-8", errors="replace"),
+            inventory,
+            exclusions,
+            base,
+            policy_source,
+            route_files,
         )

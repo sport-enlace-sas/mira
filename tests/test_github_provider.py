@@ -754,6 +754,59 @@ class TestCheckRuns:
 
 class TestFindBotComment:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("own_record", [False, True])
+    async def test_audit_lookup_requires_the_authenticated_author_and_exact_first_line(
+        self, own_record
+    ):
+        provider = GitHubProvider("test-token")
+        pr = _make_pr_info()
+        marker = f"<!-- mira-report:walkthrough:{'a' * 40}.{'b' * 40} -->"
+        record_id = 5_000_000_001
+        first_page = [
+            {"body": marker + "\nSomeone's note", "viewerDidAuthor": False, "fullDatabaseId": 11},
+            {
+                "body": "The review used this marker:\n" + marker,
+                "viewerDidAuthor": True,
+                "fullDatabaseId": 12,
+            },
+            {"body": marker + " copied here", "viewerDidAuthor": True, "fullDatabaseId": 13},
+        ]
+        second_page = [
+            {
+                "body": marker + "\nReview complete.",
+                "viewerDidAuthor": own_record,
+                "fullDatabaseId": str(record_id),
+            }
+        ]
+
+        async def page(query, variables):
+            assert "viewerDidAuthor" in query and "fullDatabaseId" in query
+            assert (variables["owner"], variables["repo"], variables["number"]) == ("o", "r", 1)
+            cursor = variables["cursor"]
+            assert cursor in (None, "next")
+            return {
+                "repository": {
+                    "pullRequest": {
+                        "comments": {
+                            "nodes": first_page if cursor is None else second_page,
+                            "pageInfo": {
+                                "hasNextPage": cursor is None,
+                                "endCursor": "next" if cursor is None else None,
+                            },
+                        }
+                    }
+                }
+            }
+
+        with (
+            patch.object(provider, "_graphql_request", side_effect=page),
+            patch.object(provider, "_make_client"),
+        ):
+            assert await provider.find_bot_comment(pr, marker) == (
+                record_id if own_record else None
+            )
+
+    @pytest.mark.asyncio
     async def test_find_bot_comment_found(self):
         provider = GitHubProvider.__new__(GitHubProvider)
         provider._token_supplier = _async_constant("test-token")
@@ -765,7 +818,7 @@ class TestFindBotComment:
         comment1.id = 10
 
         comment2 = MagicMock()
-        comment2.body = "<!-- mira-walkthrough -->\n## Mira PR Walkthrough"
+        comment2.body = "Previous walkthrough\n<!-- mira-walkthrough -->\n## Mira PR Walkthrough"
         comment2.id = 42
 
         mock_issue = MagicMock()

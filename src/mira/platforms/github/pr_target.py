@@ -44,7 +44,7 @@ def parse_pull_link(link: str) -> tuple[str, str, int]:
     match = _PULL_URL.fullmatch(link.strip())
     if match is None or match[2] in {".", ".."} or int(match[3]) > 2_147_483_647:
         raise ValueError(
-            "Pega un enlace de GitHub con el formato propietario/repositorio/pull/número"
+            "Enter a GitHub PR URL in the format https://github.com/owner/repo/pull/number"
         )
     return match[1], match[2], int(match[3])
 
@@ -54,10 +54,10 @@ async def resolve_pull(
 ) -> PullTarget:
     installation = installation or await auth.find_repo_installation(owner, repo)
     if installation is None:
-        raise PullRequestUnavailable("MIRA no está instalada en ese repositorio")
+        raise PullRequestUnavailable("MIRA is not installed in this repository")
     data = await auth.get_pull(installation, owner, repo, number)
     if data is None:
-        raise PullRequestUnavailable("No se encontró el PR o MIRA no tiene acceso")
+        raise PullRequestUnavailable("The PR could not be found or MIRA cannot access it")
     head, base = data["head"], data["base"]
     head_repo, base_repo = head.get("repo"), base.get("repo")
     if (
@@ -66,9 +66,9 @@ async def resolve_pull(
         or head_repo["id"] != base_repo["id"]
         or head_repo.get("fork")
     ):
-        raise PullRequestUnavailable("Solo se admiten PRs del mismo repositorio")
+        raise PullRequestUnavailable("The PR branches must belong to the same repository")
     if not _SHA.fullmatch(head["sha"]) or not _SHA.fullmatch(base["sha"]):
-        raise PullRequestUnavailable("GitHub no devolvió commits completos para este PR")
+        raise PullRequestUnavailable("GitHub did not return full commit SHAs for this PR")
     return PullTarget(
         owner=base_repo["owner"]["login"],
         repo=base_repo["name"],

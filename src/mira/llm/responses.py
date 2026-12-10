@@ -17,7 +17,7 @@ import httpx
 from mira.config import LLMConfig
 from mira.exceptions import LLMError, NonRetriableLLMError, StructuredOutputError
 from mira.llm.base import OpenAICompatibleProvider, _strip_model_prefix
-from mira.llm.utils import _ensure_json_hint
+from mira.llm.utils import OUTPUT_LANGUAGE, _ensure_json_hint
 
 logger = logging.getLogger(__name__)
 
@@ -219,6 +219,7 @@ class ResponsesProvider(OpenAICompatibleProvider):
         body: dict = {
             "model": _strip_model_prefix(model, self.config.base_url),
             "input": _responses_input(messages),
+            "instructions": OUTPUT_LANGUAGE,
             "temperature": temperature if temperature is not None else self.config.temperature,
             "max_output_tokens": max_tokens if max_tokens is not None else self.config.max_tokens,
         }
@@ -296,6 +297,7 @@ class ResponsesProvider(OpenAICompatibleProvider):
         body: dict = {
             "model": api_model,
             "input": _responses_input(messages),
+            "instructions": OUTPUT_LANGUAGE,
             "tools": [_responses_tool(t) for t in tools],
             "tool_choice": "auto" if api_model in self._no_forced_tool_choice else forced_choice,
             "temperature": temperature if temperature is not None else self.config.temperature,
@@ -392,6 +394,7 @@ class ResponsesProvider(OpenAICompatibleProvider):
         body: dict = {
             "model": _strip_model_prefix(model, self.config.base_url),
             "input": _responses_input(messages),
+            "instructions": OUTPUT_LANGUAGE,
             "tools": [_responses_tool(t) for t in tools],
             "tool_choice": "auto",
             "temperature": temperature if temperature is not None else self.config.temperature,

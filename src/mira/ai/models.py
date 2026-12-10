@@ -9,18 +9,18 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 PERMISSIONS = ("ai.view", "ai.credentials.manage", "ai.flows.manage", "ai.diagnostics.run")
 SCENARIOS = {
-    "review": "Revisión de PR",
-    "security": "Seguridad",
-    "indexing": "Indexación",
+    "review": "PR review",
+    "security": "Security",
+    "indexing": "Indexing",
     "walkthrough": "Walkthrough",
-    "summary": "Resúmenes",
-    "self_critique": "Autocrítica",
-    "fix_verification": "Verificación de correcciones",
-    "conversation": "Conversaciones",
-    "thread_reply": "Respuestas a hilos",
-    "learning": "Aprendizaje",
-    "dependencies": "Dependencias",
-    "overlap": "Análisis de solapamientos",
+    "summary": "Summaries",
+    "self_critique": "Self-critique",
+    "fix_verification": "Fix verification",
+    "conversation": "Conversations",
+    "thread_reply": "Thread replies",
+    "learning": "Learning",
+    "dependencies": "Dependencies",
+    "overlap": "PR overlap analysis",
 }
 
 
@@ -38,7 +38,7 @@ class ConnectionInput(BaseModel):
 
         parts = urlsplit(self.base_url)
         if parts.username or parts.password or parts.query or parts.fragment:
-            raise ValueError("El endpoint no debe contener credenciales, query ni fragmento")
+            raise ValueError("Use an endpoint without credentials, a query string, or a fragment")
         LLMConfig(base_url=self.base_url)
         return self
 
@@ -80,7 +80,7 @@ class FlowInput(BaseModel):
     def ordered_nodes(self) -> list[FlowNode]:
         nodes = {n.id: n for n in self.nodes}
         if len(nodes) != len(self.nodes) or len(self.edges) != len(nodes) - 1:
-            raise ValueError("El flujo debe ser una cadena lineal conectada")
+            raise ValueError("The flow must form a single connected chain")
         outgoing: dict[str, str] = {}
         incoming: set[str] = set()
         for edge in self.edges:
@@ -90,12 +90,12 @@ class FlowInput(BaseModel):
                 or edge.source in outgoing
                 or edge.target in incoming
             ):
-                raise ValueError("No se permiten bifurcaciones ni nodos desconectados")
+                raise ValueError("The flow cannot have branches or disconnected nodes")
             outgoing[edge.source] = edge.target
             incoming.add(edge.target)
         roots = set(nodes) - incoming
         if len(roots) != 1:
-            raise ValueError("El flujo necesita un único inicio y no puede tener ciclos")
+            raise ValueError("The flow must have one starting node and no cycles")
         current = roots.pop()
         ordered: list[FlowNode] = []
         seen: set[str] = set()
@@ -106,7 +106,7 @@ class FlowInput(BaseModel):
                 break
             current = outgoing[current]
         if len(ordered) != len(nodes):
-            raise ValueError("No se permiten ciclos ni nodos desconectados")
+            raise ValueError("The flow cannot contain cycles or disconnected nodes")
         return ordered
 
     @model_validator(mode="after")
@@ -139,5 +139,5 @@ class DiagnosticInput(BaseModel):
             or not self.credential_id
             or self.flow_id
         ):
-            raise ValueError("El mensaje de prueba requiere una sesión y un modelo concretos")
+            raise ValueError("Select a specific session and model to send a test message")
         return self

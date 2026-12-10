@@ -115,7 +115,7 @@ export function ContributorDetailPage() {
             }
           />
           <Stat label="Reviews given (30d)" value={me?.reviews ?? 0} />
-          <Stat label="Reviews given (all time)" value={c.reviews.toLocaleString()} />
+          <Stat label="Reviews given (all time)" value={c.reviews.toLocaleString("en-US")} />
         </div>
       </div>
 
@@ -125,10 +125,10 @@ export function ContributorDetailPage() {
           Authoring
         </p>
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-5">
-          <Stat label="Commits" value={c.commits.toLocaleString()} />
-          <Stat label="PRs opened" value={c.prs_opened.toLocaleString()} />
-          <Stat label="PRs merged" value={c.prs_merged.toLocaleString()} />
-          <Stat label="Lines added" value={c.additions.toLocaleString()} />
+          <Stat label="Commits" value={c.commits.toLocaleString("en-US")} />
+          <Stat label="PRs opened" value={c.prs_opened.toLocaleString("en-US")} />
+          <Stat label="PRs merged" value={c.prs_merged.toLocaleString("en-US")} />
+          <Stat label="Lines added" value={c.additions.toLocaleString("en-US")} />
           <Stat label="Repos" value={c.repos_touched} />
         </div>
       </div>
@@ -205,9 +205,9 @@ export function ContributorDetailPage() {
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="grid grid-cols-3 gap-4">
-              <Stat label="Blockers raised" value={quality.blockers.toLocaleString()} />
-              <Stat label="Warnings raised" value={quality.warnings.toLocaleString()} />
-              <Stat label="Suggestions" value={quality.suggestions.toLocaleString()} />
+              <Stat label="Blockers raised" value={quality.blockers.toLocaleString("en-US")} />
+              <Stat label="Warnings raised" value={quality.warnings.toLocaleString("en-US")} />
+              <Stat label="Suggestions" value={quality.suggestions.toLocaleString("en-US")} />
             </div>
             <div className="rounded-lg border p-4">
               <div className="flex items-baseline justify-between">

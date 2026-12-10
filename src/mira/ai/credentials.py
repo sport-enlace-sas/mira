@@ -28,7 +28,7 @@ from mira.llm.codex_cli import _SAFE_ENV_KEYS, CodexCLIProvider
 def normalize_secret(provider: str, kind: str, secret: dict | str) -> dict:
     if kind == "api_key" and isinstance(secret, str) and secret.strip():
         if provider == "bedrock":
-            raise ValueError("Bedrock requiere credenciales AWS")
+            raise ValueError("Bedrock requires AWS credentials")
         return {"api_key": secret.strip(), "renewable": False}
     if (
         kind == "oauth_token"
@@ -38,26 +38,26 @@ def normalize_secret(provider: str, kind: str, secret: dict | str) -> dict:
     ):
         return {"oauth_token": secret.strip(), "renewable": False}
     if not isinstance(secret, dict):
-        raise ValueError("Importa un archivo de sesión JSON compatible")
+        raise ValueError("Import a supported JSON session file")
     if kind == "session" and provider == "codex-cli":
         if secret.get("OPENAI_API_KEY"):
             return {"api_key": secret["OPENAI_API_KEY"], "renewable": False}
         tokens = secret.get("tokens", {})
         if not isinstance(tokens, dict) or not tokens.get("access_token"):
-            raise ValueError("El archivo Codex no contiene una sesión compatible")
+            raise ValueError("The Codex file does not contain a supported session")
         return {"auth": secret, "renewable": bool(tokens.get("refresh_token"))}
     if kind == "session" and provider == "claude-cli":
         oauth = secret.get("claudeAiOauth", {})
         if not isinstance(oauth, dict) or not oauth.get("accessToken"):
-            raise ValueError("El archivo Claude no contiene una sesión compatible")
+            raise ValueError("The Claude file does not contain a supported session")
         return {"auth": secret, "renewable": bool(oauth.get("refreshToken"))}
     if kind == "aws" and provider == "bedrock":
         if not secret.get("access_key_id") or not secret.get("secret_access_key"):
-            raise ValueError("Faltan las claves AWS requeridas")
+            raise ValueError("Required AWS keys are missing")
         if set(secret) - {"access_key_id", "secret_access_key", "session_token"}:
-            raise ValueError("Campos AWS desconocidos")
+            raise ValueError("Unknown AWS fields")
         return {"aws": secret, "renewable": False}
-    raise ValueError("Tipo de credencial incompatible con el proveedor")
+    raise ValueError("This credential type is incompatible with the provider")
 
 
 class ManagedCodex(CodexCLIProvider):
@@ -293,7 +293,7 @@ class CredentialBroker:
             ):
                 metadata = self.store.credential_metadata(credential_id)
                 if metadata["connection_id"] != connection["id"]:
-                    raise ValueError("La credencial no pertenece a esta conexión")
+                    raise ValueError("This credential does not belong to this connection")
                 if (
                     metadata["status"] == "ready"
                     and metadata["kind"] == "session"
@@ -313,7 +313,7 @@ class CredentialBroker:
         async with self.store.session_lock(credential_id):
             metadata = self.store.credential_metadata(credential_id)
             if metadata["connection_id"] != connection["id"]:
-                raise ValueError("La credencial no pertenece a esta conexión")
+                raise ValueError("This credential does not belong to this connection")
             secret, revision = self.vault.read(credential_id)
 
             def persist(updated: dict) -> None:

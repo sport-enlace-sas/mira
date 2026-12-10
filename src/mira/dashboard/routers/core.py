@@ -622,7 +622,9 @@ def cancel_review_job(job_id: int, request: Request) -> ReviewJobModel:
     if job is None:
         raise HTTPException(status_code=404, detail="Review job not found")
     if not _api._app_db.cancel_review_job(job_id):
-        raise HTTPException(status_code=409, detail="Esta revisión ya terminó o se está cancelando")
+        raise HTTPException(
+            status_code=409, detail="This review has finished or is being cancelled"
+        )
     return ReviewJobModel(**_api._app_db.get_review_job(job_id).__dict__)
 
 
@@ -633,13 +635,11 @@ async def resume_review_job(job_id: int, request: Request) -> ReviewJobModel:
     if job is None:
         raise HTTPException(status_code=404, detail="Review job not found")
     if job.status != "cancelled":
-        raise HTTPException(
-            status_code=409, detail="Espera a que la revisión termine de cancelarse"
-        )
+        raise HTTPException(status_code=409, detail="Wait for cancellation to finish")
     review_request = _api._app_db.get_review_job_request(job_id)
     auth = _api._build_app_auth()
     if job.platform != "github" or auth is None or review_request is None:
-        raise HTTPException(status_code=503, detail="No se puede comprobar el estado del PR")
+        raise HTTPException(status_code=503, detail="Unable to check the PR status")
     from mira.providers import create_provider
 
     provider = create_provider(
@@ -649,20 +649,18 @@ async def resume_review_job(job_id: int, request: Request) -> ReviewJobModel:
         info = await asyncio.wait_for(provider.get_pr_info(job.pr_url), timeout=10)
     except Exception as exc:
         raise HTTPException(
-            status_code=502, detail="No se pudo consultar GitHub. Inténtalo de nuevo"
+            status_code=502, detail="GitHub could not be reached. Try again"
         ) from exc
     if info.merged or info.state != "open":
         raise HTTPException(
-            status_code=409, detail="El PR está fusionado o cerrado y no se puede reanudar"
+            status_code=409, detail="The PR is merged or closed and cannot be resumed"
         )
     if info.head_sha != job.head_sha:
         raise HTTPException(
-            status_code=409, detail="El PR tiene un SHA nuevo. Usa la revisión más reciente"
+            status_code=409, detail="The PR has a newer commit. Open the latest review"
         )
     if not _api._app_db.resume_review_job(job_id):
-        raise HTTPException(
-            status_code=409, detail="La revisión cambió de estado. Actualiza la lista"
-        )
+        raise HTTPException(status_code=409, detail="The review status changed. Refresh the list")
     return ReviewJobModel(**_api._app_db.get_review_job(job_id).__dict__)
 
 

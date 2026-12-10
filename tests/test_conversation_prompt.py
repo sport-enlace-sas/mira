@@ -28,7 +28,7 @@ def test_includes_diff_and_question() -> None:
 
 
 def test_includes_pr_metadata() -> None:
-    """System message should include PR title and description when provided."""
+    """A contributor's own words reach the model exclusively as user data."""
     messages = build_conversation_prompt(
         question="Explain this",
         diff_text="diff",
@@ -36,8 +36,9 @@ def test_includes_pr_metadata() -> None:
         pr_description="Implements Redis-backed cache",
     )
     system_msg = messages[0]["content"]
-    assert "Add caching layer" in system_msg
-    assert "Redis-backed cache" in system_msg
+    assert "Add caching layer" not in system_msg and "Redis-backed cache" not in system_msg
+    assert messages[1]["content"].count("Add caching layer") == 1
+    assert messages[1]["content"].count("Redis-backed cache") == 1
 
 
 def test_works_without_metadata() -> None:

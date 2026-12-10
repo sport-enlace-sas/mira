@@ -58,6 +58,25 @@ def _empty_filediff(path: str) -> FileDiff:
     )
 
 
+def test_product_preview_examples_cover_distinct_reviewed_flows():
+    from mira.core.engine import _initial_behavior_summary
+
+    notes = {
+        0: {"flow": "payments", "change": "Staff can classify payment errors."},
+        1: {"flow": "payments", "change": "Staff can preview three messages."},
+        2: {"flow": "identity", "change": "Accounts can reset their password."},
+        3: {"flow": "registration", "change": "Players can sign up."},
+    }
+    groups = [
+        {"flow": "payments", "status": "reviewed"},
+        {"flow": "registration", "status": "failed"},
+        {"flow": "identity", "status": "reviewed"},
+    ]
+    assert _initial_behavior_summary(notes, groups) == (
+        "Two verified changes: Staff can classify payment errors. Accounts can reset their password."
+    )
+
+
 class TestSecurityFileFilter:
     """The security pass narrows its input so the LLM isn't drowned in non-code files."""
 
@@ -99,6 +118,23 @@ class TestSecurityFileFilter:
         ]
         keep = [k.path for k in _security_relevant_files(files)]
         assert keep == ["src/middleware.py", "api/views.py", "frontend/login.tsx"]
+
+    def test_agent_instructions_and_workflows_share_the_existing_security_pass(self):
+        eligible = [
+            "packages/billing/AGENTS.md",
+            ".github/copilot-instructions.md",
+            ".github/prompts/review.prompt.md",
+            ".github/workflows/review.yml",
+            "src/llm/prompts/templates/review.txt",
+        ]
+        ordinary_docs = [
+            "docs/overview.md",
+            "docs/prompts/templates/example.txt",
+            "src/llm/prompts/templates/README.md",
+            "tests/fixtures/sample/AGENTS.md",
+        ]
+        files = [_empty_filediff(path) for path in eligible + ordinary_docs]
+        assert [f.path for f in _security_relevant_files(files)] == eligible
 
 
 _WALKTHROUGH_LLM_RESPONSE = json.dumps(
@@ -171,6 +207,33 @@ def mock_provider(sample_diff_text: str) -> AsyncMock:
 
 
 class TestReviewEngine:
+    @pytest.mark.asyncio
+    async def test_historical_route_lookup_uses_only_the_reviewed_head_when_needed(
+        self, mock_llm, mock_provider
+    ):
+        from mira.core.review_snapshot import ChangedPath, ReviewSnapshot
+
+        engine = ReviewEngine(config=MiraConfig(), llm=mock_llm, provider=mock_provider)
+        pr = mock_provider.get_pr_info.return_value
+        page = "apps/frontends/bo/src/app/settings/providers/page.tsx"
+        web_paths = (ChangedPath("apps/frontends/bo/src/navigation.ts"),)
+        api_paths = (ChangedPath("apps/backends/api/src/payments.ts"),)
+        mock_provider.get_repo_tree.return_value = [page, "src/readme.md"]
+
+        engine._review_snapshot = ReviewSnapshot("", web_paths, (), "c" * 40, route_files=())
+        assert await engine._registered_review_pages(pr) == ()
+        engine._review_snapshot = ReviewSnapshot("", api_paths, (), "c" * 40)
+        assert await engine._registered_review_pages(pr) == ()
+        engine._review_snapshot = ReviewSnapshot("", web_paths, (), "c" * 40)
+        engine._agentic_repo_tree = [page]
+        assert await engine._registered_review_pages(pr) == (page,)
+        mock_provider.get_repo_tree.assert_not_awaited()
+        engine._agentic_repo_tree = []
+        assert await engine._registered_review_pages(pr) == (page,)
+        mock_provider.get_repo_tree.assert_awaited_once_with(pr, pr.head_sha)
+        mock_provider.get_repo_tree.side_effect = RuntimeError("tree unavailable")
+        assert await engine._registered_review_pages(pr) == ()
+
     @pytest.mark.asyncio
     async def test_security_failure_is_visible_while_review_is_still_running(
         self,
@@ -248,9 +311,19 @@ class TestReviewEngine:
         mock_provider.post_review.assert_called_once()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("arm", ["v3", "v1", ""])
+    @pytest.mark.parametrize(
+        ("arm", "private_consumer", "exact"),
+        [
+            ("v3", False, True),
+            ("v3", True, True),
+            ("v3", False, False),
+            ("v1", False, True),
+            ("", False, True),
+        ],
+        ids=["v3", "v3-private-consumer", "v3-no-snapshot", "v1", "unassigned"],
+    )
     async def test_adaptive_review_finishes_check_before_narrative_is_enqueued(
-        self, mock_llm, mock_provider, monkeypatch, arm, sample_diff_text
+        self, mock_llm, mock_provider, monkeypatch, arm, sample_diff_text, private_consumer, exact
     ):
         from mira.core.review_snapshot import ChangedPath, ReviewSnapshot
 
@@ -273,13 +346,36 @@ class TestReviewEngine:
         trace = ReviewTrace(SimpleNamespace(submit=MagicMock(), store=store), 42, 1, 1)
         config = MiraConfig()
         config.review.adaptive_audit = arm == "v3"
-        config.review.exact_coverage = arm != "v3"
+        config.review.exact_coverage = exact
         config.review.agentic_tools = False
         mock_provider.get_file_content.return_value = ""
         mock_provider.find_consumer_uses.return_value = []
         mock_provider.get_repo_tree.return_value = []
-        mock_llm.review.return_value = (
-            '{"comments":[],"key_issues":[],"summary":"OK","metadata":{"reviewed_files":1}}'
+        change = "Callers can reuse the new helper."
+        if private_consumer:
+            from mira.core.related_review_context import RelatedContext
+
+            change = "A restricted consumer handles an internal settlement."
+            monkeypatch.setattr(
+                "mira.dashboard.api._app_db.get_repo",
+                lambda *a, **kw: SimpleNamespace(private=True),
+            )
+            monkeypatch.setattr("mira.index.relationships.RelationshipStore", MagicMock)
+            monkeypatch.setattr(
+                "mira.core.related_review_context.fetch_related_review_context",
+                AsyncMock(
+                    return_value=[
+                        RelatedContext("other/private", "f" * 40, "src/client.py", change)
+                    ]
+                ),
+            )
+        mock_llm.review.return_value = json.dumps(
+            {
+                "comments": [],
+                "summary": "OK",
+                "behavior_delta": change,
+                "metadata": {"reviewed_files": 1},
+            }
         )
         mock_provider.get_review_snapshot.return_value = ReviewSnapshot(
             sample_diff_text,
@@ -311,6 +407,21 @@ class TestReviewEngine:
         assert set(entry["overlap_paths"]) == set(result.reviewed_paths)
         assert job_id == 42 and entry["comment_id"] == 7
         assert entry["pr"]["head_sha"] == "a" * 40
+        if private_consumer:
+            assert "other/private" in str(mock_llm.review.await_args.args[0])
+            assert "initial_product_summary" not in entry
+            assert change not in str(entry["messages"])
+            assert change not in mock_provider.update_comment.await_args.args[2]
+        elif arm == "v3" and exact:
+            assert entry["initial_product_summary"] == change
+            assert change in mock_provider.update_comment.await_args.args[2]
+            messages = mock_llm.review.await_args.args[0]
+            assert all(
+                "Test description" not in m["content"] for m in messages if m["role"] == "system"
+            )
+            assert any("Test description" in m["content"] for m in messages if m["role"] == "user")
+        else:
+            assert "initial_product_summary" not in entry
         assert entry["technical_duration_ms"] is not None
         trace.finish("completed")
 

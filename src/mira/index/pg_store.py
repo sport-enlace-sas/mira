@@ -361,7 +361,7 @@ def list_learned_rules_org_wide(
     limit: int | None = 1000,
     status: str | None = None,
     *,
-    thread_technical_reason: str | None = None,
+    thread_technical_reason: str | tuple[str, ...] | None = None,
 ) -> list[dict]:
     """List learned rules across every repo, optionally filtered by status.
     Used by the org-wide learnings dashboard so admins can review, approve, and
@@ -372,8 +372,15 @@ def list_learned_rules_org_wide(
         filters.append("status = %s")
         params.append(status)
     if thread_technical_reason:
-        filters.append("source_signal = 'thread_assessment' AND evidence::jsonb->>'reason' = %s")
-        params.append(thread_technical_reason)
+        reasons = (
+            [thread_technical_reason]
+            if isinstance(thread_technical_reason, str)
+            else list(thread_technical_reason)
+        )
+        filters.append(
+            "source_signal = 'thread_assessment' AND evidence::jsonb->>'reason' = ANY(%s::text[])"
+        )
+        params.append(reasons)
     where = f"WHERE {' AND '.join(filters)}" if filters else ""
     params.append(limit)
     with _pg_cursor(url) as cur:

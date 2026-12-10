@@ -22,7 +22,7 @@ export function BarGauge({
 }) {
   const levels = tone === "heat" ? CONTRIB_GAUGE_HEAT : CONTRIB_GAUGE_LEVELS
   const filled = contribLevel(value, max)
-  const title = label ?? `${value.toLocaleString()}`
+  const title = label ?? `${value.toLocaleString("en-US")}`
   return (
     <span className="inline-flex items-end gap-0.5" title={title} aria-label={title}>
       {HEIGHTS.map((h, i) => (

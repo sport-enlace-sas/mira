@@ -103,7 +103,8 @@ def test_clean_technical_confidence_survives_failed_deferred_narrative():
 
     assert after_failure is not None and "**Narrative:** Failed" in after_failure
     for body in (original, after_failure):
-        verdict = body.split("<!-- mira-narrative:start -->")[0]
+        verdict = body.split("<!-- mira-narrative:end -->", 1)[1]
+        assert "Approval confidence 5/5" in _visible_comment(body)
         assert "**Technical approval confidence:** 5/5" in verdict
         assert "1 file reviewed" in verdict and "no open findings" in verdict.lower()
 
@@ -205,8 +206,11 @@ def test_summary_distinguishes_new_open_pending_and_proven_rejections(monkeypatc
         existing_issues=1,
         pending_narrative_diagram=True,
     )
-    summary = body.split("<!-- mira-narrative:start -->")[0]
-    assert "**Technical approval confidence:** 2/5" in summary and "blocker" in summary.lower()
+    summary = body.split("<summary>🔎 Findings and evidence (5)", 1)[1].split(
+        "<summary>🧾 Audit record", 1
+    )[0]
+    assert "**Technical approval confidence:** 2/5" in body and "blocker" in body.lower()
+    assert "Approval confidence 2/5" in _visible_comment(body)
     assert "**New findings:** 1" in summary and "**Open prior findings:** 1" in summary
     assert "**Pending evidence:** 2" in summary and "**Discarded with evidence:** 1" in summary
     assert "Lost stale result" in summary and "Cancellation still charges" in summary
@@ -381,3 +385,287 @@ def test_private_consumer_evidence_counts_without_disclosing_it_on_github(monkey
         "proprietary accounts" not in body
         and "https://mira.example/advisory-jobs/coverage/" in body
     )
+
+
+@pytest.mark.parametrize("source_field", ["related_context", "verification_sources"])
+def test_preliminary_findings_with_foreign_context_require_local_evidence_for_public_prose(
+    monkeypatch, source_field
+):
+    monkeypatch.setenv("MIRA_PUBLIC_ORIGIN", "https://mira.example")
+    foreign = {
+        "repository": "acme/private-client",
+        "sha": CONSUMER,
+        "path": "internal/adapter.py",
+        "line": 4,
+        "kind": "consumer",
+    }
+    local = {"repository": "acme/api", "sha": HEAD, "path": "src/api.py", "line": 12}
+    held = _finding("The undisclosed tier uses another account mapping", 7)
+    pending = _verdict(
+        "A bespoke partner adapter needs a retry",
+        8,
+        "pending",
+        "The partner uses its internal backup.",
+    )
+    supported = _verdict(
+        "The response might omit the retry identifier",
+        12,
+        "pending",
+        "Check the local return path.",
+        [local],
+    )
+    verification = {"status": "partial", "verdicts": [pending, supported]}
+    payload = {"finding_verification": verification, "verification_pending": True}
+    if source_field == "related_context":
+        payload["related_context"] = [foreign]
+    else:
+        verification["sources"] = [foreign]
+
+    body = _render(payload=payload, unverified_findings=[held])
+
+    assert held.title not in body and pending["title"] not in body and pending["reason"] not in body
+    assert (
+        "**Pending evidence:** 3" in body and "https://mira.example/advisory-jobs/coverage/" in body
+    )
+    assert supported["title"] in body and supported["reason"] in body
+    assert pending["title"] == "A bespoke partner adapter needs a retry"
+    assert pending["reason"] == "The partner uses its internal backup."
+
+
+def test_preliminary_findings_keep_their_titles_without_foreign_evidence():
+    held = _finding("Check whether the local caller retries", 7)
+    pending = _verdict(
+        "The local response might be empty", 8, "pending", "Inspect the missing branch."
+    )
+    body = _render(
+        payload={
+            "related_context": [{"repository": "acme/private-client", "kind": "pending"}],
+            "finding_verification": {"status": "partial", "verdicts": [pending]},
+        },
+        unverified_findings=[held],
+    )
+    assert held.title in body and pending["title"] in body and pending["reason"] in body
+    assert "**Pending evidence:** 2" in body
+
+
+def _visible_comment(body: str) -> str:
+    """Approximate GitHub's collapsed comment, including disclosure labels."""
+    visible = []
+    depth = 0
+    for line in body.splitlines():
+        if line == "<details>":
+            depth += 1
+        elif line == "</details>":
+            depth -= 1
+            assert depth >= 0
+        elif depth == 0 or (depth == 1 and line.startswith("<summary>")):
+            visible.append(line)
+    assert depth == 0
+    return "\n".join(visible)
+
+
+def test_cover_places_behavior_and_next_action_above_source_coordinates(monkeypatch):
+    monkeypatch.setenv("MIRA_PUBLIC_ORIGIN", "https://mira.example")
+    story = "Staff can open the reported payment error directly from its notification."
+    f = _finding("Include the required sample in the test response")
+    ref = {"repository": "acme/api", "sha": HEAD, "path": f.path, "line": f.line}
+    rejected = _verdict("Test credential", 12, "discarded", "The test owns the key.", [ref])
+    rejected["category"] = "security"
+    body = _render(
+        payload={
+            "finding_verification": {
+                "verdicts": [
+                    _verdict(
+                        f.title,
+                        f.line,
+                        "accepted",
+                        "Both mock responses omit a required field.",
+                        [ref],
+                    ),
+                    rejected,
+                    _verdict(
+                        "Second notification", 22, "pending", "The consumer has not been verified."
+                    ),
+                ]
+            }
+        },
+        new_findings=[f],
+        pending_narrative_diagram=True,
+        product_summary=story,
+    )
+    visible = _visible_comment(body)
+    assert story in visible and "3/5" in visible and f.title in visible
+    assert "1 candidate" in visible and "pending" in visible.lower()
+    assert f"{f.title}\n\nBoth mock responses omit a required field.\n\n1 candidate" in body
+    assert "/blob/" not in visible and f.path not in visible and "Test credential" not in visible
+    assert "🛡️" not in visible and "codex" not in visible.lower()
+    assert "Test credential" in body and "The test owns the key." in body
+    assert "Second notification" in body and f"/blob/{HEAD}" in body
+    assert body.startswith(f"<!-- mira-report:walkthrough:{HEAD}.{BASE} -->\n")
+    assert "Open full review" in visible and "Files ignored (0)" not in body
+    updated = replace_narrative_section(
+        body,
+        HEAD,
+        narrative_status_lines(
+            "Staff now land on the selected error.", None, diagram_requested=True, retrying=True
+        ),
+        base_sha=BASE,
+    )
+    assert updated and _visible_comment(updated).count("Staff now land") == 1
+    assert (
+        story not in updated
+        and "3/5" in _visible_comment(updated)
+        and "/blob/" not in _visible_comment(updated)
+    )
+
+
+def test_cover_displays_only_confirmed_security_and_marks_incomplete_scans():
+    f = _finding("Check access before opening the report", severity=Severity.BLOCKER)
+    f.category = "security"
+    complete = _visible_comment(_render())
+    assert "✅" in complete and "5/5" in complete and "🛡️" not in complete
+    flagged = _visible_comment(_render(new_findings=[f]))
+    assert "🛡️" in flagged and f.title in flagged and "2/5" in flagged
+    incomplete = _visible_comment(_render(security_failed=True))
+    assert "🛡️" in incomplete and "incomplete" in incomplete.lower() and "✅" not in incomplete
+
+
+def test_cover_prefers_navigated_page_over_component_folder_and_ignores_test_routes():
+    diff = """diff --git a/apps/admin/src/_components/notifications.ts b/apps/admin/src/_components/notifications.ts
+--- a/apps/admin/src/_components/notifications.ts
++++ b/apps/admin/src/_components/notifications.ts
+@@ -0,0 +1,4 @@
++const PROVIDERS_PATH = '/settings/providers';
++export function issueHref() {
++  return PROVIDERS_PATH;
++}
+diff --git a/apps/admin/src/app/settings/system-config/_components/providers.tsx b/apps/admin/src/app/settings/system-config/_components/providers.tsx
+--- a/apps/admin/src/app/settings/system-config/_components/providers.tsx
++++ b/apps/admin/src/app/settings/system-config/_components/providers.tsx
+@@ -1 +1,2 @@
+-render(old);
++render(updated);
++router.push(issueHref());
+diff --git a/tests/unit/app/fake/page.tsx b/tests/unit/app/fake/page.tsx
+--- a/tests/unit/app/fake/page.tsx
++++ b/tests/unit/app/fake/page.tsx
+@@ -1 +1 @@
+-run(old);
++run(updated);
+"""
+    impact = analyze_pr_impact(
+        diff,
+        head_sha=HEAD,
+        registered_page_paths=("apps/admin/src/app/settings/providers/page.tsx",),
+    )
+    visible = _visible_comment(_render(impact=impact))
+    assert "/settings/providers" in visible
+    assert "/settings/system-config" not in visible and "/fake" not in visible
+    assert impact.route_evidence["/settings/providers"] == "navigation destination in changed code"
+
+
+def test_cover_keeps_machine_and_private_evidence_collapsed_on_partial_or_backend_only_review():
+    from mira.core.review_reports import ImpactMagnitude, ImpactReport
+
+    impact = ImpactReport(
+        HEAD,
+        ImpactMagnitude.MODERATE,
+        endpoints=["POST /pay"],
+        background_processes=["sync.worker.ts"],
+    )
+    body = _render(
+        impact=impact,
+        dependency_failed=True,
+        narrative_flows=[{"id": "payments"}],
+        pending_narrative_diagram=True,
+    )
+    visible = _visible_comment(body)
+    assert "Payments" in visible and "5/5" not in visible and "✅" not in visible
+    assert "sync.worker.ts" not in visible and "POST /pay" in body
+    assert "**Narrative:** Pending" in body and "**Narrative:** Pending" not in visible
+
+
+def test_confirmed_security_without_inline_anchor_still_requires_action():
+    f = _finding("Enforce permissions when opening the case", severity=Severity.BLOCKER)
+    row = _verdict(f.title, f.line, "accepted", "The caller can skip the permission check.")
+    row.update(publication_status="unanchorable", severity="blocker", category="security")
+    body = _render(payload={"finding_verification": {"verdicts": [row]}})
+    visible = _visible_comment(body)
+    assert "🛑" in visible and "🛡️" in visible and f.title in visible
+    assert "inline" in visible and "pending verification" not in visible
+    assert "**Pending evidence:** 1" in body
+
+
+def test_styles_downloads_and_other_apps_do_not_become_verified_pages():
+    src = "apps/admin/src/app/_components/nav.tsx"
+    diff = f"""diff --git a/{src} b/{src}
+--- a/{src}
++++ b/{src}
+@@ -0,0 +1,8 @@
++const HEAD = <link href="/styles.css" />;
++const link = <a href="/api/export">export</a>;
++router.push('/shop');
++router.push('/settings/payments');
++router.push('/private');
++function unusedHref() {{
++    return '/unrelated';
++}}
+"""
+    impact = analyze_pr_impact(
+        diff,
+        head_sha=HEAD,
+        registered_page_paths=(
+            "apps/store/src/app/shop/page.tsx",
+            "apps/admin/src/app/settings/payments/page.tsx",
+            "apps/admin/tests/unit/app/private/page.tsx",
+            "apps/admin/src/app/unrelated/page.tsx",
+        ),
+    )
+    visible = _visible_comment(_render(impact=impact))
+    assert "/settings/payments" in visible
+    assert all(
+        route not in visible
+        for route in ("/styles.css", "/api/export", "/shop", "/private", "/unrelated")
+    )
+
+
+def test_cover_score_and_status_agree_after_a_proven_dismissal():
+    ref = {"repository": "acme/api", "sha": HEAD, "path": "test.py", "line": 5}
+    row = _verdict("Test key", 5, "discarded", "A test builds and uses this fixture.", [ref])
+    visible = _visible_comment(
+        _render(payload={"finding_verification": {"status": "partial", "verdicts": [row]}})
+    )
+    assert "✅" in visible and "5/5" in visible and "incomplete" not in visible.lower()
+
+
+def test_oversized_narrative_preserves_overlap_and_link_before_diagram_payload():
+    body = "\n".join(
+        narrative_status_lines(
+            "A verified change. " * 36,
+            "graph LR\n" + 'a["diagram"]\n' * 450,
+            diagram_requested=True,
+            retrying=False,
+            report_url="https://mira.example/report",
+            flows=[
+                {
+                    "id": "payments",
+                    "status": "reviewed",
+                    "cases": [{"title": "Confirm", "diagram": "graph LR\na-->b"}],
+                }
+            ],
+            overlaps=[{"number": 42, "reason": "Both PRs change the same payment decision."}],
+        )
+    )
+    assert len(body.encode()) <= 5500 and "#42" in body and "https://mira.example/report" in body
+
+
+def test_generated_summary_cannot_supply_clickable_actions_or_disclosure_markup():
+    body = _render(
+        walkthrough=WalkthroughResult(
+            summary="See https://example.test/path or www.example.test and #42 @team. <details>Text</details>"
+        )
+    )
+    visible = _visible_comment(body)
+    assert "https://example.test" not in visible and "www.example.test" not in visible
+    assert "#42" not in visible and "@team" not in visible
+    assert "&lt;details&gt;" in visible and "Approval confidence 5/5" in visible

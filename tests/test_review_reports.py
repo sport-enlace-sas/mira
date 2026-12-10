@@ -12,6 +12,7 @@ from mira.core.review_reports import (
     build_evolution_report,
     make_report_marker,
 )
+from mira.core.review_surfaces import registered_web_files
 from mira.index.store import IndexStore
 from mira.models import (
     FileChangeType,
@@ -42,6 +43,62 @@ def test_report_marker_is_scoped_to_kind_and_full_sha():
     assert make_report_marker("walkthrough", "ABCDEF123") == (
         "<!-- mira-report:walkthrough:abcdef123 -->"
     )
+
+
+def test_pages_directory_is_a_route_only_for_its_own_next_app():
+    tree = b"\0".join(
+        (
+            b"ui/mira/vite.config.ts",
+            b"ui/mira/src/App.tsx",
+            b"ui/mira/src/pages/advisory-format.ts",
+            b"ui/mira/src/pages/ai.tsx",
+            b"apps/account/next.config.mjs",
+            b"apps/account/src/pages/settings/ai.tsx",
+            b"apps/legacy/next-env.d.ts",
+            b"apps/legacy/pages/profile.tsx",
+        )
+    )
+
+    def changed(path: str) -> str:
+        return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old();\n+updated();\n"
+
+    diff = "".join(
+        changed(path)
+        for path in (
+            "ui/mira/src/pages/advisory-format.ts",
+            "ui/mira/src/pages/ai.tsx",
+            "apps/account/src/pages/settings/ai.tsx",
+            "apps/legacy/pages/profile.tsx",
+        )
+    )
+    registry = registered_web_files(tree)
+    impact = analyze_pr_impact(diff, head_sha="a" * 40, registered_page_paths=registry)
+    assert impact.changed_pages == [("account", "/settings/ai"), ("legacy", "/profile")]
+    assert set(impact.visual_routes) == {"/settings/ai", "/profile"}
+    # React Router registers MIRA's AI page at /settings/ai in App.tsx.
+    # Without that router evidence, neither its filename nor a formatter is a screen.
+    mira_only = analyze_pr_impact(
+        changed("ui/mira/src/pages/ai.tsx"), head_sha="a" * 40, registered_page_paths=registry
+    )
+    assert mira_only.changed_pages == []
+
+
+def test_navigation_matches_the_project_root_even_when_two_apps_share_a_name():
+    registered = registered_web_files(
+        b"apps/frontends/admin/next.config.js\0apps/frontends/admin/pages/reports.tsx\0"
+        b"next.config.ts\0src/pages/settings/ai.tsx"
+    )
+
+    def navigation(path: str, route: str) -> str:
+        return f"diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+router.push('{route}');\n"
+
+    impact = analyze_pr_impact(
+        navigation("apps/backends/admin/src/nav.ts", "/reports")
+        + navigation("src/components/nav.ts", "/settings/ai"),
+        head_sha="a" * 40,
+        registered_page_paths=registered,
+    )
+    assert impact.changed_pages == [("", "/settings/ai")]
 
 
 def test_evolution_report_marks_first_audit_and_new_findings():
@@ -394,7 +451,8 @@ diff --git a/apps/api/src/workers/measurement-delivery.worker.ts b/apps/api/src/
     assert "Before:" not in markdown
     assert "After:" not in markdown
     assert "<details>" in markdown
-    assert len(markdown.splitlines()) < 65
+    assert markdown.index(walkthrough.summary) < markdown.index("<summary>🧾 Audit record")
+    assert len(markdown.split("<details>", 1)[0].splitlines()) < 16
 
 
 def test_compact_audit_report_omits_invalid_sequence_diagram():

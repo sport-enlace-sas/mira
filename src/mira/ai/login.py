@@ -66,7 +66,7 @@ class LoginManager:
     def public(self, login_id: str, actor: int) -> dict:
         session = self.sessions.get(login_id)
         if not session or session["actor"] != actor:
-            raise ValueError("Sesión de conexión inexistente o de otro usuario")
+            raise ValueError("Sign-in session not found for this user")
         return {
             k: session.get(k)
             for k in (
@@ -98,14 +98,14 @@ class LoginManager:
         connection = self.store.connection(connection_id)
         provider = connection["provider"]
         if provider not in {"codex-cli", "claude-cli"}:
-            raise ValueError("Este proveedor requiere importar una clave")
+            raise ValueError("Import a key for this provider")
         if any(
             s["connection_id"] == connection_id
             and s["status"] == "pending"
             and s["expires_at"] > time.time()
             for s in self.sessions.values()
         ):
-            raise ValueError("Ya hay una conexión en curso para esta cuenta")
+            raise ValueError("A sign-in is already in progress for this account")
         # Expired sessions contain no tokens and may be discarded.
         self.sessions = {
             key: value for key, value in self.sessions.items() if value["expires_at"] > time.time()
@@ -126,11 +126,11 @@ class LoginManager:
         self.public(login_id, actor)
         session = self.sessions[login_id]
         if session["status"] != "pending" or session["expires_at"] < time.time():
-            raise ValueError("La sesión de conexión expiró")
+            raise ValueError("The sign-in session has expired")
         if not code.strip() or len(code) > 4096 or "\n" in code or "\r" in code:
-            raise ValueError("Código de autorización inválido")
+            raise ValueError("Invalid authorization code")
         if "fd" not in session:
-            raise ValueError("El cliente todavía no está listo")
+            raise ValueError("The client is not ready yet")
         os.write(session["fd"], (code.strip() + "\n").encode())
         return self.public(login_id, actor)
 

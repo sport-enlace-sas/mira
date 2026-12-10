@@ -39,7 +39,7 @@ async def prepare(store: AIStore, actor: int) -> dict:
             connections[provider] = store.save_connection(
                 ConnectionInput.model_validate(
                     {
-                        "name": f"{provider} · migración",
+                        "name": f"{provider} · migration",
                         "provider": provider,
                         "base_url": config.base_url,
                         "region": config.region,
@@ -87,7 +87,7 @@ async def prepare(store: AIStore, actor: int) -> dict:
             nodes = [
                 {
                     "id": "primary",
-                    "name": "Principal actual",
+                    "name": "Current primary",
                     "connection_id": connections[primary],
                     "model": model,
                     "reasoning_effort": config.reasoning_effort or "off",
@@ -100,7 +100,7 @@ async def prepare(store: AIStore, actor: int) -> dict:
                 nodes.append(
                     {
                         "id": "fallback",
-                        "name": "Fallback actual",
+                        "name": "Current fallback",
                         "connection_id": connections[fallback],
                         "model": config.fallback_model or "gpt-6.1-sol",
                     }
@@ -108,7 +108,7 @@ async def prepare(store: AIStore, actor: int) -> dict:
             flow_id = store.publish(
                 FlowInput.model_validate(
                     {
-                        "name": f"Migrado · {purpose}",
+                        "name": f"Migrated · {purpose}",
                         "nodes": nodes,
                         "edges": [{"source": "primary", "target": "fallback"}]
                         if len(nodes) == 2
@@ -130,7 +130,7 @@ async def prepare(store: AIStore, actor: int) -> dict:
         template = store.publish(
             FlowInput.model_validate(
                 {
-                    "name": "Fable → Claude alternativo → Codex Sol/max",
+                    "name": "Fable → alternate Claude → Codex Sol/max",
                     "nodes": [
                         {
                             "id": "fable",
@@ -140,7 +140,7 @@ async def prepare(store: AIStore, actor: int) -> dict:
                         },
                         {
                             "id": "claude",
-                            "name": "Claude alternativo · confirmar en catálogo",
+                            "name": "Alternate Claude · verify in catalog",
                             "connection_id": connections["claude-cli"],
                             "model": "claude-opus-4-8",
                         },

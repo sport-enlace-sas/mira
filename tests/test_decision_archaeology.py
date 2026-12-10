@@ -182,9 +182,9 @@ class TestPromptRendersFileHistory:
 
         assert "File History" in system
         assert "Why Does This Code Exist?" in system
-        assert "abc123de" in system
-        assert "Fix race condition" in system
-        assert "Alice" in system
+        assert "abc123de" not in system and "Fix race condition" not in system
+        user = messages[-1]["content"]
+        assert "abc123de" in user and "Fix race condition" in user and "Alice" in user
 
     def test_section_omitted_when_no_history(self):
         config = MiraConfig()
@@ -209,11 +209,10 @@ class TestPromptRendersFileHistory:
             "b.py": [FileHistoryEntry(sha="b1", message="msg-B", author="Y", date="d")],
         }
         messages = build_review_prompt(files=files, config=config, file_history=history)
-        system = _system_text(messages)
-        assert "msg-A" in system
-        assert "msg-B" in system
-        assert "`a.py`" in system
-        assert "`b.py`" in system
+        user = messages[-1]["content"]
+        assert "msg-A" in user and "msg-B" in user
+        assert '"path": "a.py"' in user and '"path": "b.py"' in user
+        assert "msg-A" not in _system_text(messages)
 
 
 # ── Engine integration (provider missing → graceful skip) ──

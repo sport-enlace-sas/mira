@@ -37,7 +37,7 @@ function lastSeen(ts: number): string {
   if (hrs < 24) return `${hrs}h ago`
   const days = Math.floor(hrs / 24)
   if (days < 30) return `${days}d ago`
-  return new Date(ts * 1000).toLocaleDateString()
+  return new Date(ts * 1000).toLocaleDateString("en-US")
 }
 
 export function UsersPage() {
@@ -111,7 +111,7 @@ export function UsersPage() {
                 <TableHead>User</TableHead>
                 <TableHead>Role</TableHead>
                 <TableHead>Last seen</TableHead>
-                <TableHead>Permisos de IA</TableHead>
+                <TableHead>AI permissions</TableHead>
                 <TableHead className="text-right">Actions</TableHead>
               </TableRow>
             </TableHeader>
