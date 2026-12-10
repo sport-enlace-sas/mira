@@ -106,6 +106,80 @@ def _flow_diagrams_lines(flows: list[dict], *, retrying: bool, failed: bool, url
     return lines
 
 
+_CODE_INVENTORY = re.compile(
+    r"^(?:(?:the|a|an|shared|updated|new)\s+)?(?:[\w-]+\s+){0,3}"
+    r"(?:facades?|schemas?|type (?:definitions?|aliases)|shared contracts?|test fixtures?|"
+    r"mappers?|adapters?)\s+(?:adds?|exports?|exposes?|introduces?|registers?)\s+"
+    r"(?P<objects>[a-z ,.-]+)\.?$",
+    re.I,
+)
+# Unknown words can describe a policy, condition or consumer. Keep those sentences visible.
+_CODE_OBJECT_WORDS = {
+    "a",
+    "an",
+    "the",
+    "and",
+    "new",
+    "shared",
+    "sample",
+    "test",
+    "type",
+    "types",
+    "definitions",
+    "aliases",
+    "response",
+    "responses",
+    "error",
+    "errors",
+    "fields",
+    "fixtures",
+    "entry",
+    "points",
+    "category",
+    "categories",
+    "audit",
+    "classification",
+    "listing",
+    "helper",
+    "helpers",
+    "validation",
+}
+_READER_OUTCOME = re.compile(
+    r"\b(?:users?|staff|operators?|members?|players?|customers?|reviewers?|merchants?|"
+    r"clients?|consumers?|callers?|visitors?|subscribers?|administrators?)\s+"
+    r"(?:(?:now|previously|already|still|also)\s+)?"
+    r"(?:can|cannot|could|will|may|must|receive[sd]?|see[s]?|get[s]?|open[s]?|submit[s]?|"
+    r"are|were|no longer)\b",
+    re.I,
+)
+
+
+def _is_code_inventory(sentence: str) -> bool:
+    match = _CODE_INVENTORY.fullmatch(sentence)
+    if not match:
+        return False
+    words = re.findall(r"[a-z]+", match["objects"].lower())
+    return bool(words) and _CODE_OBJECT_WORDS.issuperset(words)
+
+
+def _summary_for_cover(value: str) -> tuple[str, str]:
+    """Fold explicit code inventories only when a reader's outcome stands on its own."""
+    if re.search(r"\b(?:e\.g|i\.e|etc|Inc|Ltd|Corp|Dr|Fig|(?:[A-Z]\.)+[A-Z]|\d+)\.\s+", value):
+        return value, ""
+    sentences = re.split(
+        r"(?<=[.!?])\s+(?=[A-Z])|;\s+(?=(?i:(?:(?:the|updated|new)\s+)?(?:documentation|release notes|guide))\b)",
+        value,
+    )
+    visible = [sentence for sentence in sentences if not _is_code_inventory(sentence)]
+    if len(visible) == len(sentences) or not any(
+        _READER_OUTCOME.search(s)
+        and not re.match(r"(?:To verify|To check|Verify|Check|Try)\b", s, re.I)
+        for s in visible
+    ):
+        return value, ""
+    return " ".join(s[:1].upper() + s[1:] for s in visible), value
+
+
 def narrative_status_lines(
     summary: str,
     diagram: str | None,
@@ -134,7 +208,7 @@ def narrative_status_lines(
         if retrying
         else "Pending"
     )
-    product = summary or product_summary
+    product, full_description = _summary_for_cover(summary or product_summary)
     if product:
         intro = _public_prose(product, 700)
     elif failed:
@@ -192,6 +266,28 @@ def narrative_status_lines(
             cases = _flow_diagrams_lines(statuses, retrying=retrying, failed=failed, url="")
             if fits(cases):
                 start.extend(cases)
+    if full_description:
+        detail = [
+            "",
+            "**Full change description**",
+            "",
+            _public_prose(full_description, _NARRATIVE_BYTES),
+        ]
+        if fits(detail):
+            start.extend(detail)
+        elif not report_url:
+            original = _public_prose(full_description, _NARRATIVE_BYTES)
+            if len("\n".join([original, *start[1:], *end]).encode()) <= _NARRATIVE_BYTES:
+                start[0] = original
+            else:
+                excerpt = [
+                    "",
+                    "**Extended change description (excerpt)**",
+                    "",
+                    _public_prose(full_description, 700),
+                ]
+                if fits(excerpt):
+                    start.extend(excerpt)
     return [*start, *end]
 
 
@@ -1591,7 +1687,17 @@ def build_compact_audit_report(
         )
 
     elif walkthrough.summary:
-        cover.extend([_public_prose(walkthrough.summary, 700), ""])
+        product, full_description = _summary_for_cover(walkthrough.summary)
+        cover.extend([_public_prose(product, 700), ""])
+        if full_description:
+            parts.extend(
+                [
+                    "",
+                    "**Full change description**",
+                    "",
+                    _public_prose(full_description, _NARRATIVE_BYTES),
+                ]
+            )
     if scope := _scope_line(impact, narrative_flows):
         cover.extend(["", scope])
     if coverage_manifest is not None and technical_verdict is not None:

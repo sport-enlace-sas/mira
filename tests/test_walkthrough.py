@@ -105,6 +105,12 @@ class TestBuildWalkthroughPrompt:
         assert "Some new helpers" in data["description"]
         assert len(data["description"]) < 4000
 
+    def test_suggested_checks_require_the_conditions_that_select_the_outcome(self):
+        system = build_walkthrough_prompt(files=self._make_files(), config=MiraConfig())[0][
+            "content"
+        ]
+        assert "higher-priority" in system and "omit the check" in system
+
     def test_sequence_diagram_flag(self):
         config = MiraConfig()
         config.review.walkthrough_sequence_diagram = True
