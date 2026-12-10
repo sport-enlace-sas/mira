@@ -170,23 +170,21 @@ function Usage({ measurement }: { measurement: ReviewMeasurement }) {
   )
 }
 
-function CoveragePaths({ rows, status }: { rows: CoverageEntry[]; status: CoverageStatus }) {
-  if (!rows.length && (status === "pending" || status === "failed")) return null
+export function CoveragePaths({ rows, status }: { rows: CoverageEntry[]; status: CoverageStatus }) {
+  if (!rows.length) return null
   return (
     <details className="rounded-lg border bg-card p-3" open={status === "pending" || status === "failed"}>
       <summary className="cursor-pointer font-medium">{LABELS[status]} ({rows.length})</summary>
-      {rows.length ? (
-        <ul className="mt-2 divide-y text-sm">
-          {rows.map((row) => (
-            <li key={row.path} className="flex flex-wrap gap-x-3 gap-y-1 py-1.5">
-              <code className="break-all">{row.path}</code>
-              {row.reason && <span className="text-muted-foreground">{row.reason}</span>}
-              {row.flow && <span className="text-muted-foreground">Flow {row.flow}</span>}
-              {row.previous_path && <span className="break-all text-muted-foreground">Previously {row.previous_path}</span>}
-            </li>
-          ))}
-        </ul>
-      ) : <p className="mt-2 text-sm text-muted-foreground">No files in this category.</p>}
+      <ul className="mt-2 divide-y text-sm">
+        {rows.map((row) => (
+          <li key={row.path} className="flex flex-wrap gap-x-3 gap-y-1 py-1.5">
+            <code className="break-all">{row.path}</code>
+            {row.reason && <span className="text-muted-foreground">{row.reason}</span>}
+            {row.flow && <span className="text-muted-foreground">Flow {row.flow}</span>}
+            {row.previous_path && <span className="break-all text-muted-foreground">Previously {row.previous_path}</span>}
+          </li>
+        ))}
+      </ul>
     </details>
   )
 }

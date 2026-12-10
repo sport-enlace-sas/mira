@@ -48,3 +48,15 @@ test("run traces explain stored cause codes in English and preserve operator-pro
     assert.ok(html.includes(original))
   }
 })
+
+test("coverage disclosures only open categories that contain evidence", async () => {
+  const { CoveragePaths } = await server.ssrLoadModule("/src/pages/review-coverage.tsx")
+  for (const status of ["reviewed", "ignored", "pending", "failed"]) {
+    assert.equal(renderToStaticMarkup(createElement(CoveragePaths, { status, rows: [] })), "")
+  }
+  const row = { path: "receipts.snapshot.json", reason: "Generated snapshot" }
+  const html = renderToStaticMarkup(createElement(CoveragePaths, { status: "ignored", rows: [row] }))
+  assert.match(html, /Ignored files \(1\)/)
+  assert.match(html, /receipts\.snapshot\.json/)
+  assert.match(html, /Generated snapshot/)
+})
