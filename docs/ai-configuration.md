@@ -50,6 +50,12 @@ a candidate and activates it only on success. Results stay beside the account;
 the full sequence is available through **View trace**. Login links and device
 codes disappear from the card after authorization completes.
 
+Each session card shows the provider's reported limit windows, remaining
+percentage, reset time and observation time. MIRA tracks its own input and
+output tokens over the last seven days. A missing measurement appears as
+**Not reported**. Match the short session ID on the card with an attempt in
+**Run history** to see which account handled it.
+
 The flow context budget includes the complete request and reserved output, not
 just the diff chunk. Native Claude Fable 5.1 and Opus 4.7+ support 1M context;
 Sol 6.1 defaults to 500K in Codex ([Claude context documentation](https://code.claude.com/docs/en/model-config#extended-context), [Sol specifications](https://developers.openai.com/api/docs/models/gpt-6.1-sol)). Use a supported capacity on published nodes
@@ -64,7 +70,8 @@ jobs retain their snapshot. Scenario assignments are independent. Every new
 request starts at the first node. Context or capability incompatibilities are
 recorded as skipped without modifying the request. Node retries own the retry
 policy; managed adapters do not change models or silently remove reasoning.
-Quota health is scoped by model, so Fable cannot block another Claude model.
+Model-specific limits apply to that model. A reported account-wide limit
+applies across models and logins that share the provider account.
 When the provider supplies no reset time, the initial quota cooldown is 30
 seconds; it is a retry time, not a claimed provider quota reset.
 
@@ -88,14 +95,23 @@ before inference, retaining its exact base and head. A push during analysis
 does not interrupt an in-flight call. The original publication guards still
 apply. One- and two-worker deployments keep their existing turn policy.
 
-All workers use the same managed flows and need at least one available review
-connection for parallel preparation. When another review holds a connection,
-a worker can try later nodes of the same flow and return to the busy node if
-the alternatives fail. Model fallbacks on the same connection share its quota.
+Workers share the published model order. For a pooled model, MIRA selects a
+ready account using its reported quota and current demand. A busy account can
+yield to another account on the same model. If all eligible accounts are busy,
+the request waits. With Astra followed by Sol, the router tries eligible Astra
+accounts before advancing to Sol. A session-specific diagnostic uses the
+selected session.
+
+Codex subscription accounts can participate across enabled connections with
+the same provider, endpoint and region. For shared Claude reviews, configure
+organization API keys on connections referenced by the flow. A subscription
+route keeps its billing mode. Additional personal Claude logins do not add
+capacity to the shared service. [Anthropic credential guidance](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
 
 `review.codex_parallel_requests` is deployment-only and defaults to 1. Setting it
-to 2 gives the scheduler two numbered slots per managed Codex session. They
-share one quota. Each isolated CLI receives a private access snapshot without a
+to 2 gives the scheduler two numbered slots per eligible Codex account.
+Multiple logins identified as the same account share that capacity and quota.
+Each isolated CLI receives a private access snapshot without a
 usable refresh token. Shared readers cannot persist auth. The credential lock
 remains exclusive for unknown or imminent expiration, authentication retry,
 catalog refresh and administrative changes. Each attempt records its slot,
