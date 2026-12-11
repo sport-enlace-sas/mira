@@ -1748,9 +1748,34 @@ def finding_check_lines(
     ordered = [(label, items[0]) for label, items in buckets.items()]
     ordered += [(label, item) for label, items in buckets.items() for item in items[1:]]
     remaining = byte_budget - len("\n".join(lines).encode()) - 130
-    for index, (label, item) in enumerate(ordered):
-        line = item.markdown(label, min(remaining, 2200))
-        row = queue_rows.get(item.key)
+    # Preserve a code location for every candidate that fits before spending
+    # the remaining bytes on quotes, explanations and additional sources.
+    entries = []
+    for label, item in ordered:
+        row = queue_rows.get(item.key, {})
+        location = row.get("anchor") or {
+            "sha": manifest["head_sha"],
+            "path": item.path,
+            "line": item.line,
+        }
+        historical = location["sha"] == manifest["base_sha"] != manifest["head_sha"]
+        link = _github_source(
+            manifest["repository"],
+            location["sha"],
+            location["path"],
+            location["line"],
+            label="View base code" if historical else "View code",
+        )
+        compact = f"- **{label}** · {_public_prose(item.display_title or item.title, 160)}"
+        if row and link:
+            compact += " · " + link
+        else:
+            path = f"{item.path}:{item.line}" if item.line > 0 else item.path
+            compact += f" · `{_code_span(path)}`"
+        thread_url = (row.get("thread_delivery") or {}).get("url")
+        if thread_url:
+            compact += f" · [Open review conversation]({thread_url})"
+        line = item.markdown(label, min(byte_budget, 2200))
         if row:
             if (
                 row.get("observation")
@@ -1760,15 +1785,10 @@ def finding_check_lines(
                 line += "\n  **Reported risk** · " + _public_prose(row["observation"], 400)
             if thread_url := (row.get("thread_delivery") or {}).get("url"):
                 line += f" · [Open review conversation]({thread_url})"
-            location = row.get("anchor") or {
-                "sha": manifest["head_sha"],
-                "path": item.path,
-                "line": item.line,
-            }
             anchor = _github_source(
                 manifest["repository"], location["sha"], location["path"], location["line"]
             )
-            if location["sha"] == manifest["base_sha"] and location["sha"] != manifest["head_sha"]:
+            if historical:
                 line += " · Historical base location " + anchor
             elif anchor and anchor not in line:
                 line += " · " + anchor
@@ -1814,14 +1834,23 @@ def finding_check_lines(
                             "      " + text for text in snippet[:350].splitlines()
                         )
                         break
-        size = len(line.encode()) + 1
+        full_size = len(line.encode()) + 1
+        size = len(compact.encode()) + 1
+        if full_size < size:
+            compact, size = line, full_size
         if size > remaining:
-            lines.append(
-                f"{len(ordered) - index} additional decisions are in the coverage manifest."
-            )
             break
-        lines.append(line)
         remaining -= size
+        entries.append((compact, line, full_size - size))
+
+    for compact, line, extra in entries:
+        if extra <= remaining:
+            lines.append(line)
+            remaining -= extra
+        else:
+            lines.append(compact)
+    if omitted := len(ordered) - len(entries):
+        lines.append(f"{omitted} additional decisions are in the coverage manifest.")
     return lines
 
 
