@@ -717,8 +717,9 @@ async def test_crash_recovery_materializes_only_the_original_bot_placeholder_wit
     monkeypatch.setattr(store, "review_report_delivery_allowed", lambda *_: True)
     monkeypatch.setattr(store, "review_coverage", lambda _: manifest)
 
-    async def edit(pr, comment_id, rewrite, *, expected_author):
+    async def edit(pr, comment_id, rewrite, *, expected_author, can_publish):
         assert pr.head_sha == HEAD and comment_id == 60 and expected_author == "mira"
+        assert can_publish()
         results.extend(rewrite(body) for body in bodies)
         return results[0] is not None
 
