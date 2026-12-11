@@ -66,8 +66,8 @@ estimated input, reserved output and effective limit, without storing prompts.
 
 The React Flow editor accepts one connected linear chain with no branches or
 cycles. Node count is not capped. Publish creates an immutable version; current
-jobs retain their snapshot. Scenario assignments are independent. Every new
-request starts at the first node. Context or capability incompatibilities are
+jobs retain their snapshot. Scenario assignments are independent. In ordered
+mode, every new request starts at the first node. Context or capability incompatibilities are
 recorded as skipped without modifying the request. Node retries own the retry
 policy; managed adapters do not change models or silently remove reasoning.
 Model-specific limits apply to that model. A reported account-wide limit
@@ -79,6 +79,17 @@ Simulation forces quota/auth/timeout/invalid failures without changing real
 credential health. Real diagnostics consume provider usage. They are cancellable
 and persist their steps. Advisory jobs link the same production trace by job ID.
 The deterministic OCR, OSV and secrets-scanning paths are unaffected.
+
+Adaptive mode selects from the published nodes. Security, fix verification and
+sensitive or large review batches prefer nodes marked **Deep review**. Other
+requests prefer **Routine** nodes. Within a profile, the published order sets
+preference. The router tries eligible free routes across models before waiting
+in a fair queue. A reported quota of 5% or less is reserved until reset or a
+fresh observation. When refresh data omits quota, MIRA preserves known active
+limits and leaves unreported capacity unknown. Sessions near expiry are skipped.
+Renewing a skipped Claude login requires its authorized native sign-in path.
+Choose the review stage when testing a flow. For rollback, assign the previous
+flow IDs to the affected stages.
 
 ## Durable GitHub review queue
 
@@ -95,7 +106,7 @@ before inference, retaining its exact base and head. A push during analysis
 does not interrupt an in-flight call. The original publication guards still
 apply. One- and two-worker deployments keep their existing turn policy.
 
-Workers share the published model order. For a pooled model, MIRA selects a
+In ordered mode, workers share the published model order. For a pooled model, MIRA selects a
 ready account using its reported quota and current demand. A busy account can
 yield to another account on the same model. If all eligible accounts are busy,
 the request waits. With Astra followed by Sol, the router tries eligible Astra

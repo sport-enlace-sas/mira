@@ -585,11 +585,15 @@ def managed_runtime(args, shared_database: str | None):
             return
 
         @asynccontextmanager
-        async def provider(self, connection, config, credential_id=None, *, parallel_slot=None):
+        async def provider(
+            self, connection, config, credential_id=None, *, parallel_slot=None, wait=True
+        ):
             from mira.ai.runtime import classify
 
             try:
                 options = {"parallel_slot": parallel_slot} if parallel_slot is not None else {}
+                if not wait:
+                    options["wait"] = False
                 async with (
                     production_priority(self.store),
                     super().provider(connection, config, credential_id, **options) as provider,
