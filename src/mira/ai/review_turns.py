@@ -41,6 +41,9 @@ class ReviewTurns:
     def owner(self) -> asyncio.Future | None:
         return next(iter(self._active), None)
 
+    def owned_only_by(self, pr: str) -> bool:
+        return bool(self._active) and all(entry[3] == pr for entry in self._active.values())
+
     def _grant(self) -> None:
         if len(self._active) >= self.capacity:
             return
