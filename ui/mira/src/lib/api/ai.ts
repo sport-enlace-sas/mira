@@ -13,6 +13,14 @@ export type Credential = {
 export type SessionUsage = {
   email: string | null
   weekly: { remaining_percent: number; resets_at: number | null } | null
+  windows?: {
+    scope: string
+    window_minutes: number | null
+    used_percent: number
+    remaining_percent: number
+    resets_at: number | null
+  }[]
+  stale?: boolean
   checked_at: number | null
   status: "ready" | "partial" | "api_key" | "unavailable" | "busy"
   mira_tokens: {
@@ -51,6 +59,8 @@ export type Flow = {
   edges: { source: string; target: string }[]
 }
 export type Step = {
+  credential_id?: string
+  selection_reason?: "configured" | "alternate_account" | "pinned_credential"
   connection_name?: string
   node_id: string
   node_name: string
