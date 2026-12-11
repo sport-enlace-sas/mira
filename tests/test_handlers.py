@@ -893,3 +893,31 @@ async def test_thread_reply_disagreement_skips_mutations_when_reject_denied():
     # ... but the denied ``reject`` must not resolve the thread or record feedback.
     provider.resolve_threads.assert_not_awaited()
     store.record_feedback.assert_not_called()
+
+
+def test_incomplete_exact_review_retries_on_account_quota_after_first_available_reset():
+    from mira.models import ChunkFailure, ReviewResult
+    from mira.platforms.handlers import _coverage_retry_at
+
+    failures = [ChunkFailure(chunk_index=0, paths=["src/app.py"], reason="review failed (quota)")]
+    result = ReviewResult(failed_chunks=failures)
+    runs = {
+        "attempt": {
+            "status": "failed",
+            "scenario": "review",
+            "steps": [
+                {"cause": "quota", "retry_at": 990.0},
+                {"cause": "quota", "retry_at": 780.0},
+                {"cause": "connection_disabled"},
+            ],
+        },
+        "not-technical": {
+            "status": "failed",
+            "scenario": "walkthrough",
+            "steps": [{"cause": "quota", "retry_at": 500.0}],
+        },
+    }
+    assert _coverage_retry_at(result, runs, now=200.0) == 780.0
+    assert _coverage_retry_at(ReviewResult(), runs, now=200.0) is None
+    runs["attempt"]["steps"] = [{"cause": "context_incompatible"}, {"cause": "access"}]
+    assert _coverage_retry_at(result, runs, now=200.0) is None

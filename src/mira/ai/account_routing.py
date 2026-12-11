@@ -119,13 +119,15 @@ class AccountRouter:
     ) -> list[AccountRoute]:
         primary = self.configured(connection)
         provider = connection["provider"]
-        if (
-            not connection["enabled"]
-            or not primary.credential_id
-            or provider not in {"codex-cli", "claude-cli"}
-        ):
+        if provider not in {"codex-cli", "claude-cli"}:
             return [primary]
-        mode = self.store.credential_auth_mode(primary.credential_id)
+        # An empty Codex connection can still name a model served by the
+        # configured subscription pool. Never infer Claude's billing mode.
+        mode = (
+            self.store.credential_auth_mode(primary.credential_id)
+            if primary.credential_id
+            else ("session" if provider == "codex-cli" else "")
+        )
         # Subscription and metered credentials are separate commercial routes.
         # Consumer Claude OAuth is never added to the service pool.
         if (provider, mode) not in {("codex-cli", "session"), ("claude-cli", "api_key")}:
@@ -281,16 +283,17 @@ class AccountRouter:
             if selected["id"] == node.connection_id
             else self.store.connection(node.connection_id)
         )
-        if not selected["enabled"] or not anchor["enabled"]:
+        if not selected["enabled"]:
             return "connection_disabled"
         if route.reason != "pinned_credential":
             if current["status"] != "ready" or current.get("paused"):
                 return "auth"
-            if (
-                not anchor["active_credential"]
-                or self.store.credential_auth_mode(anchor["active_credential"])
-                != route.credential["auth_mode"]
-            ):
+            anchor_mode = (
+                self.store.credential_auth_mode(anchor["active_credential"])
+                if anchor["active_credential"]
+                else ("session" if anchor["provider"] == "codex-cli" else "")
+            )
+            if anchor_mode != route.credential["auth_mode"]:
                 return "credential_changed"
         if self.cooldown(route, node.model).get("until", 0) > time.time():
             return "quota"

@@ -668,3 +668,29 @@ def test_manual_cancellation_fences_the_exact_pair_but_history_remains_claimable
     assert store.claim_finding_verification()["manifest_id"] == "different-base"
     store.execute("UPDATE mira_review_jobs SET status='superseded',historical=1,error='new_head'")
     assert store.claim_finding_verification()["manifest_id"] == "one"
+
+
+def test_current_verifier_lane_prioritizes_blockers_without_claiming_old_or_detached_jobs(stores):
+    store = stores[0]
+    completed_job(store, "old", job=12, head="a")
+    store.attach_finding_delivery("old", comment_id=91)
+    completed_job(store, "detached", job=13, head="b")
+    store.execute("UPDATE mira_review_jobs SET historical=1 WHERE id=12")
+    details, context, candidates = admission("live", job=13, head="b")
+    candidates["a"]["severity"] = "WARNING"
+    candidates["b"]["severity"] = "BLOCKER"
+    store.enqueue_finding_verifications(details, context, candidates)
+    store.attach_finding_delivery("live", comment_id=92)
+    store.execute(
+        "INSERT INTO mira_review_pr_observations VALUES('github','acme','jobs',15,?,?,1,200)",
+        ("b" * 40, "b" * 40),
+    )
+    first = store.claim_finding_verification(current_only=True)
+    second = store.claim_finding_verification(current_only=True)
+    assert (first["manifest_id"], first["candidate_key"]) == ("live", "b")
+    assert (second["manifest_id"], second["candidate_key"]) == ("live", "a")
+    assert store.claim_finding_verification(current_only=True) is None
+    assert store.finding_group_is_current("live")
+    store.execute("UPDATE mira_review_jobs SET historical=1 WHERE id=13")
+    assert not store.finding_group_is_current("live")
+    assert store.claim_finding_verification() is not None

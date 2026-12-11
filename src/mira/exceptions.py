@@ -33,6 +33,14 @@ class ReviewBatchHandoff(MiraError):
     """The review drained its active batches and can resume on a history worker."""
 
 
+class ReviewCoverageRetry(MiraError):
+    """An exact review still has uncovered work after a transient provider failure."""
+
+    def __init__(self, retry_at: float) -> None:
+        super().__init__("Unfinished coverage will be retried when a review account is available.")
+        self.retry_at = retry_at
+
+
 class LLMError(MiraError):
     """Error communicating with an LLM provider.
 

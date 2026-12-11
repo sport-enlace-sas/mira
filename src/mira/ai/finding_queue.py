@@ -88,6 +88,14 @@ _RECOVER_PARENT = (
 )
 _CANCELLED_PARENT = f"EXISTS (SELECT 1 FROM mira_review_jobs j WHERE {_PARENT_SCOPE} AND j.error='cancelled_by_user')"
 _NOT_CANCELLED = "NOT " + _CANCELLED_PARENT
+_CURRENT_GROUP = (
+    "g.attached=1 AND g.superseded_by='' AND EXISTS (SELECT 1 FROM mira_review_jobs j WHERE "
+    + _RECOVER_PARENT
+    + " AND NOT EXISTS (SELECT 1 FROM mira_review_pr_observations o "
+    "WHERE o.platform=j.platform AND o.owner=j.owner AND o.repo=j.repo AND o.pr_number=j.pr_number "
+    "AND o.checked_at>=j.version_time AND "
+    "(o.eligible=0 OR o.base_sha<>g.base_sha OR o.head_sha<>g.head_sha)))"
+)
 _CANDIDATE_ACTIVE = (
     " AND EXISTS (SELECT 1 FROM ai_finding_groups g WHERE g.manifest_id=ai_finding_candidates.manifest_id AND "
     + _NOT_CANCELLED
@@ -461,7 +469,16 @@ class FindingVerificationQueue:
                     )
         return count
 
-    def _claim_finding_turn(self, cur: Any, now: float) -> tuple | None:
+    def finding_group_is_current(self, manifest_id: str) -> bool:
+        return bool(
+            self.rows(
+                "SELECT 1 FROM ai_finding_groups g WHERE g.manifest_id=? AND " + _CURRENT_GROUP,
+                (manifest_id,),
+            )
+        )
+
+    def _claim_finding_turn(self, cur: Any, now: float, *, current_only: bool) -> tuple | None:
+        scope_filter = " AND " + _CURRENT_GROUP if current_only else ""
         # A backlog of snapshots belongs to one PR. Old installations can have
         # groups without a turn row until their first claim after the upgrade.
         cur.execute(
@@ -471,6 +488,7 @@ class FindingVerificationQueue:
                 "ON t.repository=g.repository AND t.pr_number=g.pr_number "
                 "WHERE g.finished_count<g.candidate_count AND "
                 + _NOT_CANCELLED
+                + scope_filter
                 + " AND EXISTS (SELECT 1 FROM ai_finding_candidates c WHERE c.manifest_id=g.manifest_id AND "
                 + _FINDING_DUE
                 + ") ORDER BY COALESCE(t.last_turn,0),g.created_at,g.manifest_id LIMIT 1"
@@ -502,6 +520,16 @@ class FindingVerificationQueue:
         head, base = version[:2] if version and version[2] else ("", "")
         next_turn = (turn_in_cycle + 1) % _HISTORY_TURN_INTERVAL
         current_rank = 1 if next_turn == 0 else -1
+        candidate_severity = (
+            "json_extract(c.candidate_data,'$.severity')"
+            if self.db._backend == "sqlite"
+            else "c.candidate_data::jsonb->>'severity'"
+        )
+        priority = (
+            f"CASE {candidate_severity} WHEN 'BLOCKER' THEN 0 WHEN 'WARNING' THEN 1 ELSE 2 END,"
+            if current_only
+            else ""
+        )
         cur.execute(
             self.sql(
                 "SELECT c.manifest_id,g.job_id,g.context_data,c.candidate_key,c.candidate_data,c.attempt,c.status "
@@ -510,8 +538,11 @@ class FindingVerificationQueue:
                 + _FINDING_DUE
                 + " AND "
                 + _NOT_CANCELLED
+                + scope_filter
                 + " ORDER BY CASE WHEN g.head_sha=? AND (g.base_sha=? OR ?='') THEN ? ELSE 0 END,"
-                "COALESCE(NULLIF(g.last_claimed_at,0),g.created_at),g.created_at,g.manifest_id,c.available_at,c.position "
+                "COALESCE(NULLIF(g.last_claimed_at,0),g.created_at),g.created_at,g.manifest_id,"
+                + priority
+                + "c.available_at,c.position "
                 "LIMIT 1" + self._finding_lock(" OF c SKIP LOCKED")
             ),
             (repository, number, now, now, head, base, base, current_rank),
@@ -529,7 +560,9 @@ class FindingVerificationQueue:
             )
         return row
 
-    def claim_finding_verification(self, *, lease_seconds: float = 120) -> dict | None:
+    def claim_finding_verification(
+        self, *, lease_seconds: float = 120, current_only: bool = False
+    ) -> dict | None:
         duration = _seconds(lease_seconds, positive=True)
         with self.transaction(write=True) as cur:
             if self.db._backend != "sqlite":
@@ -539,7 +572,7 @@ class FindingVerificationQueue:
                     "SELECT pg_advisory_xact_lock(hashtextextended('finding-verification-turn',0))"
                 )
             now = time.time()
-            row = self._claim_finding_turn(cur, now)
+            row = self._claim_finding_turn(cur, now, current_only=current_only)
             if row is None:
                 return None
             manifest_id, job_id, context, key, candidate, attempt, status = row

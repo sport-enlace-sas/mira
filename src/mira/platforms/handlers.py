@@ -20,7 +20,7 @@ from mira.config import load_config
 from mira.core.engine import ReviewEngine
 from mira.core.review_status import tracker as review_tracker
 from mira.dashboard.models_config import llm_config_for
-from mira.exceptions import ReviewBatchHandoff, ReviewSnapshotChanged
+from mira.exceptions import ReviewBatchHandoff, ReviewCoverageRetry, ReviewSnapshotChanged
 from mira.index.store import IndexStore
 from mira.llm import create_llm
 from mira.llm.prompts.review import build_conversation_prompt
@@ -100,6 +100,29 @@ def _help_message(bot_name: str) -> str:
         f"To skip a PR entirely, include `@{bot_name} ignore` in the PR body.\n\n"
         f"Full docs: https://docs.miracode.ai/commands"
     )
+
+
+def _coverage_retry_at(result, runs: dict, *, now: float) -> float | None:
+    incomplete = {
+        stage
+        for stage, failures in (
+            ("review", result.failed_chunks),
+            ("security", result.security_failures),
+            ("dependencies", result.dependency_failures),
+        )
+        if failures
+    }
+    transient = {"quota", "timeout", "session_timeout", "capacity_busy", "provider"}
+    eligible = []
+    for run in runs.values():
+        if run["scenario"] not in incomplete or run["status"] != "failed":
+            continue
+        eligible.extend(
+            (step.get("retry_at") or now + (120 if step["cause"] == "quota" else 30))
+            for step in run["steps"]
+            if step.get("cause") in transient
+        )
+    return max(now + 10, min(eligible)) if eligible else None
 
 
 async def run_pr_review(
@@ -221,12 +244,16 @@ async def run_pr_review(
     logger.info("Reviewing %s (indexed=%s)", pr_url, is_indexed)
     try:
         result = await engine.review_pr(pr_url, pr_info=pr_info)
+        if trace and private_delivery_guard is not None and result.coverage_manifest:
+            retry_at = _coverage_retry_at(result, trace.runs, now=time.time())
+            if retry_at is not None:
+                raise ReviewCoverageRetry(retry_at)
         if result.all_chunks_failed:
             from mira.exceptions import NonRetriableLLMError
 
             raise NonRetriableLLMError("review_chunks_failed")
         review_tracker.complete(track_id, number)
-    except (asyncio.CancelledError, ReviewBatchHandoff, ReviewSnapshotChanged):
+    except (asyncio.CancelledError, ReviewBatchHandoff, ReviewCoverageRetry, ReviewSnapshotChanged):
         await engine.cancel_background_tasks()
         review_tracker.cancel(track_id, number)
         raise

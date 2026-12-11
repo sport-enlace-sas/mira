@@ -2189,7 +2189,9 @@ class AppDatabase:
             (now, now, job_id),
         )
 
-    def finish_review_job(self, job_id: int, *, error: str = "", retry: bool = False) -> None:
+    def finish_review_job(
+        self, job_id: int, *, error: str = "", retry: bool = False, retry_at: float = 0
+    ) -> None:
         """Complete a job, or schedule a bounded exponential retry.
 
         The worker can poll cheaply while idle, but a provider outage must not
@@ -2215,7 +2217,16 @@ class AppDatabase:
                 return
             delay = min(300, 10 * (2 ** max(0, int(row[0]) - 1))) if retry else 0
             self._sqlite_conn.execute(
-                finish, (status, safe_error, now, now + delay, now, status, job_id)
+                finish,
+                (
+                    status,
+                    safe_error,
+                    now,
+                    max(now + delay, retry_at if retry else 0),
+                    now,
+                    status,
+                    job_id,
+                ),
             )
             self._sqlite_conn.commit()
         else:
@@ -2230,7 +2241,15 @@ class AppDatabase:
                 delay = min(300, 10 * (2 ** max(0, int(row[0]) - 1))) if retry else 0
                 cur.execute(
                     finish.replace("?", "%s"),
-                    (status, safe_error, now, now + delay, now, status, job_id),
+                    (
+                        status,
+                        safe_error,
+                        now,
+                        max(now + delay, retry_at if retry else 0),
+                        now,
+                        status,
+                        job_id,
+                    ),
                 )
             self._pg_commit()
 
