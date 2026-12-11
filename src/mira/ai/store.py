@@ -713,10 +713,11 @@ class AIStore(FindingThreadOutbox):
                 (key, now, json.dumps(outcome), retain_for_job),
             )
 
-    def get_review_checkpoint(self, key: str) -> dict | None:
+    def get_review_checkpoint(self, key: str, *, job_id: int | None = None) -> dict | None:
         rows = self.rows(
-            "SELECT data FROM ai_review_checkpoints WHERE checkpoint_key=? AND created_at>=?",
-            (key, time.time() - _CHECKPOINT_TTL_SECONDS),
+            "SELECT data FROM ai_review_checkpoints WHERE checkpoint_key=? "
+            "AND (created_at>=? OR retained_job=?)",
+            (key, time.time() - _CHECKPOINT_TTL_SECONDS, job_id),
         )
         return json.loads(rows[0][0]) if rows else None
 

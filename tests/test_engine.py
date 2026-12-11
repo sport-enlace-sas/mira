@@ -4887,7 +4887,7 @@ async def test_v4_applies_frozen_policy_only_to_local_contract_files_before_the_
 @pytest.mark.parametrize("single_batch", [False, True])
 @pytest.mark.asyncio
 async def test_historical_handoff_resumes_review_and_security_without_repeating_a_batch(
-    v4_review_job, mock_llm, monkeypatch, single_batch
+    v4_review_job, mock_llm, mock_provider, monkeypatch, single_batch
 ):
     from mira.core.flow_orchestrator import active_review_group
     from mira.core.passes import _SecurityScanOutcome
@@ -4901,6 +4901,11 @@ async def test_historical_handoff_resumes_review_and_security_without_repeating_
     batch_count = 1 if single_batch else 2
     config = v4_review_job.config.review
     config.max_concurrent_chunks = 1
+    pr = mock_provider.get_pr_info.return_value
+    repository = f"{pr.owner}/{pr.repo}"
+    exclusions = [{"pattern": "snapshots/*.json", "reason": "Generated snapshot"}]
+    config.coverage_defaults[repository] = exclusions
+
     calls = []
     security_calls = []
     security_started, archive, release_security = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -4942,6 +4947,7 @@ async def test_historical_handoff_resumes_review_and_security_without_repeating_
         first.cancel()
         await asyncio.gather(first, return_exceptions=True)
 
+    config.coverage_defaults[repository] = [{"pattern": "src/*.ts", "reason": "Changed rule"}]
     mock_llm.snapshot["review"]["version"] += 1
     mock_llm.snapshot["security"] = {"id": "new-security-flow", "version": 2}
     manifest, _ = await v4_review_job(
@@ -4955,6 +4961,7 @@ async def test_historical_handoff_resumes_review_and_security_without_repeating_
         handoff_requested=lambda: False,
         description="Updated PR discussion during handoff",
     )
+    assert mock_provider.get_review_snapshot.await_args.kwargs["fallback_exclusions"] == exclusions
     assert manifest["complete"]
     assert [entry["status"] for entry in manifest["files"]] == ["reviewed"] * batch_count
     assert len(calls) == len(set(calls)) == batch_count
@@ -4996,3 +5003,17 @@ async def test_checkpoint_write_failure_keeps_running_batches_instead_of_yieldin
 
     await asyncio.wait_for(asyncio.gather(save_batch(), next_batch()), 4)
     assert entered == [True]
+
+
+@pytest.mark.asyncio
+async def test_ordinary_retry_still_reuses_the_generic_security_checkpoint(
+    v4_review_job, monkeypatch
+):
+    from mira.core.passes import _SecurityScanOutcome
+
+    security = AsyncMock(return_value=_SecurityScanOutcome([]))
+    monkeypatch.setattr("mira.core.passes._security_scan_once", security)
+    await v4_review_job("a", 863, handoff_requested=lambda: False)
+    second, _ = await v4_review_job("a", 863, retry=True, handoff_requested=lambda: False)
+    security.assert_awaited_once()
+    assert second["pass_batches"][0]["reused"]

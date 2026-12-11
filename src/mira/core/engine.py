@@ -1518,6 +1518,27 @@ class ReviewEngine:
             ):
                 repository = f"{pr_info.owner}/{pr_info.repo}".casefold()
                 defaults = self.config.review.coverage_defaults.get(repository)
+                if self._handoff_requested is not None and self.trace:
+                    from mira.ai.api import get_store
+                    from mira.dashboard.api import _app_db
+
+                    store = get_store(_app_db)
+                    prefix = checkpoint_prefix(
+                        self.trial_arm or "v1", pr_info, self._installation_id or 0
+                    )
+                    key = f"{prefix}defaults:{self.trace.job_id}:{self.audit_generation}"
+                    saved = await _asyncio.to_thread(
+                        store.get_review_checkpoint, key, job_id=self.trace.job_id
+                    )
+                    if saved is None:
+                        await _asyncio.to_thread(
+                            store.save_review_checkpoint,
+                            key,
+                            {"exclusions": defaults},
+                            retain_for_job=self.trace.job_id,
+                        )
+                    else:
+                        defaults = saved["exclusions"]
                 kwargs = (
                     {"archive": True}
                     if self.config.review.adaptive_audit or self._defer_narrative
@@ -2719,6 +2740,7 @@ class ReviewEngine:
         scoped_evidence = self.trial_arm in {"v3", "v4"} and snapshot is not None
         v4 = self.trial_arm == "v4" and snapshot is not None
         estimate: dict = {}
+        security_budget = None
         only_paths = getattr(self, "_review_only_paths", None)
         if snapshot is not None:
             files_by_path = {file.path: file for file in patch.files}
@@ -2866,8 +2888,14 @@ class ReviewEngine:
                 saved = cache.previous.get(plan_key, {}) if cache.resuming_handoff else {}
                 if type(saved.get("context_window")) is int:
                     context_window = saved["context_window"]
-                else:
-                    await cache.save(plan_key, {"context_window": context_window})
+                security_budget = saved.get(
+                    "security_budget", min(90_000, int(self.config.llm.max_context_tokens * 0.75))
+                )
+                if not saved:
+                    await cache.save(
+                        plan_key,
+                        {"context_window": context_window, "security_budget": security_budget},
+                    )
             plan = plan_flow_chunks(
                 expanded, context_window, self.llm.count_tokens, assignments=assignments
             )
@@ -3252,25 +3280,8 @@ class ReviewEngine:
                             )
             return ""
 
-        async def prepare_pinned_context() -> str:
-            if not cache or self._handoff_requested is None:
-                return await _prepare_context()
-            from mira.core.related_review_context import RelatedContext
-
-            key = cache.key("related", [], continuation=True)
-            previous = cache.previous.get(key) if cache.resuming_handoff else None
-            if previous is not None:
-                related_contexts.extend(
-                    RelatedContext(**{**row, "caller_lines": tuple(row["caller_lines"])})
-                    for row in previous["references"]
-                )
-                return ""
-            context = await _prepare_context()
-            await cache.save(key, {"references": [asdict(ref) for ref in related_contexts]})
-            return context
-
         code_context_block, file_history = await _asyncio.gather(
-            self._track_stage("indexing", prepare_pinned_context()),
+            self._track_stage("indexing", _prepare_context()),
             self._track_stage("ingestion", _fetch_file_history()),
         )
         scoped_context: dict[str | int, _asyncio.Task[str]] = {}
@@ -4099,6 +4110,7 @@ class ReviewEngine:
                     security_llm=self.security_llm,
                     agentic_executor_factory=_security_executor_factory,
                     **({"checkpoints": cache} if cache else {}),
+                    **({"budget": security_budget} if security_budget is not None else {}),
                     max_hops=self.config.review.agentic_max_hops,
                 ),
             )
@@ -4142,10 +4154,11 @@ class ReviewEngine:
                 return PassResult()
             async with cache.batch() if cache else contextlib.nullcontext():
                 if cache:
+                    generic_key = cache.key("dependencies", manifest_files)
                     key = cache.key("dependencies", manifest_files, continuation=True)
                     saved = cache.comments(key) if cache.resuming_handoff else None
                     if saved is None:
-                        saved = cache.comments(cache.key("dependencies", manifest_files))
+                        saved = cache.comments(generic_key)
                 else:
                     saved = None
                 outcome = (
@@ -4161,7 +4174,11 @@ class ReviewEngine:
                 )
                 if cache:
                     await cache.record_pass(
-                        key, outcome, failed=bool(outcome.failures), reused=saved is not None
+                        key,
+                        outcome,
+                        failed=bool(outcome.failures),
+                        reused=saved is not None,
+                        generic_key=generic_key,
                     )
                 return outcome
 
@@ -4180,15 +4197,14 @@ class ReviewEngine:
                 await cache.save(key, {"comments": [asdict(comment) for comment in comments]})
                 return comments
 
+        async def run_osv_scan():
+            # The OSV helper can return an empty list on transport errors.
+            # Drain it with the current attempt, but do not persist that as a success.
+            async with cache.batch() if cache else contextlib.nullcontext():
+                return await scan_manifest_changes(manifest_files, pr_source_fetcher)
+
         osv_task = _asyncio.create_task(
-            self._track_stage(
-                "security",
-                run_local_scan(
-                    "osv",
-                    manifest_files,
-                    lambda: scan_manifest_changes(manifest_files, pr_source_fetcher),
-                ),
-            )
+            self._track_stage("security", run_osv_scan())
             if manifest_files and self.config.review.osv_scan and pr_source_fetcher is not None
             else _asyncio.sleep(0, result=[])
         )

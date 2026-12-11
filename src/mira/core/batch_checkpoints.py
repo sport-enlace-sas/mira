@@ -246,7 +246,13 @@ class BatchCheckpoints:
             return None
 
     async def record_pass(
-        self, key: str, comments: list[ReviewComment], *, failed: bool, reused: bool
+        self,
+        key: str,
+        comments: list[ReviewComment],
+        *,
+        failed: bool,
+        reused: bool,
+        generic_key: str | None = None,
     ) -> None:
         stage, digest = key.rsplit(":", 2)[1:]
         self.passes.append(
@@ -257,5 +263,9 @@ class BatchCheckpoints:
                 "status": "failed" if failed else "reviewed",
             }
         )
-        if not failed and (not reused or key not in self.previous):
-            await self.save(key, {"comments": [asdict(c) for c in comments]})
+        if not failed:
+            payload = {"comments": [asdict(c) for c in comments]}
+            if not reused or key not in self.previous:
+                await self.save(key, payload)
+            if generic_key and generic_key != key and not reused:
+                await self.save(generic_key, payload)
