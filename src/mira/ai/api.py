@@ -328,7 +328,10 @@ def create_ai_router(db: Any) -> APIRouter:
         else:
             raise ValueError("Select a connection or a flow")
         probe = FlowProvider(
-            runtime, LLMConfig(max_tokens=512 if body.prompt else 4096), "diagnostic", {}
+            runtime,
+            LLMConfig(max_tokens=512 if body.prompt else 4096),
+            body.scenario or "diagnostic",
+            {},
         )
         output = None
         try:

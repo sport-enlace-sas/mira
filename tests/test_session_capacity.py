@@ -48,6 +48,59 @@ def stage(store, cid, kind, value, status="ready"):
     return identifier
 
 
+@pytest.mark.parametrize("known_reset", [True, False])
+async def test_sparse_provider_refresh_retains_a_weekly_reserve_until_new_evidence(
+    store, monkeypatch, known_reset
+):
+    cid = connection(store, "codex-cli")
+    sid = stage(store, cid, "session", session("workspace-a", "member-1", "login"))
+    now = time.time()
+    short = {"scope": "account", "window_minutes": 300, "used_percent": 5, "resets_at": now + 600}
+    weekly = {
+        "scope": "account",
+        "window_minutes": 10080,
+        "used_percent": 96,
+        "resets_at": now + 3600 if known_reset else None,
+    }
+    store.set_state(
+        f"account-usage:{sid}",
+        {
+            "status": "ready",
+            "checked_at": now - 61,
+            "email": None,
+            "windows": [{**short, "resets_at": now - 1}, weekly],
+        },
+    )
+    native = AsyncMock(
+        return_value={
+            "status": "ready",
+            "email": None,
+            "weekly": None,
+            "checked_at": now,
+            "windows": [short],
+            "stale": False,
+        }
+    )
+    monkeypatch.setattr(usage, "_read_account", native)
+
+    await usage._provider_snapshot(store, "codex-cli", store.credential_metadata(sid))
+    assert store.credential_capacity(sid, "sol", now=now + 1, reserve_percent=5)[
+        "blocked_until"
+    ] == (now + 3600 if known_reset else now - 61 + usage.CACHE_SECONDS)
+
+    native.return_value = {
+        **native.return_value,
+        "checked_at": now + 400,
+        "windows": [short, {**weekly, "used_percent": 20}],
+    }
+    monkeypatch.setattr(usage.time, "time", lambda: now + 400)
+    await usage._provider_snapshot(store, "codex-cli", store.credential_metadata(sid))
+    assert (
+        store.credential_capacity(sid, "sol", now=now + 401, reserve_percent=5)["blocked_until"]
+        is None
+    )
+
+
 def test_routing_projects_only_ready_sessions_and_preserves_imported_billing_mode(store):
     cid = connection(store, "codex-cli")
     original = stage(store, cid, "session", session("workspace-a", "member-1", "first"))

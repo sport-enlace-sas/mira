@@ -5,14 +5,17 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncGenerator, AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 from mira.ai.catalog import CODEX_CATALOG_TTL
 from mira.ai.inference_slots import inference_slots
 from mira.ai.models import FlowNode
+from mira.ai.session_usage import ROUTING_RESERVE_PERCENT
 from mira.ai.store import AIStore
+
+_SESSION_MARGIN_SECONDS = 300
 
 
 def quota_key(provider: str, model: str) -> str:
@@ -65,6 +68,8 @@ class AccountRoute:
     access_rank: int = 0
     detail: str = ""
     selected_effort: str | None = None
+    adaptive: bool = False
+    blocked_reason: str = ""
 
     @property
     def credential_id(self) -> str:
@@ -116,8 +121,23 @@ class AccountRouter:
         flow_connections: set[str],
         *,
         compact_walkthrough: bool = False,
+        adaptive: bool = False,
     ) -> list[AccountRoute]:
         primary = self.configured(connection)
+        primary.adaptive = adaptive
+        if (
+            adaptive
+            and primary.credential_id
+            and self._access_status(
+                self.store.state(
+                    f"access:{primary.credential_id}:{node.model}:{node.reasoning_effort}", {}
+                ),
+                adaptive=adaptive,
+                now=time.time(),
+            )
+            == "denied"
+        ):
+            primary.blocked_reason = "access"
         provider = connection["provider"]
         if provider not in {"codex-cli", "claude-cli"} or (
             provider == "claude-cli" and not connection["enabled"]
@@ -157,12 +177,16 @@ class AccountRouter:
                             if item["id"] == primary.credential_id
                             else "alternate_account",
                             account_key=item["account_key"],
+                            adaptive=adaptive,
                         )
                     )
 
         now = time.time()
         observations = self.store.account_capacities(
-            {r.account_key for r in possible}, node.model, now=now
+            {r.account_key for r in possible},
+            node.model,
+            now=now,
+            reserve_percent=ROUTING_RESERVE_PERCENT if adaptive else 0,
         )
         keys = set()
         for route in possible:
@@ -176,7 +200,11 @@ class AccountRouter:
         result: list[AccountRoute] = []
         for route in possible:
             item = route.credential
-            if (item.get("expires_at") or float("inf")) <= now and not item.get("renewable"):
+            if (
+                not adaptive
+                and (item.get("expires_at") or float("inf")) <= now
+                and not item.get("renewable")
+            ):
                 continue
             identifier = route.credential_id
             catalog = states.get(f"catalog:{identifier}", {})
@@ -185,11 +213,13 @@ class AccountRouter:
             )
             recent = now - (catalog.get("checked_at") or 0) < CODEX_CATALOG_TTL
             selected = effective_node(node, provider, compact_walkthrough, info if recent else {})
-            access = states.get(
-                f"access:{identifier}:{node.model}:{selected.reasoning_effort}", {}
-            ).get("status")
+            access = self._access_status(
+                states.get(f"access:{identifier}:{node.model}:{selected.reasoning_effort}", {}),
+                adaptive=adaptive,
+                now=now,
+            )
             rank = self._access_rank(selected, access, catalog, now)
-            if rank is None:
+            if rank is None or (adaptive and rank == 2 and route.reason != "configured"):
                 continue
             route.access_rank = rank
             route.selected_effort = selected.reasoning_effort
@@ -200,6 +230,21 @@ class AccountRouter:
         if not result:
             primary.reason = "account_unavailable"
         return result or [primary]
+
+    @staticmethod
+    def _access_status(observation: dict, *, adaptive: bool, now: float) -> str | None:
+        status = observation.get("status")
+        checked = observation.get("checked_at")
+        if (
+            adaptive
+            and status == "denied"
+            and type(checked) in (int, float)
+            and now - checked >= CODEX_CATALOG_TTL
+        ):
+            return None
+        if adaptive and status == "quota":
+            return None  # A rate limit is not proof of model entitlement.
+        return status
 
     @staticmethod
     def _access_rank(node: FlowNode, access: str | None, catalog: dict, now: float) -> int | None:
@@ -230,7 +275,7 @@ class AccountRouter:
         scope = quota_key(route.connection["provider"], model)
         legacy = f"quota:{route.credential_id}:{scope}"
         if not route.account_key:
-            return (legacy,)
+            return (legacy, f"quota:{route.credential_id}:*") if route.adaptive else (legacy,)
         return (
             legacy,
             *(
@@ -246,6 +291,8 @@ class AccountRouter:
     ) -> None:
         scope = quota_key(route.connection["provider"], model)
         keys = {f"quota:{route.credential_id}:{scope}"}
+        if account_wide and route.adaptive and not route.account_key:
+            keys.add(f"quota:{route.credential_id}:*")
         if route.account_key:
             for identity in route.identities:
                 keys.add(f"account-quota:{identity}:{'*' if account_wide else scope}")
@@ -267,15 +314,36 @@ class AccountRouter:
     def _signal(self, route: AccountRoute, model: str, states: dict, observed: dict) -> dict:
         signals = [states.get(key, {}) for key in self._quota_keys(route, model)]
         if until := observed.get("blocked_until"):
-            signals.append({"until": until, "reset_at": observed.get("resets_at")})
+            signals.append(
+                {
+                    "until": until,
+                    "reset_at": observed.get("resets_at"),
+                    "cause": "quota_reserve"
+                    if route.adaptive and observed.get("remaining_percent")
+                    else "quota",
+                }
+            )
         return max(signals, key=lambda signal: signal.get("until") or 0, default={})
 
     def cooldown(self, route: AccountRoute, model: str) -> dict:
         keys = self._quota_keys(route, model)
         observed = (
-            self.store.credential_capacity(route.credential_id, model) if route.account_key else {}
+            self.store.credential_capacity(
+                route.credential_id,
+                model,
+                reserve_percent=ROUTING_RESERVE_PERCENT if route.adaptive else 0,
+            )
+            if route.account_key or (route.adaptive and route.credential_id)
+            else {}
         )
         return self._signal(route, model, self._states(keys), observed)
+
+    @staticmethod
+    def session_expiring(credential: dict, node: FlowNode, now: float) -> bool:
+        expiry = credential.get("expires_at")
+        return (
+            type(expiry) in (int, float) and expiry <= now + node.timeout + _SESSION_MARGIN_SECONDS
+        )
 
     def unavailable(self, route: AccountRoute, node: FlowNode) -> str | None:
         current = self.store.credential_metadata(route.credential_id)
@@ -297,8 +365,29 @@ class AccountRouter:
                 if anchor["active_credential"]
                 else ("session" if anchor["provider"] == "codex-cli" else "")
             )
-            if anchor_mode != route.credential["auth_mode"]:
+            if route.account_key and anchor_mode != route.credential["auth_mode"]:
                 return "credential_changed"
+            if (
+                route.adaptive
+                and not route.account_key
+                and selected["active_credential"] != route.credential_id
+            ):
+                return "credential_changed"
+            if route.adaptive and self.session_expiring(current, node, time.time()):
+                return "session_expiring" if current.get("renewable") else "auth"
+            if route.adaptive:
+                now = time.time()
+                access = self._access_status(
+                    self.store.state(
+                        f"access:{route.credential_id}:{node.model}:{node.reasoning_effort}", {}
+                    ),
+                    adaptive=True,
+                    now=now,
+                )
+                catalog = self.store.state(f"catalog:{route.credential_id}", {})
+                rank = self._access_rank(node, access, catalog, now)
+                if rank is None or (rank == 2 and route.reason == "alternate_account"):
+                    return "access"
         if self.cooldown(route, node.model).get("until", 0) > time.time():
             return "quota"
         return None
@@ -339,8 +428,18 @@ class AccountRouter:
         managed: bool,
         flow_connections: set[str],
         compact_walkthrough: bool,
-    ) -> AsyncIterator[tuple[int, int, FlowNode, AccountRoute]]:
-        for position, (index, node) in enumerate(order):
+        adaptive: bool = False,
+    ) -> AsyncGenerator[tuple[int, int, FlowNode, AccountRoute], None]:
+        deferred: dict[int, set[str]] = {}
+        schedule = (
+            [(index, node, False) for index, node in order]
+            + [(index, node, True) for index, node in order]
+            if adaptive
+            else ((index, node, False) for index, node in order)
+        )
+        for position, (index, node, wait) in enumerate(schedule):
+            if adaptive and wait and not deferred.get(index):
+                continue
             connection = self.store.connection(node.connection_id)
             if pinned or not managed:
                 route = self.configured(connection, pinned)
@@ -354,17 +453,28 @@ class AccountRouter:
                 connection,
                 flow_connections,
                 compact_walkthrough=compact_walkthrough,
+                adaptive=adaptive,
             )
+            if adaptive and wait:
+                candidates = [r for r in candidates if r.credential_id in deferred[index]]
+                if not candidates:
+                    continue
             if not candidates[0].account_key:
-                yield position, index, node, candidates[0]
+                route = candidates[0]
+                route.wait_for_slot = not adaptive or wait
+                yield position, index, node, route
+                if adaptive and route.busy and not wait:
+                    deferred.setdefault(index, set()).add(route.credential_id)
                 continue
             now = time.time()
             candidates.sort(
                 key=lambda r: (
                     r.signal.get("until", 0) > now,
+                    adaptive and self.session_expiring(r.credential, node, now),
                     self.demand.get(r.capacity_key, 0) >= self.slots(r),
                     r.access_rank,
                     self.demand.get(r.capacity_key, 0) / self.slots(r),
+                    adaptive and r.remaining is None,
                     -(r.remaining if r.remaining is not None else 0),
                     r.reason != "configured",
                 )
@@ -377,7 +487,7 @@ class AccountRouter:
             primary = next((r for r in candidates if r.reason == "configured"), None)
             for number, route in enumerate(options):
                 # Try any other account before waiting behind a busy one.
-                route.wait_for_slot = count == 1 or number >= count
+                route.wait_for_slot = wait if adaptive else count == 1 or number >= count
                 if route.reason == "configured":
                     route.detail = "preferred_account"
                 elif number:
@@ -385,7 +495,13 @@ class AccountRouter:
                 elif primary is None:
                     route.detail = "preferred_account_unavailable"
                 elif primary.signal.get("until", 0) > now:
-                    route.detail = "preferred_account_quota"
+                    route.detail = (
+                        "preferred_account_quota_reserve"
+                        if primary.signal.get("cause") == "quota_reserve"
+                        else "preferred_account_quota"
+                    )
+                elif adaptive and self.session_expiring(primary.credential, node, now):
+                    route.detail = "preferred_account_expiring"
                 elif self.demand.get(primary.capacity_key, 0) >= self.slots(primary):
                     route.detail = "preferred_account_busy"
                 elif route.access_rank < primary.access_rank:
@@ -402,7 +518,10 @@ class AccountRouter:
                         del self.demand[capacity_key]
                 if route.busy:
                     route.busy = False
-                    options.append(route)
+                    if not adaptive:
+                        options.append(route)
+                    elif not wait:
+                        deferred.setdefault(index, set()).add(route.credential_id)
                 elif route.login_failed and accounts.get(route.account_key):
                     # Authentication belongs to the login. Quota and model
                     # failures belong to its account and must not be replayed.

@@ -506,16 +506,23 @@ class AIStore(FindingThreadOutbox):
         return groups
 
     def credential_capacity(
-        self, credential_id: str, model: str, *, now: float | None = None
+        self, credential_id: str, model: str, *, now: float | None = None, reserve_percent: int = 0
     ) -> dict:
         _, account_key, aliases = self._routing_info(credential_id)
         return {
             "account_aliases": aliases,
-            **self.account_capacities([account_key], model, now=now)[account_key],
+            **self.account_capacities(
+                [account_key], model, now=now, reserve_percent=reserve_percent
+            )[account_key],
         }
 
     def account_capacities(
-        self, account_keys: Iterable[str], model: str, *, now: float | None = None
+        self,
+        account_keys: Iterable[str],
+        model: str,
+        *,
+        now: float | None = None,
+        reserve_percent: int = 0,
     ) -> dict[str, dict]:
         from mira.ai.session_usage import effective_capacity
 
@@ -534,7 +541,10 @@ class AIStore(FindingThreadOutbox):
             reports[account_key].append(json.loads(data))
         at = time.time() if now is None else now
         return {
-            key: {"account_key": key, **effective_capacity(group, model, at)}
+            key: {
+                "account_key": key,
+                **effective_capacity(group, model, at, reserve_percent=reserve_percent),
+            }
             for key, group in reports.items()
         }
 
@@ -555,10 +565,22 @@ class AIStore(FindingThreadOutbox):
         )
         if not rows:
             raise ValueError("Flow version not found")
-        return {**json.loads(rows[0][0]), "id": flow_id, "version": version}
+        flow = json.loads(rows[0][0])
+        profiles = flow.pop("node_profiles", {})
+        for node in flow["nodes"]:
+            if node["id"] in profiles:
+                node["routing_profile"] = profiles[node["id"]]
+        return {**flow, "id": flow_id, "version": version}
 
     def publish(self, flow: FlowInput, actor: int, flow_id: str | None = None) -> str:
         flow_id = flow_id or new_id()
+        data = flow.model_dump(
+            exclude={"expected_version": True, "nodes": {"__all__": {"routing_profile"}}}
+        )
+        # Keep the stored nodes readable by a previous image during rollback.
+        data["node_profiles"] = {
+            node.id: node.routing_profile for node in flow.nodes if node.routing_profile != "any"
+        }
         with self.transaction(write=True) as cur:
             for connection_id in sorted({node.connection_id for node in flow.nodes}):
                 self._lock_connection(cur, connection_id)
@@ -578,7 +600,7 @@ class AIStore(FindingThreadOutbox):
                 (
                     flow_id,
                     flow.expected_version + 1,
-                    flow.model_dump_json(exclude={"expected_version"}),
+                    json.dumps(data),
                 ),
             )
         self.audit(actor, "flow.published", flow_id)
