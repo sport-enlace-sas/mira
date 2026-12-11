@@ -615,8 +615,13 @@ async def security_review_pass(
 
     async def _bounded(batch: list) -> _SecurityScanOutcome:
         async with sem, checkpoints.batch() if checkpoints else nullcontext():
-            key = checkpoints.key("security", batch) if checkpoints else ""
-            saved = checkpoints.comments(key) if checkpoints else None
+            if checkpoints:
+                key = checkpoints.key("security", batch, continuation=True)
+                saved = checkpoints.comments(key) if checkpoints.resuming_handoff else None
+                if saved is None:
+                    saved = checkpoints.comments(checkpoints.key("security", batch))
+            else:
+                saved = None
             outcome = (
                 _SecurityScanOutcome(saved)
                 if saved is not None

@@ -4942,6 +4942,8 @@ async def test_historical_handoff_resumes_review_and_security_without_repeating_
         first.cancel()
         await asyncio.gather(first, return_exceptions=True)
 
+    mock_llm.snapshot["review"]["version"] += 1
+    mock_llm.snapshot["security"] = {"id": "new-security-flow", "version": 2}
     manifest, _ = await v4_review_job(
         "a",
         861,

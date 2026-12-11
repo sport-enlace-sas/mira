@@ -65,7 +65,8 @@ CREATE TABLE IF NOT EXISTS ai_review_reports (
 );
 CREATE INDEX IF NOT EXISTS ai_review_reports_schedule ON ai_review_reports(status,next_attempt_at);
 CREATE TABLE IF NOT EXISTS ai_review_checkpoints (
- checkpoint_key TEXT PRIMARY KEY, created_at DOUBLE PRECISION NOT NULL, data TEXT NOT NULL
+ checkpoint_key TEXT PRIMARY KEY, created_at DOUBLE PRECISION NOT NULL, data TEXT NOT NULL,
+ retained_job BIGINT
 );
 CREATE INDEX IF NOT EXISTS ai_review_checkpoints_age ON ai_review_checkpoints(created_at);
 CREATE TABLE IF NOT EXISTS ai_audit (
@@ -126,6 +127,14 @@ class AIStore(FindingThreadOutbox):
             for statement in (SCHEMA + FINDING_QUEUE_SCHEMA + FINDING_THREAD_SCHEMA).split(";"):
                 if statement.strip():
                     cur.execute(statement)
+            if self.db._backend == "sqlite":
+                columns = cur.execute("PRAGMA table_info(ai_review_checkpoints)").fetchall()
+                if not any(column[1] == "retained_job" for column in columns):
+                    cur.execute("ALTER TABLE ai_review_checkpoints ADD COLUMN retained_job BIGINT")
+            else:
+                cur.execute(
+                    "ALTER TABLE ai_review_checkpoints ADD COLUMN IF NOT EXISTS retained_job BIGINT"
+                )
             self._seed_finding_threads(cur)
 
     @contextmanager
@@ -683,19 +692,25 @@ class AIStore(FindingThreadOutbox):
             }
         return result
 
-    def save_review_checkpoint(self, key: str, outcome: dict) -> None:
+    def save_review_checkpoint(
+        self, key: str, outcome: dict, *, retain_for_job: int | None = None
+    ) -> None:
         now = time.time()
         with self.transaction() as cur:
             cur.execute(
-                self.sql("DELETE FROM ai_review_checkpoints WHERE created_at<?"),
+                self.sql(
+                    "DELETE FROM ai_review_checkpoints WHERE created_at<? AND NOT EXISTS ("
+                    "SELECT 1 FROM mira_review_jobs WHERE id=ai_review_checkpoints.retained_job "
+                    "AND status IN ('pending','running','cancelling'))"
+                ),
                 (now - _CHECKPOINT_TTL_SECONDS,),
             )
             cur.execute(
                 self.sql(
-                    "INSERT INTO ai_review_checkpoints(checkpoint_key,created_at,data) VALUES(?,?,?) "
-                    "ON CONFLICT(checkpoint_key) DO NOTHING"
+                    "INSERT INTO ai_review_checkpoints(checkpoint_key,created_at,data,retained_job) "
+                    "VALUES(?,?,?,?) ON CONFLICT(checkpoint_key) DO NOTHING"
                 ),
-                (key, now, json.dumps(outcome)),
+                (key, now, json.dumps(outcome), retain_for_job),
             )
 
     def get_review_checkpoint(self, key: str) -> dict | None:
@@ -705,14 +720,15 @@ class AIStore(FindingThreadOutbox):
         )
         return json.loads(rows[0][0]) if rows else None
 
-    def load_review_checkpoints(self, prefix: str) -> dict[str, dict]:
+    def load_review_checkpoints(self, prefix: str, *, job_id: int | None = None) -> dict[str, dict]:
         if not prefix:
             return {}
         escaped = prefix.replace("!", "!!").replace("%", "!%").replace("_", "!_")
         rows = self.rows(
-            "SELECT checkpoint_key,data FROM ai_review_checkpoints "
-            "WHERE checkpoint_key LIKE ? ESCAPE '!' AND created_at>=?",
-            (escaped + "%", time.time() - _CHECKPOINT_TTL_SECONDS),
+            "SELECT checkpoint_key,data FROM ai_review_checkpoints WHERE checkpoint_key LIKE ? ESCAPE '!' "
+            "AND (created_at>=? OR (retained_job=? AND EXISTS (SELECT 1 FROM mira_review_jobs "
+            "WHERE id=ai_review_checkpoints.retained_job AND status IN ('pending','running','cancelling'))))",
+            (escaped + "%", time.time() - _CHECKPOINT_TTL_SECONDS, job_id),
         )
         return {key: json.loads(data) for key, data in rows if key.startswith(prefix)}
 

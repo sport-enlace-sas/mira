@@ -2794,6 +2794,49 @@ class ReviewEngine:
                 coverage_manifest=manifest,
             )
 
+        cache = None
+        if snapshot is not None and not self.dry_run and self.trace:
+            try:
+                from mira.ai.api import get_store
+                from mira.dashboard.api import _app_db
+
+                pr_info = self._pr_info
+                prefix = checkpoint_prefix(
+                    self.trial_arm if scoped_evidence else "v1", pr_info, self._installation_id or 0
+                )
+                checkpoint_store = get_store(_app_db)
+                checkpoints = {}
+                if self._resume_checkpoints or only_paths is not None:
+                    checkpoints = await _asyncio.to_thread(
+                        checkpoint_store.load_review_checkpoints,
+                        prefix,
+                        **(
+                            {"job_id": self.trace.job_id}
+                            if self._handoff_requested is not None
+                            else {}
+                        ),
+                    )
+                policy = snapshot.policy_digest
+                if v4:
+                    policy = f"{snapshot.policy_source}:{policy}"
+                if (v4 or self._handoff_requested is not None) and not self._reuse_previous_heads:
+                    # A requested fresh audit still owns its completed work after a restart.
+                    policy += f":manual-job:{self.trace.job_id}:{self.audit_generation}"
+                cache = BatchCheckpoints(
+                    checkpoint_store,
+                    prefix,
+                    policy,
+                    self.config.llm.model,
+                    getattr(self.llm, "snapshot", {}),
+                    checkpoints,
+                    handoff_requested=self._handoff_requested,
+                    continuation=(self.trace.job_id, self.audit_generation, self.trace.attempt)
+                    if self._handoff_requested is not None
+                    else None,
+                )
+            except Exception:
+                logger.debug("Review checkpoints unavailable", exc_info=True)
+
         selected_paths = [f.path for f in selected]
         skipped_paths_only = [p for p, _reason in skipped]
         manifest_candidates = (
@@ -2818,6 +2861,13 @@ class ReviewEngine:
             )
             if not isinstance(context_window, int):
                 context_window = self.config.llm.max_context_tokens
+            if cache and self._handoff_requested is not None:
+                plan_key = cache.key("plan", [], continuation=True)
+                saved = cache.previous.get(plan_key, {}) if cache.resuming_handoff else {}
+                if type(saved.get("context_window")) is int:
+                    context_window = saved["context_window"]
+                else:
+                    await cache.save(plan_key, {"context_window": context_window})
             plan = plan_flow_chunks(
                 expanded, context_window, self.llm.count_tokens, assignments=assignments
             )
@@ -3202,8 +3252,25 @@ class ReviewEngine:
                             )
             return ""
 
+        async def prepare_pinned_context() -> str:
+            if not cache or self._handoff_requested is None:
+                return await _prepare_context()
+            from mira.core.related_review_context import RelatedContext
+
+            key = cache.key("related", [], continuation=True)
+            previous = cache.previous.get(key) if cache.resuming_handoff else None
+            if previous is not None:
+                related_contexts.extend(
+                    RelatedContext(**{**row, "caller_lines": tuple(row["caller_lines"])})
+                    for row in previous["references"]
+                )
+                return ""
+            context = await _prepare_context()
+            await cache.save(key, {"references": [asdict(ref) for ref in related_contexts]})
+            return context
+
         code_context_block, file_history = await _asyncio.gather(
-            self._track_stage("indexing", _prepare_context()),
+            self._track_stage("indexing", prepare_pinned_context()),
             self._track_stage("ingestion", _fetch_file_history()),
         )
         scoped_context: dict[str | int, _asyncio.Task[str]] = {}
@@ -3353,56 +3420,11 @@ class ReviewEngine:
             )
             return failure
 
-        cache = None
         batch_keys: dict[int, str] = {}
         reused: set[int] = set()
         origins: dict[int, dict] = {}
         resumed_batches: set[int] = set()
         model_sources: dict[int, dict] = {}
-        if snapshot is not None and not self.dry_run and self.trace:
-            try:
-                from mira.ai.api import get_store
-                from mira.dashboard.api import _app_db
-
-                pr_info = self._pr_info
-                prefix = checkpoint_prefix(
-                    self.trial_arm if scoped_evidence else "v1", pr_info, self._installation_id or 0
-                )
-                checkpoint_store = get_store(_app_db)
-                checkpoints = {}
-                if self._resume_checkpoints or only_paths is not None:
-                    checkpoints = await _asyncio.to_thread(
-                        checkpoint_store.load_review_checkpoints, prefix
-                    )
-                policy = snapshot.policy_digest
-                if v4:
-                    policy = f"{snapshot.policy_source}:{policy}"
-                if (v4 or self._handoff_requested is not None) and not self._reuse_previous_heads:
-                    # A requested fresh audit still owns its completed work after a restart.
-                    policy += f":manual-job:{self.trace.job_id}:{self.audit_generation}"
-                cache = BatchCheckpoints(
-                    checkpoint_store,
-                    prefix,
-                    policy,
-                    self.config.llm.model,
-                    getattr(self.llm, "snapshot", {}),
-                    checkpoints,
-                    handoff_requested=self._handoff_requested,
-                    continuation=(self.trace.job_id, self.audit_generation)
-                    if self._handoff_requested is not None
-                    else None,
-                )
-            except Exception:
-                logger.debug("Review checkpoints unavailable", exc_info=True)
-
-        resume_context = (
-            sorted(
-                (asdict(ref) for ref in related_contexts),
-                key=lambda ref: (ref["repository"], ref["sha"], ref["path"], ref.get("line") or 0),
-            )
-            if self._handoff_requested is not None
-            else []
-        )
 
         async def _review_chunk(
             idx: int,
@@ -3422,11 +3444,11 @@ class ReviewEngine:
                 try:
                     if cache:
                         key = batch_keys[idx] = cache.key("review", chunk.files)
-                        resume_key = cache.continuation_key(
-                            key, context=[snapshot.merge_base, *resume_context]
+                        resume_key = cache.key("review", chunk.files, continuation=True)
+                        previous = (
+                            cache.previous.get(resume_key, {}) if cache.resuming_handoff else {}
                         )
-                        previous = cache.previous.get(resume_key, {})
-                        saved = cache.comments(resume_key) if resume_key != key or not v4 else None
+                        saved = cache.comments(resume_key) if previous else None
                         if saved is None and not v4:
                             previous = cache.previous.get(key, {})
                             saved = cache.comments(key)
@@ -3446,12 +3468,12 @@ class ReviewEngine:
                                 logger.warning("Invalid review checkpoint, reviewing again")
                             else:
                                 reused.add(idx)
-                                batch_keys[idx] = previous.get("checkpoint_key", key)
-                                if resume_key != key and resume_key in cache.previous:
+                                if cache.resuming_handoff and resume_key in cache.previous:
+                                    batch_keys[idx] = resume_key
                                     resumed_batches.add(idx)
                                 if previous.get("source_sha"):
                                     origins[idx] = previous
-                                if v4 and cache.has_original_model(previous):
+                                if v4 and previous.get("source_run_id"):
                                     model_sources[idx] = {
                                         field: previous[field]
                                         for field in (
@@ -3461,6 +3483,10 @@ class ReviewEngine:
                                             "source_node_id",
                                         )
                                     }
+                                if resume_key != key and not previous.get("checkpoint_key"):
+                                    await cache.save(
+                                        resume_key, {**previous, "checkpoint_key": key}
+                                    )
                                 return outcome
                     chunk_valid_paths = {f.path for f in chunk.files}
                     chunk_history = {
@@ -3943,12 +3969,17 @@ class ReviewEngine:
                 to_review = []
                 for i in pending:
                     if cache and depth < 2 and cache.previous:
-                        key = cache.key("review", chunks[i].files)
+                        key = cache.key(
+                            "review", chunks[i].files, continuation=cache.resuming_handoff
+                        )
                         saved_split = cache.previous.get(key + ":split", {})
                         if key not in cache.previous and saved_split:
                             children = split_failed_batch(chunks[i], self.llm.count_tokens)
                             if len(children) > 1 and saved_split.get("children") == [
-                                cache.key("review", child.files) for child in children
+                                cache.key(
+                                    "review", child.files, continuation=cache.resuming_handoff
+                                )
+                                for child in children
                             ]:
                                 ids = list(range(len(chunks), len(chunks) + len(children)))
                                 recoveries.append(
@@ -4005,10 +4036,22 @@ class ReviewEngine:
                     groups.remove(parent)
                     recoveries.append({**parent, "children": ids})
                     if cache and len(children) > 1:
+                        saved_key = cache.key("review", chunks[i].files)
+                        continuation_key = cache.key("review", chunks[i].files, continuation=True)
                         await cache.save(
-                            cache.key("review", chunks[i].files) + ":split",
+                            saved_key + ":split",
                             {"children": [cache.key("review", child.files) for child in children]},
                         )
+                        if continuation_key != saved_key:
+                            await cache.save(
+                                continuation_key + ":split",
+                                {
+                                    "children": [
+                                        cache.key("review", child.files, continuation=True)
+                                        for child in children
+                                    ]
+                                },
+                            )
                     chunks.extend(children)
                     domains.extend([domains[i]] * len(ids))
                     next_wave.extend(ids)
@@ -4098,8 +4141,13 @@ class ReviewEngine:
             if not manifest_files:
                 return PassResult()
             async with cache.batch() if cache else contextlib.nullcontext():
-                key = cache.key("dependencies", manifest_files) if cache else ""
-                saved = cache.comments(key) if cache else None
+                if cache:
+                    key = cache.key("dependencies", manifest_files, continuation=True)
+                    saved = cache.comments(key) if cache.resuming_handoff else None
+                    if saved is None:
+                        saved = cache.comments(cache.key("dependencies", manifest_files))
+                else:
+                    saved = None
                 outcome = (
                     PassResult(saved)
                     if saved is not None
@@ -4121,14 +4169,33 @@ class ReviewEngine:
 
         from mira.security.pr_scan import scan_manifest_changes
 
+        async def run_local_scan(stage, files, scan):
+            if not cache or self._handoff_requested is None:
+                return await scan()
+            async with cache.batch():
+                key = cache.key(stage, files, continuation=True)
+                if cache.resuming_handoff and (saved := cache.comments(key)) is not None:
+                    return saved
+                comments = await scan()
+                await cache.save(key, {"comments": [asdict(comment) for comment in comments]})
+                return comments
+
         osv_task = _asyncio.create_task(
-            self._track_stage("security", scan_manifest_changes(manifest_files, pr_source_fetcher))
+            self._track_stage(
+                "security",
+                run_local_scan(
+                    "osv",
+                    manifest_files,
+                    lambda: scan_manifest_changes(manifest_files, pr_source_fetcher),
+                ),
+            )
             if manifest_files and self.config.review.osv_scan and pr_source_fetcher is not None
             else _asyncio.sleep(0, result=[])
         )
-
         secrets_task = _asyncio.create_task(
-            self._track_stage("security", scan_secrets(filtered))
+            self._track_stage(
+                "security", run_local_scan("secrets", filtered, lambda: scan_secrets(filtered))
+            )
             if filtered and self.config.review.secrets_scan
             else _asyncio.sleep(0, result=[])
         )

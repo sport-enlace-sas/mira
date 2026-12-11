@@ -39,7 +39,7 @@ class BatchCheckpoints:
         previous: dict,
         *,
         handoff_requested: Callable[[], bool] | None = None,
-        continuation: tuple[int, int] | None = None,
+        continuation: tuple[int, int, int] | None = None,
     ) -> None:
         self.store = store
         self.prefix = prefix
@@ -50,18 +50,34 @@ class BatchCheckpoints:
         self.passes: list[dict] = []
         self._handoff_requested = handoff_requested
         self._continuation = continuation
+        self._handoff_task: asyncio.Task[bool] | None = None
+        self._handoff_key = ""
+        self._segment = 0
+        self.resuming_handoff = False
+        if continuation is not None:
+            job, generation, attempt = continuation
+            digest = self._digest([self.policy, job, generation])
+            self._handoff_key = f"{self.prefix}handoff:{digest}"
+            saved_segment = previous.get(self._handoff_key, {}).get("segment")
+            self.resuming_handoff = type(saved_segment) is int and saved_segment > 0
+            self._segment = saved_segment if self.resuming_handoff else attempt
         self._active = 0
         self._idle = asyncio.Event()
         self._idle.set()
         self._save_failed = False
+        self._job_receipts = {self._handoff_key} if continuation is not None else set()
 
     @asynccontextmanager
     async def batch(self):
-        if self._should_yield():
+        if self._handoff_task is not None or self._should_yield():
             await self._idle.wait()
-            # An active batch may have failed to persist its receipt. In that
-            # case finish on this worker so its in-memory result is retained.
-            if self._should_yield():
+            if self._handoff_task is None and self._should_yield():
+                # Latch the decision while saving it. A PR may return to this
+                # pair before the queue dispatches its next claim.
+                self._handoff_task = asyncio.create_task(
+                    self.save(self._handoff_key, {"segment": self._segment})
+                )
+            if self._handoff_task is not None and await self._handoff_task:
                 raise ReviewBatchHandoff("Historical review drained its active batches")
         self._active += 1
         self._idle.clear()
@@ -75,45 +91,50 @@ class BatchCheckpoints:
     def _should_yield(self) -> bool:
         return bool(not self._save_failed and self._handoff_requested and self._handoff_requested())
 
-    def continuation_key(self, key: str, *, context: list | None = None) -> str:
-        """A receipt for the same audit only, independent of live PR discussion."""
-        if self._continuation is None:
-            return key
-        digest = hashlib.sha256(
-            json.dumps([key, self._continuation, context], sort_keys=True).encode()
+    @staticmethod
+    def _digest(parts: list) -> str:
+        return hashlib.sha256(
+            json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
-        stage = key.rsplit(":", 2)[1]
-        return f"{self.prefix}{stage}:{digest}"
 
-    def key(self, stage: str, files: list[FileDiff]) -> str:
-        # Prefix already includes arm, PR and both SHAs. Include exact hunk
-        # content and ranges, even when two batches cover the same file.
-        flow = self.flows.get(stage, {})
-        parts = [
-            "batch-v1",
-            OUTPUT_LANGUAGE,
-            self.policy,
-            stage,
-            self.model,
-            flow.get("id"),
-            flow.get("version", 0),
-            [{**asdict(f), "change_type": f.change_type.value} for f in files],
-        ]
-        return (
-            self.prefix
-            + stage
-            + ":"
-            + hashlib.sha256(
-                json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()
-            ).hexdigest()
-        )
+    def key(self, stage: str, files: list[FileDiff], *, continuation: bool = False) -> str:
+        # Prefix already includes strategy, PR and both SHAs. Include exact
+        # hunk content and ranges, even for batches that cover the same file.
+        diff = [{**asdict(f), "change_type": f.change_type.value} for f in files]
+        if continuation and self._continuation is not None:
+            job, generation, _ = self._continuation
+            parts = ["handoff-v1", self.policy, job, generation, self._segment, stage, diff]
+        else:
+            flow = self.flows.get(stage, {})
+            parts = [
+                "batch-v1",
+                OUTPUT_LANGUAGE,
+                self.policy,
+                stage,
+                self.model,
+                flow.get("id"),
+                flow.get("version", 0),
+                diff,
+            ]
+        key = f"{self.prefix}{stage}:{self._digest(parts)}"
+        if continuation and self._continuation is not None:
+            self._job_receipts.add(key)
+        return key
 
-    async def save(self, key: str, payload: dict) -> None:
+    async def save(self, key: str, payload: dict) -> bool:
         try:
-            await asyncio.to_thread(self.store.save_review_checkpoint, key, payload)
+            options = (
+                {"retain_for_job": self._continuation[0]}
+                if self._continuation is not None
+                and key.removesuffix(":split") in self._job_receipts
+                else {}
+            )
+            await asyncio.to_thread(self.store.save_review_checkpoint, key, payload, **options)
         except Exception:
             self._save_failed = True
             logger.warning("Could not save a successful review checkpoint", exc_info=True)
+            return False
+        return True
 
     def transfer_key(
         self, key: str, messages: list[dict], merge_base: str, *, parameters: dict | None = None
@@ -236,5 +257,5 @@ class BatchCheckpoints:
                 "status": "failed" if failed else "reviewed",
             }
         )
-        if not failed and not reused:
+        if not failed and (not reused or key not in self.previous):
             await self.save(key, {"comments": [asdict(c) for c in comments]})
