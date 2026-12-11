@@ -248,7 +248,7 @@ function SessionCard({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [modelCatalog, setModelCatalog] = useState<ModelCatalog | null>(null)
-  const [freshAccount, setFreshAccount] = useState<SessionAccount | null>(null)
+  const [accountReport, setAccountReport] = useState<{ data: SessionAccount; revision: number } | null>(null)
   const models = modelCatalog?.models ?? []
   const [model, setModel] = useState(
     connection.provider === "codex-cli"
@@ -270,6 +270,7 @@ function SessionCard({
   const running = diagnostic?.status === "running"
   const disabled = busy || testing
   const canProbe = canTest && connection.enabled && !!model.trim() && !disabled
+  const freshAccount = accountReport?.revision === session.revision ? accountReport.data : null
   const account = freshAccount && (freshAccount.checked_at ?? 0) >= (session.account?.checked_at ?? 0)
     ? freshAccount : session.account
   const accountName = account?.name || account?.email
@@ -277,6 +278,9 @@ function SessionCard({
   const plan = account?.plan?.replace(/[_.-]+/g, " ").replace(/\b\p{L}/gu, (char) => char.toUpperCase())
   const apiBilled = account?.billing === "api_key" || session.kind === "api_key" || session.kind === "aws"
   const price = session.settings?.monthly_amount
+  const showAccount = useCallback((data: SessionAccount) => {
+    setAccountReport({ data, revision: session.revision })
+  }, [session.revision])
 
   useEffect(() => {
     const native = connection.provider === "codex-cli" || connection.provider === "claude-cli"
@@ -287,7 +291,7 @@ function SessionCard({
       try {
         const result = await aiApi.sessionUsage(connection.id, session.id)
         if (stale) return
-        if (result.status !== "busy") setFreshAccount(accountFromUsage(result))
+        if (result.status !== "busy") showAccount(accountFromUsage(result))
         else if (retryIfBusy) retry = window.setTimeout(() => void read(false), 30_000)
       } catch {
         // The card still shows the saved profile if the provider is unavailable.
@@ -295,7 +299,7 @@ function SessionCard({
     }
     void read(true)
     return () => { stale = true; window.clearTimeout(retry) }
-  }, [connection.id, connection.enabled, connection.provider, session.id, session.status, session.account?.checked])
+  }, [connection.id, connection.enabled, connection.provider, session.id, session.status, session.account?.checked, showAccount])
 
   useEffect(() => {
     if (!expanded || busy) return
@@ -396,7 +400,7 @@ function SessionCard({
         </summary>
         <div className="space-y-4 border-t bg-background/40 p-4 sm:p-5">
           {expanded && (
-            <SessionUsagePanel connectionId={connection.id} credentialId={session.id} onAccount={setFreshAccount} />
+            <SessionUsagePanel connectionId={connection.id} credentialId={session.id} onAccount={showAccount} />
           )}
           {canManage && (
             <form key={`${session.settings?.currency}:${price}`} className="space-y-3 rounded-lg border bg-background p-3 sm:p-4"

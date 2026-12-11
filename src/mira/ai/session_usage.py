@@ -64,7 +64,7 @@ def account_summary(snapshot: dict) -> dict:
         "email": _email(snapshot.get("email")),
         "plan": _plan(snapshot.get("plan")),
         "billing": "api_key" if snapshot.get("status") == "api_key" else None,
-        "checked": "plan" in snapshot,
+        "checked": "plan" in snapshot and snapshot.get("status") in {"ready", "partial", "api_key"},
         "checked_at": snapshot.get("account_checked_at") or snapshot.get("checked_at"),
     }
 

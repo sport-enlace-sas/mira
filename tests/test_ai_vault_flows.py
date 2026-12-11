@@ -1350,6 +1350,9 @@ def test_connection_list_shows_saved_account_profile_and_only_operators_edit_the
         }
         assert chosen["settings"] == body
         assert "provider-private-field" not in response.text
+        store.set_state(f"account-usage:{session}", {"status": "unavailable", "plan": None})
+        retryable = next(c for c in viewer.get("/api/ai/connections").json() if c["id"] == cid)
+        assert retryable["credentials"][0]["account"]["checked"] is False
 
 
 def test_session_message_targets_saved_credential_without_persisting_message(store):

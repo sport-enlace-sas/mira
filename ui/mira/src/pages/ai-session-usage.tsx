@@ -54,7 +54,8 @@ const statusText: Record<SessionUsage["status"], string> = {
 
 export function accountFromUsage(usage: SessionUsage): SessionAccount {
   return { name: usage.account_name ?? null, email: usage.email, plan: usage.plan ?? null,
-    billing: usage.status === "api_key" ? "api_key" : null, checked: usage.status !== "busy",
+    billing: usage.status === "api_key" ? "api_key" : null,
+    checked: ["ready", "partial", "api_key"].includes(usage.status),
     checked_at: usage.account_checked_at ?? usage.checked_at }
 }
 
