@@ -639,6 +639,7 @@ class FlowProvider:
         session_remaining = inference_remaining = float(node.timeout)
         # Keep the reservation on auth retry, but retry with the exclusive broker.
         capacity = self.runtime.inference_capacity(connection)
+        pr_key = self.shared.get("pr_key")
         slot = None
         async with AsyncExitStack() as reservation:
             if (
@@ -648,6 +649,10 @@ class FlowProvider:
                 and worker is not None
                 and self.runtime.worker_connection_busy(connection["id"], worker)
             ):
+                turns = self.runtime._review_turns.get(active_id)
+                route.busy_for_same_pr = bool(
+                    pr_key and route.starred and turns and turns.owned_only_by(str(pr_key))
+                )
                 raise AccountBusy
             demand = None
             if (
@@ -679,6 +684,7 @@ class FlowProvider:
                             if (
                                 deferred
                                 or self.shared.get("job_id")
+                                or pr_key
                                 or self.shared.get("adaptive_audit")
                                 or self.shared.get("fair_turns")
                             ):
@@ -694,21 +700,26 @@ class FlowProvider:
                                 rank = 2 if self.scenario == "learning" else int(deferred)
                                 step["turn_rank"] = rank
                                 step["priority"] = "background" if background else "technical"
-                                pr = (
-                                    self.shared.get("pr_key")
-                                    or self.shared.get("job_id")
-                                    or run["id"]
-                                )
-                                slot = await reservation.enter_async_context(
-                                    session_turns.acquire(
-                                        str(pr),
-                                        background=background,
-                                        rank=rank,
-                                        phase=self.scenario,
-                                        parallel_batches=self.shared.get("review_strategy") == "v4",
-                                        wait=route.wait_for_slot if route.adaptive else True,
+                                pr = str(pr_key or self.shared.get("job_id") or run["id"])
+                                try:
+                                    slot = await reservation.enter_async_context(
+                                        session_turns.acquire(
+                                            pr,
+                                            background=background,
+                                            rank=rank,
+                                            phase=self.scenario,
+                                            parallel_batches=self.shared.get("review_strategy")
+                                            == "v4",
+                                            wait=route.wait_for_slot if route.adaptive else True,
+                                        )
                                     )
-                                )
+                                except AccountBusy:
+                                    route.busy_for_same_pr = (
+                                        bool(pr_key)
+                                        and route.starred
+                                        and session_turns.owned_only_by(pr)
+                                    )
+                                    raise
                                 step["session_slot"] = slot
                                 step["session_capacity"] = capacity
                                 step["turn_wait_ms"] = int((time.monotonic() - wait_started) * 1000)
@@ -880,6 +891,7 @@ class FlowProvider:
         worker = self.shared.get("worker") if mode == "real" else None
         profiled = credential_id is None and flow.get("routing") == "adaptive"
         adaptive = mode == "real" and profiled
+        pr_key = self.shared.get("pr_key")
         profile = self._routing_profile(request_size, review_group) if profiled else None
         if profile:
             run["routing_profile"] = profile
@@ -908,6 +920,7 @@ class FlowProvider:
             flow_connections={node.connection_id for node in nodes},
             compact_walkthrough=compact_walkthrough,
             adaptive=adaptive,
+            prefer_starred_for_pr=bool(adaptive and pr_key),
         )
         timed_out_sessions: set[str] = set()
         strategy = self.shared.get("review_strategy") or self.shared.get("live_trial")
@@ -1009,6 +1022,7 @@ class FlowProvider:
                     run["steps"].append(step)
                     started = time.monotonic()
                     if incompatible or not connection["enabled"]:
+                        route.login_failed = not connection["enabled"]
                         step.update(
                             result="skipped",
                             cause=incompatible or "connection_disabled",
@@ -1032,6 +1046,7 @@ class FlowProvider:
                         )
                         or route.reason == "account_unavailable"
                     ):
+                        route.login_failed = True
                         step.update(
                             result="skipped",
                             cause="auth",
@@ -1041,6 +1056,7 @@ class FlowProvider:
                     if adaptive and self.runtime.account_router.session_expiring(
                         metadata, node, time.time()
                     ):
+                        route.login_failed = True
                         renewable = metadata.get("renewable")
                         step.update(
                             result="skipped",
@@ -1147,7 +1163,13 @@ class FlowProvider:
                             if isinstance(error, CredentialNotFound)
                             else str(error)
                         )
-                        route.login_failed = cause in {"auth", "credential_removed"}
+                        route.login_failed = cause in {
+                            "auth",
+                            "connection_disabled",
+                            "credential_changed",
+                            "credential_removed",
+                            "session_expiring",
+                        }
                         step.update(
                             result="skipped",
                             phase="finished",
@@ -1168,7 +1190,11 @@ class FlowProvider:
                             result="skipped",
                             phase="finished",
                             cause="capacity_busy",
-                            action="Try another account for this model",
+                            action=(
+                                "Try another preferred session or wait for this PR's turn"
+                                if route.busy_for_same_pr
+                                else "Try another account for this model"
+                            ),
                         )
                         break
                     except Exception as error:

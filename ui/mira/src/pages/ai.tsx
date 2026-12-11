@@ -72,6 +72,7 @@ const selectionDetails = new Map([
   ["preferred_account_quota_reserve", "Preferred account reached its quota reserve"],
   ["preferred_account_expiring", "Preferred session needs renewal"],
   ["preferred_account_busy", "Preferred account busy"],
+  ["waiting_for_preferred_session_for_pr", "Waiting for this PR's preferred session"],
   ["model_access", "Model access took priority"],
   ["available_capacity", "Available capacity"],
   ["quota_reserve", "Quota reserved for recovery"],

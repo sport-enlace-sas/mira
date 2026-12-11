@@ -64,6 +64,7 @@ class AccountRoute:
     signal: dict = field(default_factory=dict)
     wait_for_slot: bool = True
     busy: bool = False
+    busy_for_same_pr: bool = False
     login_failed: bool = False
     access_rank: int = 0
     detail: str = ""
@@ -74,6 +75,12 @@ class AccountRoute:
     @property
     def credential_id(self) -> str:
         return self.credential.get("id", "")
+
+    @property
+    def starred(self) -> bool:
+        return bool(
+            self.credential_id and self.connection["active_credential"] == self.credential_id
+        )
 
     @property
     def capacity_key(self) -> str:
@@ -429,16 +436,25 @@ class AccountRouter:
         flow_connections: set[str],
         compact_walkthrough: bool,
         adaptive: bool = False,
+        prefer_starred_for_pr: bool = False,
     ) -> AsyncGenerator[tuple[int, int, FlowNode, AccountRoute], None]:
         deferred: dict[int, set[str]] = {}
-        schedule = (
-            [(index, node, False) for index, node in order]
-            + [(index, node, True) for index, node in order]
-            if adaptive
-            else ((index, node, False) for index, node in order)
-        )
-        for position, (index, node, wait) in enumerate(schedule):
-            if adaptive and wait and not deferred.get(index):
+        owned_by_pr: dict[int, set[str]] = {}
+        tried_starred_accounts: dict[int, set[str]] = {}
+        if prefer_starred_for_pr:
+            # Wait behind this PR's own batches only after trying every
+            # configured preferred route. Other PRs can use the backup pool.
+            phases = ("starred", "same_pr", "alternate", "wait")
+        elif adaptive:
+            phases = ("try", "wait")
+        else:
+            phases = ("try",)
+        schedule = ((index, node, phase) for phase in phases for index, node in order)
+
+        for position, (index, node, phase) in enumerate(schedule):
+            wait = phase in {"same_pr", "wait"}
+            waiting_ids = (owned_by_pr if phase == "same_pr" else deferred).get(index, set())
+            if wait and not waiting_ids:
                 continue
             connection = self.store.connection(node.connection_id)
             if pinned or not managed:
@@ -455,16 +471,28 @@ class AccountRouter:
                 compact_walkthrough=compact_walkthrough,
                 adaptive=adaptive,
             )
-            if adaptive and wait:
-                candidates = [r for r in candidates if r.credential_id in deferred[index]]
-                if not candidates:
-                    continue
-            if not candidates[0].account_key:
-                route = candidates[0]
-                route.wait_for_slot = not adaptive or wait
-                yield position, index, node, route
-                if adaptive and route.busy and not wait:
-                    deferred.setdefault(index, set()).add(route.credential_id)
+            primary = next((r for r in candidates if r.reason == "configured"), None)
+            if phase == "starred":
+                candidates = [
+                    r for r in candidates if r.starred or r.reason == "account_unavailable"
+                ]
+            elif phase == "alternate":
+                tried = tried_starred_accounts.get(index, set())
+                candidates = [
+                    r
+                    for r in candidates
+                    if not r.starred
+                    and r.reason != "account_unavailable"
+                    and not tried.intersection(r.identities)
+                ]
+            elif wait:
+                candidates = [r for r in candidates if r.credential_id in waiting_ids]
+                if phase == "same_pr":
+                    candidates = [r for r in candidates if r.starred]
+                    deferred.get(index, set()).difference_update(
+                        r.credential_id for r in candidates
+                    )
+            if not candidates:
                 continue
             now = time.time()
             candidates.sort(
@@ -485,11 +513,18 @@ class AccountRouter:
                 accounts.setdefault(route.account_key, []).append(route)
             options = [logins.pop(0) for logins in accounts.values()]
             count = len(options)
-            primary = next((r for r in candidates if r.reason == "configured"), None)
             for number, route in enumerate(options):
-                # Try any other account before waiting behind a busy one.
-                route.wait_for_slot = wait if adaptive else count == 1 or number >= count
-                if route.reason == "configured":
+                pooled = bool(route.account_key)
+                route.wait_for_slot = (
+                    wait if adaptive else not pooled or count == 1 or number >= count
+                )
+                if phase == "same_pr":
+                    route.detail = "waiting_for_preferred_session_for_pr"
+                elif phase == "starred" and route.starred:
+                    route.detail = "preferred_account"
+                elif not pooled:
+                    pass
+                elif route.reason == "configured":
                     route.detail = "preferred_account"
                 elif number:
                     route.detail = "previous_account_unavailable"
@@ -510,19 +545,25 @@ class AccountRouter:
                 else:
                     route.detail = "available_capacity"
                 capacity_key = route.capacity_key
-                self.demand[capacity_key] = self.demand.get(capacity_key, 0) + 1
+                if pooled:
+                    self.demand[capacity_key] = self.demand.get(capacity_key, 0) + 1
                 try:
                     yield position, index, node, route
                 finally:
-                    self.demand[capacity_key] -= 1
-                    if not self.demand[capacity_key]:
-                        del self.demand[capacity_key]
+                    if pooled:
+                        self.demand[capacity_key] -= 1
+                        if not self.demand[capacity_key]:
+                            del self.demand[capacity_key]
+                if phase in {"starred", "same_pr"} and pooled and not route.login_failed:
+                    tried_starred_accounts.setdefault(index, set()).update(route.identities)
                 if route.busy:
                     route.busy = False
-                    if not adaptive:
+                    if not adaptive and pooled:
                         options.append(route)
-                    elif not wait:
+                    elif adaptive and not wait:
                         deferred.setdefault(index, set()).add(route.credential_id)
+                        if phase == "starred" and route.busy_for_same_pr:
+                            owned_by_pr.setdefault(index, set()).add(route.credential_id)
                 elif route.login_failed and accounts.get(route.account_key):
                     # Authentication belongs to the login. Quota and model
                     # failures belong to its account and must not be replayed.

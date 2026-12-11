@@ -36,9 +36,9 @@ def connection(store, name, *, enabled=True, base_url="https://api.openai.com/v1
     return store.save_connection(definition.model_dump(), 1)
 
 
-def ready_session(store, connection_id, account, *, activate=True, label="first"):
+def ready_session(store, connection_id, account, *, activate=True, label="first", expires_in=7200):
     claims = {
-        "exp": time.time() + 7200,
+        "exp": time.time() + expires_in,
         "sub": account,
         "https://api.openai.com/auth": {"chatgpt_account_id": account, "chatgpt_user_id": account},
     }
@@ -271,10 +271,111 @@ async def test_adaptive_flow_prefers_the_selected_session_until_its_reserve(stor
 
     monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
     runtime = AIRuntime(store)
-    await runtime.provider(LLMConfig()).complete([])
+    review = runtime.provider(LLMConfig())
+    review.shared.update(pr_key="example/repo#1", job_id=1)
+    await review.complete([])
     set_quota(selected, 95)
-    await runtime.provider(LLMConfig()).complete([])
+    await review.complete([])
     assert used == ["selected", "alternate"]
+
+
+async def test_same_pr_waits_on_the_starred_session_and_another_pr_can_use_backup(
+    store, monkeypatch
+):
+    anchor = connection(store, "team")
+    ready_session(store, anchor, "primary")
+    ready_session(store, anchor, "backup", activate=False)
+    adaptive_flow(store, anchor)
+    runtime = AIRuntime(store)
+    started = asyncio.Queue()
+    release = asyncio.Event()
+    waiting_on_star = asyncio.Event()
+
+    class Trace:
+        def observe(self, run):
+            if any(
+                step["phase"] == "waiting_for_session"
+                and step["selection_detail"] == "waiting_for_preferred_session_for_pr"
+                for step in run["steps"]
+            ):
+                waiting_on_star.set()
+
+    async def infer(client, prompt):
+        account = client.secret["auth"]["tokens"]["account_id"]
+        request = next(
+            name for name in ("first-request", "second-request", "different-pr") if name in prompt
+        )
+        await started.put((request, account))
+        if request == "first-request":
+            await release.wait()
+        return '{"ok":true}'
+
+    async def review(pr_key, name):
+        provider = runtime.provider(LLMConfig())
+        provider.shared.update(
+            pr_key=pr_key, job_id=pr_key, review_strategy="v4", audit_trace=Trace()
+        )
+        return await provider.complete([{"role": "user", "content": name}])
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    first = asyncio.create_task(review("example/repo#1", "first-request"))
+    second = None
+    try:
+        assert await asyncio.wait_for(started.get(), 5) == ("first-request", "primary")
+        second = asyncio.create_task(review("example/repo#1", "second-request"))
+        await asyncio.wait_for(waiting_on_star.wait(), 5)
+        assert not second.done() and started.empty()
+        assert await asyncio.wait_for(review("example/repo#2", "different-pr"), 5) == '{"ok":true}'
+        assert await asyncio.wait_for(started.get(), 5) == ("different-pr", "backup")
+        release.set()
+        assert await asyncio.wait_for(second, 5) == '{"ok":true}'
+        assert await asyncio.wait_for(started.get(), 5) == ("second-request", "primary")
+    finally:
+        release.set()
+        await asyncio.gather(first, *([second] if second else []), return_exceptions=True)
+
+
+async def test_pr_tries_another_starred_connection_before_an_unstarred_login(store, monkeypatch):
+    from mira.ai.review_turns import ReviewTurns
+
+    anchor = connection(store, "team")
+    primary = ready_session(store, anchor, "star-one")
+    ready_session(store, anchor, "backup", activate=False)
+    other = connection(store, "separate", base_url="https://example.com/v1")
+    ready_session(store, other, "star-two")
+    adaptive_flow(store, anchor, alternate=other)
+    runtime = AIRuntime(store)
+    turns = runtime._review_turns[primary] = ReviewTurns()
+    provider = runtime.provider(LLMConfig(ai_scenario="security"))
+    provider.shared.update(pr_key="example/repo#7", job_id=7)
+    accounts = []
+
+    async def infer(client, _prompt):
+        accounts.append(client.secret["auth"]["tokens"]["account_id"])
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    async with turns.acquire("example/repo#7", background=False):
+        assert await asyncio.wait_for(provider.complete([]), 2) == '{"ok":true}'
+    assert accounts == ["star-two"]
+
+
+async def test_pr_can_use_a_healthy_login_when_the_starred_login_is_expiring(store, monkeypatch):
+    anchor = connection(store, "team")
+    ready_session(store, anchor, "team", expires_in=120)
+    ready_session(store, anchor, "team", activate=False, label="healthy")
+    adaptive_flow(store, anchor)
+    provider = AIRuntime(store).provider(LLMConfig())
+    provider.shared["pr_key"] = "example/repo#1"
+    used = []
+
+    async def infer(client, _prompt):
+        used.append(client.secret["auth"]["tokens"]["refresh_token"])
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    await provider.complete([])
+    assert used == ["synthetic-team-healthy"]
 
 
 async def test_adaptive_flow_does_not_send_a_policy_block_to_another_model(store, monkeypatch):
