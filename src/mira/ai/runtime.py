@@ -20,7 +20,9 @@ from mira.ai.account_routing import (
     AccountRouter,
     account_wide_limit,
     effective_node,
-    quota_key,
+)
+from mira.ai.account_routing import (
+    quota_key as quota_key,
 )
 from mira.ai.audit import AuditWriter
 from mira.ai.credentials import CredentialBroker
@@ -215,8 +217,14 @@ class AIRuntime:
         flow = self.store.flow(flow_id)
         return self.account_capacities([FlowNode.model_validate(n) for n in flow["nodes"]])
 
-    def account_capacities(self, nodes: list[FlowNode]) -> dict[str, int]:
-        connections = {node.connection_id for node in nodes}
+    def account_capacities(
+        self,
+        nodes: list[FlowNode],
+        *,
+        free_only: bool = False,
+        flow_connections: set[str] | None = None,
+    ) -> dict[str, int]:
+        connections = flow_connections or {node.connection_id for node in nodes}
         capacities = {}
         for node in nodes:
             connection = self.store.connection(node.connection_id)
@@ -232,19 +240,18 @@ class AIRuntime:
                         else self.account_router.cooldown(route, node.model)
                     ).get("until", 0)
                     <= time.time()
+                    and (
+                        not free_only
+                        or (
+                            self.account_router.demand.get(route.capacity_key, 0)
+                            < self.inference_capacity(route.connection)
+                            if route.account_key
+                            else self.worker_connection_free(route.connection["id"])
+                        )
+                    )
                 ):
                     capacities[route.capacity_key] = self.inference_capacity(route.connection)
         return capacities
-
-    def _node_available(self, connection: dict, model: str) -> bool:
-        active = connection["active_credential"]
-        if not connection["enabled"] or not active:
-            return False
-        quota = self.store.state(f"quota:{active}:{quota_key(connection['provider'], model)}", {})
-        return (
-            self.store.credential_metadata(active)["status"] == "ready"
-            and quota.get("until", 0) <= time.time()
-        )
 
     def worker_connection_busy(self, connection_id: str, worker: int) -> bool:
         session = self._worker_sessions.get(connection_id)
@@ -536,6 +543,25 @@ class FlowProvider:
         capacity = self.runtime.inference_capacity(connection)
         slot = None
         async with AsyncExitStack() as reservation:
+            reserved_before_turn = bool(
+                worker is not None
+                and self.shared.get("finding_verification")
+                and not route.account_key
+                and active_id == connection["active_credential"]
+            )
+            if reserved_before_turn:
+                started_wait = time.monotonic()
+                try:
+                    async with asyncio.timeout(session_remaining):
+                        await reservation.enter_async_context(
+                            self.runtime.worker_connection(connection["id"], worker)
+                        )
+                except TimeoutError as error:
+                    step["credential_wait_ms"] = step["session_wait_ms"] = int(
+                        (time.monotonic() - started_wait) * 1000
+                    )
+                    raise _SessionTimeoutError() from error
+                session_remaining -= time.monotonic() - started_wait
             for renewal in range(2):
                 try:
                     step["phase"] = "waiting_for_session"
@@ -603,7 +629,11 @@ class FlowProvider:
                                 None if route.account_key else session_remaining
                             ):
                                 # Saved accounts on one connection have independent capacity.
-                                if renewal == 0 and active_id == connection["active_credential"]:
+                                if (
+                                    renewal == 0
+                                    and not reserved_before_turn
+                                    and active_id == connection["active_credential"]
+                                ):
                                     await reservation.enter_async_context(
                                         self.runtime.worker_connection(connection["id"], worker)
                                     )
@@ -876,12 +906,11 @@ class FlowProvider:
                         and not route.account_key
                         and position < len(nodes)
                         and self.runtime.worker_connection_busy(node.connection_id, worker)
-                        and any(
-                            self.runtime.worker_connection_free(other.connection_id)
-                            and self.runtime._node_available(
-                                self.runtime.store.connection(other.connection_id), other.model
-                            )
-                            for other in nodes[index + 1 :]
+                        and await asyncio.to_thread(
+                            self.runtime.account_capacities,
+                            nodes[index + 1 :],
+                            free_only=True,
+                            flow_connections={item.connection_id for item in nodes},
                         )
                     ):
                         step.update(

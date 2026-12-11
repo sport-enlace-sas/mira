@@ -1017,6 +1017,7 @@ async def _critique_verdicts(
     supporting_evidence: str = "",
     audit_verdicts: bool = False,
     sources_by_finding: list[list[RelatedContext]] | None = None,
+    scenario: str = "self_critique",
 ) -> dict[int, dict] | None:
     """Collect each draft's grade once, independently of its eventual disposition."""
     if not comments:
@@ -1122,7 +1123,7 @@ async def _critique_verdicts(
 
     from mira.ai.runtime import for_scenario
 
-    critic_llm = for_scenario(indexing_llm or _indexing_llm(llm), "self_critique")
+    critic_llm = for_scenario(indexing_llm or _indexing_llm(llm), scenario)
 
     tool: dict = SUBMIT_CRITIQUE_TOOL
     if strict and audit_verdicts:

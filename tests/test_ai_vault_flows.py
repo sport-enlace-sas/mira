@@ -2468,6 +2468,15 @@ async def test_finding_workers_borrow_an_available_fallback_while_claude_is_busy
     monkeypatch.setattr("mira.llm.create_llm", runtime.provider)
     monkeypatch.setattr(store, "finding_group_is_current", lambda _: True)
     started, release = asyncio.Event(), asyncio.Event()
+    original_busy = runtime.worker_connection_busy
+    decisions = []
+
+    def is_busy(cid, worker):
+        busy = original_busy(cid, worker)
+        decisions.append((worker, busy))
+        return busy
+
+    monkeypatch.setattr(runtime, "worker_connection_busy", is_busy)
     calls = []
 
     async def invoke(config):
@@ -2521,9 +2530,11 @@ async def test_finding_workers_borrow_an_available_fallback_while_claude_is_busy
 
     first = asyncio.create_task(finding_work._consume_finding(store, auth, claim(1, 15)))
     try:
+        second = asyncio.create_task(finding_work._consume_finding(store, auth, claim(2, 16)))
         await asyncio.wait_for(started.wait(), 2)
-        await asyncio.wait_for(finding_work._consume_finding(store, auth, claim(2, 16)), 2)
+        await asyncio.wait_for(second, 2)
         assert calls == ["claude-cli", "codex-cli"]
+        assert (6, True) in decisions
     finally:
         release.set()
         await first

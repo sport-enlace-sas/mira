@@ -737,6 +737,11 @@ async def _grade(llm, indexing_llm, finding, refs, request, history, unit_contex
             supporting_evidence=directions,
             audit_verdicts=True,
             sources_by_finding=[refs],
+            **(
+                {"scenario": "fix_verification"}
+                if isinstance(critic, FlowProvider) and critic.scenario == "fix_verification"
+                else {}
+            ),
         )
     grade = (grades or {}).get(0)
     if (

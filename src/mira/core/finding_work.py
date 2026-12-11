@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 _LEASE_SECONDS = 150
 _MAX_VERIFICATION_LANES = 4
+_LAST_REVIEW_WORKER_ID = 4
 _CAPACITY_REFRESH_SECONDS = 10
 
 
@@ -342,7 +343,8 @@ async def _consume_finding(store, app_auth, claim):
                 job_id=str(claim["job_id"]),
                 # Reuse the managed session reservation without sharing the
                 # identity of a worker running the PR's technical review.
-                worker=config.review.queue_workers + verifier_worker
+                finding_verification=True,
+                worker=_LAST_REVIEW_WORKER_ID + verifier_worker
                 if verifier_worker is not None
                 else None,
                 live_trial=context.get("trial_arm"),
