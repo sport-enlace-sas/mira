@@ -2421,6 +2421,9 @@ def test_session_usage_counts_only_measured_real_steps_in_seven_days(usage_store
         assert _weekly(invalid, None) is None
     assert _weekly(99, now - 1) is None
     assert not _fresh({"checked_at": now, "weekly": {"resets_at": now - 1}, "status": "ready"}, now)
+    assert not _fresh(
+        {"checked_at": now, "weekly": {"remaining_percent": "invalid"}, "status": "ready"}, now
+    )
 
 
 async def test_unavailable_session_quota_keeps_recorded_tokens_and_credential_health(

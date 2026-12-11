@@ -228,10 +228,12 @@ def _fresh(snapshot: dict, now: float) -> bool:
     checked = snapshot.get("last_attempt_at") or snapshot.get("checked_at")
     if not _recent(checked, now, ttl):
         return False
-    return snapshot.get("stale", False) or all(
-        window["resets_at"] is None or now < window["resets_at"]
-        for window in _stored_windows(snapshot)
-    )
+    if snapshot.get("stale"):
+        return True
+    windows = _stored_windows(snapshot)
+    if (snapshot.get("weekly") or snapshot.get("windows")) and not windows:
+        return False
+    return all(window["resets_at"] is None or now < window["resets_at"] for window in windows)
 
 
 def _recent(value: object, now: float, ttl: int) -> bool:
