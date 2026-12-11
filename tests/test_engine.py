@@ -4884,9 +4884,10 @@ async def test_v4_applies_frozen_policy_only_to_local_contract_files_before_the_
     )
 
 
+@pytest.mark.parametrize("single_batch", [False, True])
 @pytest.mark.asyncio
 async def test_historical_handoff_resumes_review_and_security_without_repeating_a_batch(
-    v4_review_job, mock_llm, monkeypatch
+    v4_review_job, mock_llm, monkeypatch, single_batch
 ):
     from mira.core.flow_orchestrator import active_review_group
     from mira.core.passes import _SecurityScanOutcome
@@ -4895,6 +4896,9 @@ async def test_historical_handoff_resumes_review_and_security_without_repeating_
     patch = _V4_PATCH.replace("src/labels/formatter", "src/payments/label") + _V4_PATCH.replace(
         "src/labels/formatter", "src/signup/view"
     )
+    if single_batch:
+        patch = _V4_PATCH
+    batch_count = 1 if single_batch else 2
     config = v4_review_job.config.review
     config.max_concurrent_chunks = 1
     calls = []
@@ -4950,8 +4954,8 @@ async def test_historical_handoff_resumes_review_and_security_without_repeating_
         description="Updated PR discussion during handoff",
     )
     assert manifest["complete"]
-    assert [entry["status"] for entry in manifest["files"]] == ["reviewed", "reviewed"]
-    assert len(calls) == len(set(calls)) == 2
+    assert [entry["status"] for entry in manifest["files"]] == ["reviewed"] * batch_count
+    assert len(calls) == len(set(calls)) == batch_count
     assert security_calls == ["security"]
     assert sum(group["reused"] for group in manifest["groups"]) == 1
     assert all(entry["reused"] for entry in manifest["pass_batches"])

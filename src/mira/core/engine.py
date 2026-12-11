@@ -4144,6 +4144,12 @@ class ReviewEngine:
             review_task, security_task, dependency_task, osv_task, secrets_task
         )
 
+        if cache:
+            # A push can arrive after the last batch was admitted. Check once
+            # more before starting post-review work on the foreground worker.
+            async with cache.batch():
+                pass
+
         all_comments: list[ReviewComment] = []
         all_key_issues: list[KeyIssue] = []
         summaries: list[str] = []
