@@ -291,6 +291,27 @@ class FindingVerificationQueue:
             (int(not retry), time.time() + 30 if retry else 0, int(cancelled), manifest_id, run_id),
         )
 
+    def _legacy_comment_transfer_allowed(self, cur, old_job, job, repository, number, base, head):
+        # The legacy job has no base column value. Its attached coverage group
+        # supplies the original base; the new immutable job must independently match it.
+        cur.execute(
+            self.sql(
+                "SELECT 1 FROM mira_review_jobs old JOIN mira_review_jobs frozen "
+                "ON frozen.platform=old.platform AND frozen.owner=old.owner AND frozen.repo=old.repo "
+                "AND frozen.pr_number=old.pr_number AND frozen.head_sha=old.head_sha "
+                "AND frozen.installation_id=old.installation_id "
+                "WHERE old.id=? AND frozen.id=? AND old.platform='github' "
+                "AND old.owner || '/' || old.repo=? AND old.pr_number=? AND old.head_sha=? "
+                "AND old.installation_id>0 AND old.base_sha='' AND old.snapshot_data='' "
+                "AND old.status IN ('completed','failed') AND old.error<>'cancelled_by_user' "
+                "AND frozen.base_sha=? AND frozen.snapshot_data<>'' AND frozen.historical=0 "
+                "AND frozen.status IN ('running','completed','failed') AND frozen.error<>'cancelled_by_user'"
+                + (" FOR SHARE OF old,frozen" if self.db._backend != "sqlite" else "")
+            ),
+            (old_job, job, repository, number, head, base),
+        )
+        return cur.fetchone() is not None
+
     def _bind_finding_delivery(
         self, manifest_id: str, comment_id: int | None, check_run_id: int | None, *, recovery: bool
     ) -> bool:
@@ -344,16 +365,30 @@ class FindingVerificationQueue:
                     return False
                 cur.execute(
                     self.sql(
-                        "SELECT manifest_id,job_id,pr_number,base_sha,head_sha,created_at FROM ai_finding_groups "
-                        "WHERE attached=1 AND repository=? AND manifest_id<>? AND "
-                        "((job_id=? AND pr_number=? AND base_sha=? AND head_sha=?) OR comment_id=? OR check_run_id=?)"
-                        + self._finding_lock()
+                        "SELECT manifest_id,job_id,pr_number,base_sha,head_sha,created_at,comment_id,check_run_id "
+                        "FROM ai_finding_groups WHERE repository=? AND manifest_id<>? AND "
+                        "((attached=1 AND ((job_id=? AND pr_number=? AND base_sha=? AND head_sha=?) "
+                        "OR comment_id=? OR check_run_id=?)) OR "
+                        "(superseded_by<>'' AND job_id<>? AND check_run_id=? AND EXISTS "
+                        "(SELECT 1 FROM mira_review_jobs old WHERE old.id=ai_finding_groups.job_id "
+                        "AND old.base_sha='' AND old.snapshot_data='')))" + self._finding_lock()
                     ),
-                    (repository, manifest_id, job, number, base, head, *targets),
+                    (repository, manifest_id, job, number, base, head, *targets, job, targets[1]),
                 )
                 owners = cur.fetchall()
-                if any(owner[1:5] != (job, number, base, head) for owner in owners):
-                    raise ValueError("Another review owns the finding publication target")
+                for owner in owners:
+                    if owner[1:5] == (job, number, base, head):
+                        continue
+                    if not (
+                        owner[2:5] == (number, base, head)
+                        and targets[0] is not None
+                        and owner[6] == targets[0]
+                        and (targets[1] is None or owner[7] != targets[1])
+                        and self._legacy_comment_transfer_allowed(
+                            cur, owner[1], job, repository, number, base, head
+                        )
+                    ):
+                        raise ValueError("Another review owns the finding publication target")
                 latest = max(
                     ((owner[5], owner[0]) for owner in owners), default=(created, manifest_id)
                 )
@@ -871,11 +906,13 @@ class FindingVerificationQueue:
         )
 
     def finding_predecessor_manifest_ids(self, manifest_id: str, *, comment_id: int) -> list[str]:
+        # Only the binding transaction records this succession. A transferred legacy
+        # comment crosses job IDs while retaining its repository, PR and pinned pair.
         rows = self.rows(
-            "WITH RECURSIVE owners AS (SELECT manifest_id,job_id,repository,pr_number,base_sha,head_sha,comment_id,created_at "
+            "WITH RECURSIVE owners AS (SELECT manifest_id,repository,pr_number,base_sha,head_sha,comment_id,created_at "
             "FROM ai_finding_groups WHERE manifest_id=? AND comment_id=? AND attached=1 UNION "
-            "SELECT p.manifest_id,p.job_id,p.repository,p.pr_number,p.base_sha,p.head_sha,p.comment_id,p.created_at "
-            "FROM ai_finding_groups p JOIN owners n ON p.superseded_by=n.manifest_id AND p.job_id=n.job_id "
+            "SELECT p.manifest_id,p.repository,p.pr_number,p.base_sha,p.head_sha,p.comment_id,p.created_at "
+            "FROM ai_finding_groups p JOIN owners n ON p.superseded_by=n.manifest_id "
             "AND p.repository=n.repository AND p.pr_number=n.pr_number AND p.base_sha=n.base_sha AND p.head_sha=n.head_sha "
             "AND p.comment_id=n.comment_id WHERE p.attached=0) "
             "SELECT manifest_id FROM owners WHERE manifest_id<>? ORDER BY created_at DESC,manifest_id DESC",

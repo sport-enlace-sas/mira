@@ -1,5 +1,6 @@
 """Delivery and worker fencing for the durable per-finding queue."""
 
+import json
 import os
 import sqlite3
 import time
@@ -11,6 +12,9 @@ import pytest
 
 from mira.ai.store import AIStore
 from mira.dashboard.db import _REVIEW_OBSERVATION_SCHEMA
+from tests import test_review_admission as admission_fixtures
+
+version_db = admission_fixtures.version_db
 
 
 @pytest.fixture(params=["sqlite", "postgres"])
@@ -19,7 +23,8 @@ def stores(request, tmp_path):
         handles[0].execute(
             "CREATE TABLE mira_review_jobs(id BIGINT PRIMARY KEY,platform TEXT,owner TEXT,repo TEXT,"
             "pr_number INTEGER,head_sha TEXT,base_sha TEXT,status TEXT,historical INTEGER,error TEXT,"
-            "version_time DOUBLE PRECISION NOT NULL DEFAULT 0)"
+            "version_time DOUBLE PRECISION NOT NULL DEFAULT 0,installation_id BIGINT NOT NULL DEFAULT 0,"
+            "snapshot_data TEXT NOT NULL DEFAULT '')"
         )
         handles[0].execute(_REVIEW_OBSERVATION_SCHEMA)
         return handles
@@ -368,6 +373,130 @@ def test_newer_run_takes_same_pair_delivery_and_old_sender_is_fenced(stores, mon
     assert not store.finding_predecessor_manifest_ids("next", comment_id=500)
     assert len(private["items"]) == 2
     assert not store.pending_finding_publications()
+
+
+@pytest.mark.parametrize(
+    "transition",
+    [
+        "attach",
+        "recover",
+        "comment-first",
+        "different-base",
+        "different-installation",
+        "reuse-old-check",
+        "unfinished-legacy",
+    ],
+)
+def test_frozen_job_can_take_only_its_terminal_legacy_pairs_comment(
+    version_db, tmp_path, transition
+):
+    db = version_db
+    store = AIStore(db, tmp_path / "private")
+    frozen_base = "c" if transition == "different-base" else "b"
+    frozen_install = 99 if transition == "different-installation" else 42
+    new_run = 18 if transition == "reuse-old-check" else 19
+
+    def start_job(base, installation, *, frozen):
+        snapshot = {
+            "owner": "acme",
+            "repo": "jobs",
+            "number": 15,
+            "head_sha": "e" * 40,
+            "base_sha": base * 40,
+            "base_branch": "main",
+            "head_branch": "feature",
+            "title": "Audit",
+            "description": "",
+            "url": "https://github.com/acme/jobs/pull/15",
+        }
+        assert db.enqueue_review_job(
+            owner="acme",
+            repo="jobs",
+            pr_number=15,
+            head_sha=snapshot["head_sha"],
+            base_sha=snapshot["base_sha"],
+            pr_url="https://github.com/acme/jobs/pull/15",
+            pr_title="Audit",
+            installation_id=installation,
+            is_private=True,
+            snapshot_data=json.dumps(snapshot) if frozen else "",
+            authoritative=True,
+            version_time=time.time(),
+        )
+        return db.claim_next_review_job()
+
+    def technical(mid, job, base, installation, run):
+        manifest, context, records = admission(mid, job=job.id, base=base, candidates=("guard",))
+        store.enqueue_finding_verifications(
+            manifest,
+            {
+                **context,
+                "installation_id": installation,
+                "initial_comment_id": 224,
+                "initial_check_run_id": run,
+            },
+            records,
+        )
+        store.defer_finding_check(mid, run)
+
+    old = start_job("b", 42, frozen=False)
+    assert old.base_sha == "" and old.snapshot_data == ""
+    technical("legacy", old, "b", 42, 18)
+    store.attach_finding_delivery("legacy", comment_id=224, check_run_id=18)
+    work = store.claim_finding_verification()
+    assert store.finish_finding_verification(
+        "legacy", "guard", work["claim_token"], {"status": "confirmed"}
+    )
+    sent = store.claim_finding_review()
+    assert store.finish_finding_review(
+        "legacy", sent["claim_token"], {"guard": {"status": "posted", "review_id": 30}}
+    )
+    if transition != "unfinished-legacy":
+        db.finish_review_job(old.id)
+    frozen = start_job(frozen_base, frozen_install, frozen=True)
+    assert frozen.id != old.id and frozen.base_sha == frozen_base * 40
+    technical("frozen", frozen, frozen_base, frozen_install, new_run)
+
+    if transition in {
+        "different-base",
+        "different-installation",
+        "reuse-old-check",
+        "unfinished-legacy",
+    }:
+        with pytest.raises(ValueError, match="owns the finding publication target"):
+            store.attach_finding_delivery("frozen", comment_id=224, check_run_id=new_run)
+        assert not store.finding_verification_detail("legacy")["superseded_by"]
+        assert not store.finding_predecessor_manifest_ids("frozen", comment_id=224)
+        return
+    if transition == "recover":
+        db.finish_review_job(frozen.id)
+        assert store.recover_finding_delivery_targets() == 1
+    elif transition == "comment-first":
+        store.attach_finding_delivery("frozen", comment_id=224)
+        with pytest.raises(ValueError, match="owns the finding publication target"):
+            store.attach_finding_delivery("frozen", check_run_id=18)
+        store.attach_finding_delivery("frozen", check_run_id=19)
+    else:
+        store.attach_finding_delivery("frozen", comment_id=224, check_run_id=new_run)
+    before, after = [store.finding_verification_detail(mid) for mid in ("legacy", "frozen")]
+    assert (before["comment_id"], before["check_run_id"], before["superseded_by"]) == (
+        224,
+        18,
+        "frozen",
+    )
+    assert (after["comment_id"], after["check_run_id"], after["superseded_by"]) == (224, 19, "")
+    assert before["items"][0]["status"] == "confirmed" and after["items"][0]["status"] == "queued"
+    assert store.finding_predecessor_manifest_ids("frozen", comment_id=224) == ["legacy"]
+    assert not store.finding_predecessor_manifest_ids("frozen", comment_id=225)
+    assert store.rows(
+        "SELECT check_run_id,manifest_id FROM ai_finding_deferred_checks ORDER BY check_run_id"
+    ) == [(18, "legacy"), (19, "frozen")]
+    work = store.claim_finding_verification()
+    assert store.finish_finding_verification(
+        "frozen", "guard", work["claim_token"], {"status": "confirmed"}
+    )
+    assert store.claim_finding_review() is None
+    assert store.finding_thread_deliveries("frozen")["guard"]["review_id"] == 30
 
 
 def test_partial_publications_throttle_updates_and_final_verdict_bypasses_throttle(
