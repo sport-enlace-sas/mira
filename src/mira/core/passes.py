@@ -12,6 +12,7 @@ import json as _json
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 
@@ -572,6 +573,7 @@ async def security_review_pass(
     agentic_executor_factory: Callable[[], object] | None = None,
     max_hops: int = DEFAULT_AGENTIC_MAX_HOPS,
     checkpoints: BatchCheckpoints | None = None,
+    budget: int | None = None,
 ) -> PassResult:
     """Dedicated security review on the security tier (``security_model`` → review model).
 
@@ -601,7 +603,8 @@ async def security_review_pass(
 
     # Preserve the cross-flow security pass: small domains share one call.
     # Split oversized files by their actual ranges instead of dropping hunks.
-    budget = min(90_000, int(load_config().llm.max_context_tokens * 0.75))
+    if budget is None:
+        budget = min(90_000, int(load_config().llm.max_context_tokens * 0.75))
     chunks = chunk_files(
         target_files,
         budget,
@@ -613,9 +616,15 @@ async def security_review_pass(
     sem = asyncio.Semaphore(batch_limit(sec_llm, load_config().review.max_concurrent_chunks))
 
     async def _bounded(batch: list) -> _SecurityScanOutcome:
-        async with sem:
-            key = checkpoints.key("security", batch) if checkpoints else ""
-            saved = checkpoints.comments(key) if checkpoints else None
+        async with sem, checkpoints.batch() if checkpoints else nullcontext():
+            if checkpoints:
+                generic_key = checkpoints.key("security", batch)
+                key = checkpoints.key("security", batch, continuation=True)
+                saved = checkpoints.comments(key) if checkpoints.resuming_handoff else None
+                if saved is None:
+                    saved = checkpoints.comments(generic_key)
+            else:
+                saved = None
             outcome = (
                 _SecurityScanOutcome(saved)
                 if saved is not None
@@ -630,7 +639,11 @@ async def security_review_pass(
             )
             if checkpoints:
                 await checkpoints.record_pass(
-                    key, outcome.comments, failed=bool(outcome.failure), reused=saved is not None
+                    key,
+                    outcome.comments,
+                    failed=bool(outcome.failure),
+                    reused=saved is not None,
+                    generic_key=generic_key,
                 )
             return outcome
 

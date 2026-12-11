@@ -29,7 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from mira.ai.audit import ReviewTrace
 from mira.config import MiraConfig, ReviewConfig, load_config
 from mira.core.live_trial import Assignment, assigned_job, configured_trial, start_trial
-from mira.exceptions import ReviewSnapshotChanged
+from mira.exceptions import ReviewBatchHandoff, ReviewSnapshotChanged
 from mira.models import PRInfo
 from mira.platforms.github.auth import GitHubAppAuth
 from mira.platforms.github.webhook import (
@@ -117,7 +117,7 @@ async def _run_cancellable_review(
     trace: ReviewTrace | None = None,
     trial_assignment: Assignment | None = None,
     bot_identity: str | None = None,
-) -> bool | Literal["completed_privately"]:
+) -> bool | Literal["completed_privately", "history_handoff"]:
     from mira.platforms.handlers import PAUSE_LABEL, run_pr_review
 
     policy = policy or ReviewConfig()
@@ -323,6 +323,13 @@ async def _run_cancellable_review(
             # Only an explicit fresh audit bypasses an immutable batch result.
             resume_checkpoints=getattr(job, "attempts", 1) > 1
             or not getattr(job, "force_full_review", False),
+            handoff_requested=(
+                lambda: (
+                    _current_only(policy, worker) and db.review_historical_delivery_allowed(job.id)
+                )
+            )
+            if captured and policy.queue_workers == 4
+            else None,
             installation_id=job.installation_id,
             admitted_strategy=(getattr(job, "review_strategy", "") or "v1") if captured else None,
             audit_generation=getattr(job, "audit_generation", 0),
@@ -350,6 +357,8 @@ async def _run_cancellable_review(
             if not snapshot_reconciled:
                 return True
         return await review
+    except ReviewBatchHandoff:
+        return "history_handoff"
     except ReviewSnapshotChanged:
         return True  # The live-state guard has already reconciled the queue.
     except asyncio.CancelledError:
@@ -482,6 +491,13 @@ async def _consume_review_jobs(
                 trace=trace,
                 **trial_args,
             )
+            if reviewed == "history_handoff":
+                outcome = "history_handoff"
+                _app_db.defer_busy_review_job(job.id, to_history=True, preserve_attempt=True)
+                logger.info(
+                    "Review worker %s handed historical job %s back to the queue", worker, job.id
+                )
+                continue
             if not reviewed:
                 # Another SHA may still be completing. Return this job to the
                 # queue so the latest revision is not silently dropped.

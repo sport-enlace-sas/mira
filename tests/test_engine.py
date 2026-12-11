@@ -4320,11 +4320,14 @@ def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
         private=False,
         restore_private=False,
         publish_guard=None,
+        handoff_requested=None,
+        description="",
     ):
         pr = replace(
             mock_provider.get_pr_info.return_value,
             head_sha=head if len(head) == 40 else head * 40,
             base_sha=base * 40,
+            description=description,
         )
         mock_provider.find_bot_comment.return_value = 1000 + job
         mock_provider.start_check_run.return_value = 2000 + job
@@ -4347,6 +4350,7 @@ def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
             reuse_previous_heads=not fresh,
             can_publish=publish_guard or (lambda: not private),
             private_delivery_guard=lambda: private,
+            **({"handoff_requested": handoff_requested} if handoff_requested else {}),
         )
         engine.trial_arm = "v4"
         engine.audit_generation = generation
@@ -4878,3 +4882,138 @@ async def test_v4_applies_frozen_policy_only_to_local_contract_files_before_the_
         call.args[0].repo == "repo" and call.args[1] in ignored
         for call in mock_provider.get_file_content.await_args_list
     )
+
+
+@pytest.mark.parametrize("single_batch", [False, True])
+@pytest.mark.asyncio
+async def test_historical_handoff_resumes_review_and_security_without_repeating_a_batch(
+    v4_review_job, mock_llm, mock_provider, monkeypatch, single_batch
+):
+    from mira.core.flow_orchestrator import active_review_group
+    from mira.core.passes import _SecurityScanOutcome
+    from mira.exceptions import ReviewBatchHandoff
+
+    patch = _V4_PATCH.replace("src/labels/formatter", "src/payments/label") + _V4_PATCH.replace(
+        "src/labels/formatter", "src/signup/view"
+    )
+    if single_batch:
+        patch = _V4_PATCH
+    batch_count = 1 if single_batch else 2
+    config = v4_review_job.config.review
+    config.max_concurrent_chunks = 1
+    pr = mock_provider.get_pr_info.return_value
+    repository = f"{pr.owner}/{pr.repo}"
+    exclusions = [{"pattern": "snapshots/*.json", "reason": "Generated snapshot"}]
+    config.coverage_defaults[repository] = exclusions
+
+    calls = []
+    security_calls = []
+    security_started, archive, release_security = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    original_review = mock_llm.review.side_effect
+
+    async def security(*args, **kwargs):
+        security_calls.append("security")
+        security_started.set()
+        await release_security.wait()
+        return _SecurityScanOutcome([])
+
+    async def review(messages):
+        calls.append(active_review_group.get())
+        await security_started.wait()
+        archive.set()
+        return await original_review(messages)
+
+    monkeypatch.setattr("mira.core.passes._security_scan_once", security)
+    mock_llm.review.side_effect = review
+    first = asyncio.create_task(
+        v4_review_job(
+            "a",
+            861,
+            patch=patch,
+            fresh=True,
+            generation=1,
+            handoff_requested=archive.is_set,
+            publish_guard=lambda: not archive.is_set(),
+        )
+    )
+    try:
+        await asyncio.wait_for(archive.wait(), 4)
+        await asyncio.sleep(0.025)
+        assert not first.done() and len(calls) == 1
+        release_security.set()
+        with pytest.raises(ReviewBatchHandoff):
+            await asyncio.wait_for(first, 4)
+    finally:
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+
+    config.coverage_defaults[repository] = [{"pattern": "src/*.ts", "reason": "Changed rule"}]
+    mock_llm.snapshot["review"]["version"] += 1
+    mock_llm.snapshot["security"] = {"id": "new-security-flow", "version": 2}
+    manifest, _ = await v4_review_job(
+        "a",
+        861,
+        patch=patch,
+        fresh=True,
+        retry=True,
+        generation=1,
+        private=True,
+        handoff_requested=lambda: False,
+        description="Updated PR discussion during handoff",
+    )
+    assert mock_provider.get_review_snapshot.await_args.kwargs["fallback_exclusions"] == exclusions
+    assert manifest["complete"]
+    assert [entry["status"] for entry in manifest["files"]] == ["reviewed"] * batch_count
+    assert len(calls) == len(set(calls)) == batch_count
+    assert security_calls == ["security"]
+    assert sum(group["reused"] for group in manifest["groups"]) == 1
+    assert all(entry["reused"] for entry in manifest["pass_batches"])
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_write_failure_keeps_running_batches_instead_of_yielding():
+    from mira.core.batch_checkpoints import BatchCheckpoints
+
+    archived = asyncio.Event()
+    entered = []
+
+    def unavailable(*args):
+        raise OSError("test database temporarily unavailable")
+
+    cache = BatchCheckpoints(
+        SimpleNamespace(save_review_checkpoint=unavailable),
+        "exact:",
+        "",
+        "",
+        {},
+        {},
+        handoff_requested=archived.is_set,
+    )
+
+    async def save_batch():
+        async with cache.batch():
+            archived.set()
+            await asyncio.sleep(0)
+            await cache.save("exact:review:abc", {})
+
+    async def next_batch():
+        await archived.wait()
+        async with cache.batch():
+            entered.append(True)
+
+    await asyncio.wait_for(asyncio.gather(save_batch(), next_batch()), 4)
+    assert entered == [True]
+
+
+@pytest.mark.asyncio
+async def test_ordinary_retry_still_reuses_the_generic_security_checkpoint(
+    v4_review_job, monkeypatch
+):
+    from mira.core.passes import _SecurityScanOutcome
+
+    security = AsyncMock(return_value=_SecurityScanOutcome([]))
+    monkeypatch.setattr("mira.core.passes._security_scan_once", security)
+    await v4_review_job("a", 863, handoff_requested=lambda: False)
+    second, _ = await v4_review_job("a", 863, retry=True, handoff_requested=lambda: False)
+    security.assert_awaited_once()
+    assert second["pass_batches"][0]["reused"]

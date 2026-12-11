@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import time
@@ -740,3 +741,66 @@ def test_postgres_pair_migration_keeps_old_key_until_activation_and_preserves_id
             db.close()
         finally:
             conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+
+
+@pytest.mark.asyncio
+async def test_inflight_historical_handoff_frees_current_worker_and_keeps_same_queue_job(
+    version_db,
+    monkeypatch,
+):
+    from mira.config import MiraConfig
+    from mira.dashboard import api
+    from mira.exceptions import ReviewBatchHandoff
+
+    db = version_db
+    assert enqueue(db, when=time.time(), review_strategy="v4")
+    entered, release, next_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+    active = PR
+
+    async def get_pr_info(_url):
+        return active
+
+    async def run(*_args, pr_info, handoff_requested, **_kwargs):
+        calls.append((pr_info.base_sha, pr_info.head_sha))
+        if pr_info.head_sha == HEAD_A:
+            entered.set()
+            await release.wait()
+            assert handoff_requested()
+            raise ReviewBatchHandoff("saved")
+        next_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(api, "_app_db", db)
+    monkeypatch.setattr(server, "configured_trial", lambda: None)
+    monkeypatch.setattr(handlers, "run_pr_review", run)
+    monkeypatch.setattr(
+        "mira.providers.create_provider", lambda *_: SimpleNamespace(get_pr_info=get_pr_info)
+    )
+    config = MiraConfig(
+        review=ReviewConfig(queue_workers=4, adaptive_audit=True, exact_coverage=True)
+    )
+    auth = SimpleNamespace(get_installation_token=AsyncMock())
+    worker = asyncio.create_task(server._consume_review_jobs(auth, "mira", config, worker=1))
+
+    try:
+        await asyncio.wait_for(entered.wait(), 4)
+        original = next(job for job in db.list_review_jobs() if job.head_sha == HEAD_A)
+        active = replace(PR, head_sha=HEAD_B)
+        assert enqueue(db, active, time.time(), review_strategy="v4")
+        assert db.get_review_job(original.id).status == "running"
+        assert db.review_historical_delivery_allowed(original.id)
+        release.set()
+        await asyncio.wait_for(next_started.wait(), 4)
+        assert calls == [(BASE_A, HEAD_A), (BASE_A, HEAD_B)]
+        resumed = db.claim_next_review_job(prefer_history=True)
+        assert resumed.id == original.id and resumed.historical
+        assert (resumed.base_sha, resumed.head_sha, resumed.review_strategy) == (
+            BASE_A,
+            HEAD_A,
+            "v4",
+        )
+        assert resumed.attempts == 2 and resumed.audit_generation == 0
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)

@@ -237,6 +237,33 @@ def test_checkpoint_prefix_is_literal_and_duplicate_keeps_first_success(tmp_path
     assert not store.load_review_checkpoints("repo_%!:source:")
 
 
+def test_handoff_checkpoint_outlives_generic_cache_until_the_job_finishes(tmp_path, monkeypatch):
+    db = AppDatabase(str(tmp_path / "mira.db"))
+    store = AIStore(db)
+    db.enqueue_review_job(
+        owner="test",
+        repo="project",
+        pr_number=5,
+        head_sha="a" * 40,
+        pr_url="https://github.com/test/project/pull/5",
+        pr_title="Test",
+        installation_id=1,
+        is_private=True,
+    )
+    job = db.claim_next_review_job()
+    store.save_review_checkpoint("audit:handoff", {"segment": 1}, retain_for_job=job.id)
+    store.save_review_checkpoint("audit:ordinary", {"segment": 1})
+    after_expiration = time.time() + 8 * 24 * 60 * 60
+    monkeypatch.setattr("mira.ai.store.time.time", lambda: after_expiration)
+    store.save_review_checkpoint("other:audit", {})
+    assert store.load_review_checkpoints("audit:", job_id=job.id) == {
+        "audit:handoff": {"segment": 1}
+    }
+    db.finish_review_job(job.id)
+    store.save_review_checkpoint("other:cleanup", {})
+    assert store.load_review_checkpoints("audit:", job_id=job.id) == {}
+
+
 @pytest.mark.asyncio
 async def test_report_projects_measured_batch_usage_and_private_context_metadata(
     monkeypatch, tmp_path

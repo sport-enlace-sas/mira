@@ -81,7 +81,7 @@ const CANCELLATION_REASON: Record<string, string> = {
   pr_reopen_requested: "Waiting for the previous attempt to finish canceling",
   "worker restarted": "Job recovered after worker restart",
   "review already running": "Another audit of this PR was already running",
-  history_handoff: "This revision moved to the historical queue before analysis started",
+  history_handoff: "This revision will resume in the historical queue",
 }
 
 const FILTERS: { value: Filter; label: string }[] = [
