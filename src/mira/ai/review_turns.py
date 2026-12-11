@@ -8,6 +8,8 @@ from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
+from mira.ai.inference_slots import AccountBusy
+
 # 15 seconds for background per 85 foreground seconds under contention.
 # Calls are non-preemptible. Charge the full duration before granting again.
 _BACKGROUND_RATIO = 15 / 85
@@ -97,9 +99,10 @@ class ReviewTurns:
         rank: int = 0,
         phase: str = "",
         parallel_batches: bool = False,
+        wait: bool = True,
     ) -> AsyncIterator[int]:
         if phase not in {"security", "review"}:
-            async with self._ticket(pr, background, rank) as slot:
+            async with self._ticket(pr, background, rank, wait) as slot:
                 yield slot
             return
         limit = self.capacity if parallel_batches and not background else 1
@@ -107,7 +110,9 @@ class ReviewTurns:
         gate = self._admission.setdefault(key, asyncio.Semaphore(limit))
         self._users[key] = self._users.get(key, 0) + 1
         try:
-            async with gate, self._ticket(pr, background, rank) as slot:
+            if not wait and gate.locked():
+                raise AccountBusy
+            async with gate, self._ticket(pr, background, rank, wait) as slot:
                 yield slot
         finally:
             self._users[key] -= 1
@@ -115,7 +120,7 @@ class ReviewTurns:
                 del self._users[key], self._admission[key]
 
     @asynccontextmanager
-    async def _ticket(self, pr: str, background: bool, rank: int) -> AsyncIterator[int]:
+    async def _ticket(self, pr: str, background: bool, rank: int, wait: bool) -> AsyncIterator[int]:
         lane = self.background if background else self.foreground
         ticket = asyncio.get_running_loop().create_future()
         self._queued[ticket] = self._clock()
@@ -123,6 +128,8 @@ class ReviewTurns:
         lane.setdefault(pr, deque()).append(ticket)
         self._grant()
         try:
+            if not wait and not ticket.done():
+                raise AccountBusy
             slot = await ticket
             yield slot
         finally:

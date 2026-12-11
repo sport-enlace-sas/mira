@@ -49,12 +49,14 @@ export type FlowNode = {
   timeout: number
   retries: number
   context_window: number
+  routing_profile?: "any" | "routine" | "deep"
   position?: { x: number; y: number }
 }
 export type Flow = {
   id: string
   name: string
   version: number
+  routing?: "ordered" | "adaptive"
   nodes: FlowNode[]
   edges: { source: string; target: string }[]
 }
@@ -87,6 +89,7 @@ export type Run = {
   flow_version: number
   mode: string
   status: string
+  routing_profile?: "routine" | "deep"
   steps: Step[]
   job_id: string
   output?: string
@@ -125,6 +128,7 @@ export type Diagnostic = {
 export type DiagnosticInput = {
   mode: "simulation" | "real"
   flow_id?: string
+  scenario?: string
   connection_id?: string
   credential_id?: string
   model?: string
@@ -196,6 +200,7 @@ export const aiApi = {
   saveFlow: (flow: Flow) => {
     const body = {
       name: flow.name,
+      routing: flow.routing ?? "ordered",
       nodes: flow.nodes,
       edges: flow.edges,
       expected_version: flow.version,

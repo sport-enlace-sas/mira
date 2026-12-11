@@ -28,7 +28,9 @@ from mira.core.flow_orchestrator import (
     active_review_group,
     assign_flow_domains,
     domain_for_path,
+    needs_deep_model,
     plan_flow_chunks,
+    review_needs_deep_model,
     split_failed_batch,
 )
 from mira.core.noise_filter import drop_already_posted, filter_noise
@@ -3923,6 +3925,13 @@ class ReviewEngine:
                     )
 
         async def review_group(idx: int, chunk: ReviewChunk) -> _ChunkOutcome:
+            model_preference = review_needs_deep_model.set(needs_deep_model(chunk.files))
+            try:
+                return await review_with_domain(idx, chunk)
+            finally:
+                review_needs_deep_model.reset(model_preference)
+
+        async def review_with_domain(idx: int, chunk: ReviewChunk) -> _ChunkOutcome:
             if not domains:
                 return await _review_chunk(idx, chunk)
             context = active_review_group.set((domains[idx], idx))

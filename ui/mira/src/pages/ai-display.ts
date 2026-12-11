@@ -31,6 +31,7 @@ export const issueLabels: Record<string, string> = {
   provider: "Provider error",
   quota: "Quota unavailable",
   reasoning_incompatible: "Unsupported reasoning level",
+  session_expiring: "Session needs renewal before this request",
   session_timeout: "Timed out waiting for a connection",
   timeout: "Timed out waiting for the model",
   tools_incompatible: "Unsupported tools",

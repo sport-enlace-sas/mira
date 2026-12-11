@@ -71,6 +71,172 @@ def model_flow(store, anchor_id):
     store.assign(dict.fromkeys(SCENARIOS, store.publish(flow, 1)), 1)
 
 
+def adaptive_flow(store, anchor, *, alternate=None):
+    entries = [("astra", "deep", anchor), ("sol", "routine", alternate or anchor)]
+    flow = FlowInput(
+        name="Adaptive review",
+        routing="adaptive",
+        nodes=[
+            {
+                "id": model,
+                "name": model,
+                "model": model,
+                "routing_profile": profile,
+                "connection_id": cid,
+                "timeout": 2,
+            }
+            for model, profile, cid in entries
+        ],
+        edges=[{"source": "astra", "target": "sol"}],
+    )
+    store.assign(dict.fromkeys(SCENARIOS, store.publish(flow, 1)), 1)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "model", "profile"),
+    [
+        ("review", "sol", "routine"),
+        ("security", "astra", "deep"),
+        ("fix_verification", "astra", "deep"),
+        ("identity", "astra", "deep"),
+        ("infrastructure", "astra", "deep"),
+        ("database", "astra", "deep"),
+    ],
+)
+async def test_adaptive_flow_selects_the_model_for_the_stage(
+    store, monkeypatch, scenario, model, profile
+):
+    anchor = connection(store, "team")
+    ready_session(store, anchor, "alpha")
+    adaptive_flow(store, anchor)
+    called = []
+
+    async def infer(client, _prompt):
+        called.append(client.effective_model)
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    from mira.core.flow_orchestrator import (
+        active_review_group,
+        domain_for_path,
+        needs_deep_model,
+        review_needs_deep_model,
+    )
+    from mira.models import FileChangeType, FileDiff
+
+    context = active_review_group.set(
+        (domain_for_path("src/modules/auth/kyc.py"), 0)
+        if scenario == "identity"
+        else ("shared", 0)
+        if scenario in {"database", "infrastructure"}
+        else None
+    )
+    path = {
+        "database": "packages/database/src/schema.ts",
+        "infrastructure": "infrastructure/pulumi/main.py",
+    }.get(scenario)
+    sensitive = review_needs_deep_model.set(
+        bool(path and needs_deep_model([FileDiff(path, FileChangeType.MODIFIED)]))
+    )
+    try:
+        stage = "review" if scenario in {"database", "identity", "infrastructure"} else scenario
+        await AIRuntime(store).provider(LLMConfig(ai_scenario=stage)).complete([])
+    finally:
+        review_needs_deep_model.reset(sensitive)
+        active_review_group.reset(context)
+    assert called == [model]
+    assert store.runs()[0]["routing_profile"] == profile
+
+
+async def test_adaptive_flow_reserves_low_quota_and_skips_sessions_near_expiry(store, monkeypatch):
+    anchor = connection(store, "team")
+    low = ready_session(store, anchor, "low")
+    soon = ready_session(store, anchor, "soon", activate=False)
+    ready_session(store, anchor, "healthy", activate=False)
+    adaptive_flow(store, anchor)
+    now = time.time()
+    store.set_state(
+        f"account-usage:{low}",
+        {
+            "status": "ready",
+            "checked_at": now - 350,
+            "windows": [
+                {
+                    "scope": "account",
+                    "window_minutes": 300,
+                    "used_percent": 95,
+                    "resets_at": now + 1000,
+                },
+                {
+                    "scope": "account",
+                    "window_minutes": 10080,
+                    "used_percent": 12,
+                    "resets_at": now + 5000,
+                },
+            ],
+        },
+    )
+    secret, revision = Vault(store).read(soon)
+    claims = {"exp": now + 60, "sub": "soon"}
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    secret["auth"]["tokens"]["access_token"] = f"test.{payload}.signature"
+    Vault(store).update(soon, revision, secret)
+    called = []
+
+    async def infer(client, _prompt):
+        called.append(client.secret["auth"]["tokens"]["account_id"])
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    await AIRuntime(store).provider(LLMConfig()).complete([])
+    assert called == ["healthy"]
+
+
+@pytest.mark.parametrize("held", ["fair_turn", "credential"])
+async def test_adaptive_flow_probes_another_model_before_waiting_for_a_fair_turn(
+    store, monkeypatch, held
+):
+    from mira.ai.review_turns import ReviewTurns
+
+    anchor = connection(store, "team")
+    credential = ready_session(store, anchor, "alpha")
+    alternate = connection(store, "separate", base_url="https://example.com/v1")
+    ready_session(store, alternate, "beta")
+    adaptive_flow(store, anchor, alternate=alternate)
+    runtime = AIRuntime(store)
+    provider = runtime.provider(LLMConfig(ai_scenario="security"))
+    provider.shared.update(worker=1, job_id=16)
+    turns = runtime._review_turns[credential] = ReviewTurns()
+    called = []
+
+    async def infer(client, _prompt):
+        called.append(client.effective_model)
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    occupied = (
+        turns.acquire("other-pr", background=False)
+        if held == "fair_turn"
+        else store.session_lock(credential)
+    )
+    async with occupied:
+        assert await asyncio.wait_for(provider.complete([]), 1) == '{"ok":true}'
+    assert called == ["sol"]
+    assert provider.attempted_models == ["sol"]
+    assert [step["cause"] for step in store.runs()[0]["steps"]] == ["capacity_busy", ""]
+
+
+def test_adaptive_flow_keeps_persisted_nodes_readable_by_older_workers(store):
+    anchor = connection(store, "team")
+    ready_session(store, anchor, "alpha")
+    adaptive_flow(store, anchor)
+    flow_id = store.assignments()["review"]
+    [stored] = store.rows("SELECT data FROM ai_flow_versions WHERE flow_id=?", (flow_id,))
+    payload = json.loads(stored[0])
+    assert all("routing_profile" not in node for node in payload["nodes"])
+    assert store.flow(flow_id)["nodes"][0]["routing_profile"] == "deep"
+
+
 @pytest.mark.parametrize("same_connection", [True, False])
 async def test_another_account_keeps_the_requested_model(store, monkeypatch, same_connection):
     anchor = connection(store, "Primary")

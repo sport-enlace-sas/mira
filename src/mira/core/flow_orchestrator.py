@@ -14,6 +14,7 @@ from mira.models import FileDiff, HunkInfo, ReviewChunk
 active_review_group: ContextVar[tuple[str, int] | None] = ContextVar(
     "active_review_group", default=None
 )
+review_needs_deep_model: ContextVar[bool] = ContextVar("review_needs_deep_model", default=False)
 _DOMAINS = (
     (
         "payments",
@@ -80,6 +81,15 @@ def domain_for_path(path: str) -> str:
             if position < len(parts) - 1 and parts[position] not in _LAYER_NAMES:
                 return parts[position]
     return "shared"
+
+
+def needs_deep_model(files: list[FileDiff]) -> bool:
+    return any(
+        domain_for_path(file.path)
+        in {"authorization", "database", "identity", "infrastructure", "payments"}
+        or {"migration", "migrations"}.intersection(PurePosixPath(file.path.casefold()).parts)
+        for file in files
+    )
 
 
 # Behavioral boundaries take precedence over technical directories (a test, a

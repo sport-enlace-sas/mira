@@ -25,11 +25,12 @@ from mira.ai.account_routing import (
     quota_key as quota_key,
 )
 from mira.ai.audit import AuditWriter
+from mira.ai.catalog import CODEX_CATALOG_TTL
 from mira.ai.credentials import CredentialBroker
 from mira.ai.inference_slots import AccountBusy
 from mira.ai.models import SCENARIOS, FlowInput, FlowNode
 from mira.ai.review_turns import ReviewTurns
-from mira.ai.store import AIStore, CredentialNotFound, new_id
+from mira.ai.store import AIStore, ConflictError, CredentialNotFound, new_id
 from mira.config import LLMConfig, load_config
 from mira.exceptions import LLMError
 from mira.llm.utils import OUTPUT_LANGUAGE
@@ -53,6 +54,10 @@ class _SessionTimeoutError(TimeoutError):
 
 class _RouteUnavailable(Exception):
     """The selected account became ineligible while its request was queued."""
+
+    def __init__(self, cause: str, signal: dict | None = None) -> None:
+        super().__init__(cause)
+        self.signal = signal or {}
 
 
 def configure(store: AIStore) -> AIRuntime:
@@ -224,7 +229,10 @@ class AIRuntime:
         if not flow_id:
             return {}
         flow = self.store.flow(flow_id)
-        return self.account_capacities([FlowNode.model_validate(n) for n in flow["nodes"]])
+        return self.account_capacities(
+            [FlowNode.model_validate(n) for n in flow["nodes"]],
+            adaptive=flow.get("routing") == "adaptive",
+        )
 
     def account_capacities(
         self,
@@ -232,16 +240,26 @@ class AIRuntime:
         *,
         free_only: bool = False,
         flow_connections: set[str] | None = None,
+        adaptive: bool = False,
     ) -> dict[str, int]:
         connections = flow_connections or {node.connection_id for node in nodes}
         capacities = {}
         for node in nodes:
             connection = self.store.connection(node.connection_id)
-            for route in self.account_router.candidates(node, connection, connections):
+            for route in self.account_router.candidates(
+                node, connection, connections, adaptive=adaptive
+            ):
                 if (
                     route.connection["enabled"]
                     and route.credential.get("status") == "ready"
                     and not route.credential.get("paused")
+                    and not route.blocked_reason
+                    and (
+                        not adaptive
+                        or not self.account_router.session_expiring(
+                            route.credential, node, time.time()
+                        )
+                    )
                     and route.reason != "account_unavailable"
                     and (
                         route.signal
@@ -314,6 +332,7 @@ class AIRuntime:
         for flow in snapshot.values():
             available = False
             nodes = [FlowNode.model_validate(raw) for raw in flow["nodes"]]
+            adaptive = flow.get("routing") == "adaptive"
             connections = {node.connection_id for node in nodes}
             for node in nodes:
                 connection = self.store.connection(node.connection_id)
@@ -323,7 +342,9 @@ class AIRuntime:
                     self.store.state(
                         f"access:{r.credential_id}:{node.model}:{node.reasoning_effort}", {}
                     ).get("status")
-                    for r in self.account_router.candidates(node, connection, connections)
+                    for r in self.account_router.candidates(
+                        node, connection, connections, adaptive=adaptive
+                    )
                     if r.credential.get("status") == "ready"
                     and not r.credential.get("paused")
                     and r.reason != "account_unavailable"
@@ -335,6 +356,8 @@ class AIRuntime:
                 available |= "verified" in statuses
             if not available:
                 raise ValueError("Each flow needs at least one model with verified access")
+            if adaptive and not self.account_capacities(nodes, adaptive=True):
+                raise ValueError("Each adaptive flow needs an eligible session before activation")
         self.store._private_dir()
         path = self.store.root / "managed"
         with path.open("w") as handle:
@@ -390,7 +413,11 @@ class FlowProvider:
     @cached_property
     def _capacities(self) -> dict[str, int]:
         flow = self.snapshot.get(self.scenario)
-        return self.runtime.account_capacities(self._nodes(flow)) if flow else {}
+        if not flow:
+            return {}
+        return self.runtime.account_capacities(
+            self._nodes(flow), adaptive=flow.get("routing") == "adaptive"
+        )
 
     @property
     def batch_capacity(self) -> int:
@@ -404,6 +431,36 @@ class FlowProvider:
         return FlowInput.model_validate(
             {key: value for key, value in flow.items() if key in {"name", "nodes", "edges"}}
         ).ordered_nodes()
+
+    def _routing_profile(self, request_size: int, review_group: tuple[str, int] | None) -> str:
+        from mira.core.flow_orchestrator import review_needs_deep_model
+
+        if self.scenario in {"security", "fix_verification"}:
+            return "deep"
+        if self.scenario == "review":
+            domain = review_group[0].casefold() if review_group else ""
+            if (
+                request_size >= 24_000
+                or review_needs_deep_model.get()
+                or domain
+                in {
+                    "authorization",
+                    "database",
+                    "identity",
+                    "infrastructure",
+                    "payments",
+                }
+            ):
+                return "deep"
+        return "routine"
+
+    def _record_model_attempt(self, provider: str, model: str, preferred: tuple[str, str]) -> None:
+        fallback = (provider, model) != preferred
+        self.last_provider = "fallback" if fallback else "primary"
+        self.shared["fallback"] |= fallback
+        for key, value in (("models", model), ("providers", provider)):
+            if value not in self.shared[key]:
+                self.shared[key].append(value)
 
     def for_scenario(self, scenario: str) -> FlowProvider:
         return FlowProvider(self.runtime, self.config, scenario, self.snapshot, self.shared)
@@ -441,6 +498,29 @@ class FlowProvider:
                     credential_id,
                 ),
             )
+
+    def _record_provider_limit(
+        self, route: AccountRoute, node: FlowNode, error: Exception, step: dict
+    ) -> None:
+        cursor: BaseException | None = error
+        retry_at, reset_at = time.time() + 30, None
+        account_wide = False
+        visited: set[int] = set()
+        while cursor is not None and id(cursor) not in visited:
+            visited.add(id(cursor))
+            retry_at = getattr(cursor, "retry_at", retry_at)
+            reset_at = getattr(cursor, "reset_at", reset_at)
+            account_wide |= getattr(cursor, "quota_scope", None) == "account" or account_wide_limit(
+                str(cursor)
+            )
+            cursor = cursor.__cause__ or cursor.__context__
+        signal = {"until": reset_at or retry_at, "reset_at": reset_at, "cause": "quota"}
+        self.runtime.account_router.record_quota(
+            route, node.model, signal, account_wide=account_wide
+        )
+        if not route.adaptive or not account_wide:
+            self._record_access(route.credential_id, node, "quota")
+        step.update(retry_at=signal["until"], reset_at=reset_at)
 
     @property
     def attempted_models(self) -> list[str]:
@@ -535,6 +615,7 @@ class FlowProvider:
         *,
         worker: int | None,
         route: AccountRoute,
+        preferred: tuple[str, str],
     ) -> Any:
         config = self.config.model_copy(
             update={
@@ -560,6 +641,14 @@ class FlowProvider:
         capacity = self.runtime.inference_capacity(connection)
         slot = None
         async with AsyncExitStack() as reservation:
+            if (
+                route.adaptive
+                and not route.wait_for_slot
+                and not route.account_key
+                and worker is not None
+                and self.runtime.worker_connection_busy(connection["id"], worker)
+            ):
+                raise AccountBusy
             demand = None
             if (
                 worker is not None
@@ -617,6 +706,7 @@ class FlowProvider:
                                         rank=rank,
                                         phase=self.scenario,
                                         parallel_batches=self.shared.get("review_strategy") == "v4",
+                                        wait=route.wait_for_slot if route.adaptive else True,
                                     )
                                 )
                                 step["session_slot"] = slot
@@ -639,7 +729,11 @@ class FlowProvider:
                                 None if route.account_key else session_remaining
                             ):
                                 # Saved accounts on one connection have independent capacity.
-                                if renewal == 0 and active_id == connection["active_credential"]:
+                                if (
+                                    renewal == 0
+                                    and active_id == connection["active_credential"]
+                                    and not (route.adaptive and route.account_key)
+                                ):
                                     await reservation.enter_async_context(
                                         demand.claim(worker)
                                         if demand is not None and worker is not None
@@ -652,19 +746,38 @@ class FlowProvider:
                                     if capacity == 2 and slot and not renewal
                                     else {}
                                 )
-                                provider = await session.enter_async_context(
-                                    self.runtime.broker.provider(
-                                        connection, config, active_id, **options
-                                    )
+                                nonblocking = (
+                                    route.adaptive and not route.wait_for_slot and renewal == 0
                                 )
-                                if route.account_key:
+                                if nonblocking:
+                                    options["wait"] = False
+                                try:
+                                    provider = await session.enter_async_context(
+                                        self.runtime.broker.provider(
+                                            connection, config, active_id, **options
+                                        )
+                                    )
+                                except ConflictError as error:
+                                    if nonblocking:
+                                        raise AccountBusy from error
+                                    raise
+                                if route.account_key or route.adaptive:
                                     # The credential lease is held. Recheck administrative
                                     # changes and rate-limit signals learned while waiting.
                                     unavailable = await asyncio.to_thread(
                                         self.runtime.account_router.unavailable, route, node
                                     )
                                     if unavailable:
-                                        raise _RouteUnavailable(unavailable)
+                                        signal = (
+                                            await asyncio.to_thread(
+                                                self.runtime.account_router.cooldown,
+                                                route,
+                                                node.model,
+                                            )
+                                            if unavailable == "quota"
+                                            else None
+                                        )
+                                        raise _RouteUnavailable(unavailable, signal)
                                 shared_revision = getattr(provider, "shared_revision", None)
                                 step["session_mode"] = (
                                     "shared" if shared_revision is not None else "exclusive"
@@ -682,6 +795,10 @@ class FlowProvider:
 
                         step["session_acquired_at"] = time.time()
                         step["phase"] = "requesting"
+                        if route.adaptive:
+                            self._record_model_attempt(
+                                connection["provider"], node.model, preferred
+                            )
                         self._publish_run(run)
                         inference_started = time.monotonic()
                         try:
@@ -689,6 +806,10 @@ class FlowProvider:
                                 raise TimeoutError()
                             async with asyncio.timeout(inference_remaining):
                                 result = await getattr(provider, method)(messages, **kwargs)
+                        except Exception as error:
+                            if route.adaptive and classify(error)[0] == "quota":
+                                self._record_provider_limit(route, node, error, step)
+                            raise
                         finally:
                             inference_remaining -= time.monotonic() - inference_started
                             step["inference_finished_at"] = time.time()
@@ -751,17 +872,30 @@ class FlowProvider:
         if self.shared.get("feedback_ids"):
             run["feedback_ids"] = list(self.shared["feedback_ids"])
         self.last_run_id = run["id"]
-        self._publish_run(run)
         request_size = self.count_tokens(
             OUTPUT_LANGUAGE
             + json.dumps(messages, ensure_ascii=False)
             + json.dumps(kwargs.get("tools", []))
         )
         worker = self.shared.get("worker") if mode == "real" else None
+        profiled = credential_id is None and flow.get("routing") == "adaptive"
+        adaptive = mode == "real" and profiled
+        profile = self._routing_profile(request_size, review_group) if profiled else None
+        if profile:
+            run["routing_profile"] = profile
         node_order = list(enumerate(nodes))
+        if profile:
+            node_order.sort(
+                key=lambda entry: (
+                    entry[1].routing_profile not in {profile, "any"},
+                    entry[1].routing_profile != profile,
+                )
+            )
+        self._publish_run(run)
+        primary = node_order[0][1]
         preferred = (
-            self.runtime.store.connection(nodes[0].connection_id)["provider"],
-            nodes[0].model,
+            self.runtime.store.connection(primary.connection_id)["provider"],
+            primary.model,
         )
         failed_accounts: dict[tuple, str] = {}
         compact_walkthrough = bool(
@@ -773,6 +907,7 @@ class FlowProvider:
             managed=mode == "real",
             flow_connections={node.connection_id for node in nodes},
             compact_walkthrough=compact_walkthrough,
+            adaptive=adaptive,
         )
         timed_out_sessions: set[str] = set()
         strategy = self.shared.get("review_strategy") or self.shared.get("live_trial")
@@ -784,15 +919,16 @@ class FlowProvider:
                 info: dict = next(
                     (m for m in catalog.get("models", []) if m["id"] == node.model), {}
                 )
+                if adaptive and time.time() - (catalog.get("checked_at") or 0) >= CODEX_CATALOG_TTL:
+                    info = {}
                 configured_effort = node.reasoning_effort
                 node = (
                     node.model_copy(update={"reasoning_effort": route.selected_effort})
                     if route.selected_effort
                     else effective_node(node, connection["provider"], compact_walkthrough, info)
                 )
-                incompatible = ""
+                incompatible = route.blocked_reason
                 account_attempt = (
-                    route.account_key,
                     connection["provider"],
                     node.model,
                     node.reasoning_effort,
@@ -800,10 +936,10 @@ class FlowProvider:
                     node.retries,
                     node.context_window,
                 )
-                if route.account_key and failed_accounts.get(account_attempt) not in {
-                    None,
-                    node.id,
-                }:
+                if route.account_key and any(
+                    failed_accounts.get((identity, *account_attempt)) not in {None, node.id}
+                    for identity in route.identities
+                ):
                     incompatible = "account_already_attempted"
                 if connection["provider"] == "codex-cli" and (
                     method == "review" or kwargs.get("force_tool") == "submit_review"
@@ -845,6 +981,11 @@ class FlowProvider:
                         "connection_id": connection["id"],
                         "selection_reason": route.reason,
                         "selection_detail": route.detail or route.reason,
+                        **(
+                            {"routing_profile": profile, "model_profile": node.routing_profile}
+                            if profile
+                            else {}
+                        ),
                         "credential_id": active_id,
                         "credential_revision": metadata.get("revision", 0),
                         "connection_name": connection["name"],
@@ -897,6 +1038,20 @@ class FlowProvider:
                             action="Reconnect the account or rotate the credential",
                         )
                         break
+                    if adaptive and self.runtime.account_router.session_expiring(
+                        metadata, node, time.time()
+                    ):
+                        renewable = metadata.get("renewable")
+                        step.update(
+                            result="skipped",
+                            phase="finished",
+                            cause="session_expiring" if renewable else "auth",
+                            selection_detail="session_expiring",
+                            action="Wait for native renewal"
+                            if renewable
+                            else "Reconnect the account",
+                        )
+                        break
                     cooldown = (
                         route.signal
                         if route.account_key
@@ -907,12 +1062,18 @@ class FlowProvider:
                             result="skipped",
                             cause="quota",
                             action="Wait for the quota to reset",
+                            **(
+                                {"selection_detail": "quota_reserve"}
+                                if cooldown.get("cause") == "quota_reserve"
+                                else {}
+                            ),
                             retry_at=cooldown["until"],
                             reset_at=cooldown.get("reset_at"),
                         )
                         break
                     if (
                         worker is not None
+                        and not adaptive
                         and not route.account_key
                         and position < len(nodes)
                         and self.runtime.worker_connection_busy(node.connection_id, worker)
@@ -932,15 +1093,8 @@ class FlowProvider:
                         # timeout, including the wait for its connection.
                         node_order.append((index, node))
                         break
-                    model_changed = (connection["provider"], node.model) != preferred
-                    self.last_provider = "fallback" if model_changed else "primary"
-                    self.shared["fallback"] |= model_changed
-                    for key, value in (
-                        ("models", node.model),
-                        ("providers", connection["provider"]),
-                    ):
-                        if value not in self.shared[key]:
-                            self.shared[key].append(value)
+                    if not adaptive:
+                        self._record_model_attempt(connection["provider"], node.model, preferred)
                     try:
                         if mode == "simulation":
                             fault = (faults or {}).get(node.id, "success")
@@ -970,6 +1124,7 @@ class FlowProvider:
                                 run,
                                 worker=worker,
                                 route=route,
+                                preferred=preferred,
                             )
                             if step.get("session_mode") != "shared":
                                 await self.runtime.broker.health(active_id, "ready")
@@ -999,6 +1154,13 @@ class FlowProvider:
                             cause=cause,
                             action="Try another eligible account",
                         )
+                        if isinstance(error, _RouteUnavailable) and error.signal:
+                            step.update(
+                                retry_at=error.signal.get("until"),
+                                reset_at=error.signal.get("reset_at"),
+                            )
+                            if error.signal.get("cause") == "quota_reserve":
+                                step["selection_detail"] = "quota_reserve"
                         break
                     except AccountBusy:
                         route.busy = True
@@ -1017,36 +1179,16 @@ class FlowProvider:
                             and route.account_key
                             and step.get("session_acquired_at")
                         ):
-                            failed_accounts[account_attempt] = node.id
+                            for identity in route.identities:
+                                failed_accounts[(identity, *account_attempt)] = node.id
                         step.update(result="failed", phase="finished", cause=cause, action=action)
                         if mode == "real":
                             if cause == "auth":
                                 await self.runtime.broker.health(active_id, "auth_blocked")
-                            elif cause == "access" and route.account_key:
+                            elif cause == "access" and (route.account_key or adaptive):
                                 self._record_access(active_id, node, "denied")
-                            elif cause == "quota":
-                                self._record_access(active_id, node, "quota")
-                                cursor: BaseException | None = error
-                                retry_at, reset_at = time.time() + 30, None
-                                account_wide = False
-                                visited: set[int] = set()
-                                while cursor is not None and id(cursor) not in visited:
-                                    visited.add(id(cursor))
-                                    retry_at = getattr(cursor, "retry_at", retry_at)
-                                    reset_at = getattr(cursor, "reset_at", reset_at)
-                                    account_wide |= getattr(
-                                        cursor, "quota_scope", None
-                                    ) == "account" or account_wide_limit(str(cursor))
-                                    cursor = cursor.__cause__ or cursor.__context__
-                                signal = {
-                                    "until": reset_at or retry_at,
-                                    "reset_at": reset_at,
-                                    "cause": "quota",
-                                }
-                                step.update(retry_at=signal["until"], reset_at=reset_at)
-                                self.runtime.account_router.record_quota(
-                                    route, node.model, signal, account_wide=account_wide
-                                )
+                            elif cause == "quota" and "retry_at" not in step:
+                                self._record_provider_limit(route, node, error, step)
                         if strategy in {"v3", "v4"} and cause == "session_timeout":
                             timed_out_sessions.add(active_id)
                             break

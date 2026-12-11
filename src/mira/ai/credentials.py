@@ -298,6 +298,7 @@ class CredentialBroker:
         credential_id: str | None = None,
         *,
         parallel_slot: int | None = None,
+        wait: bool = True,
     ) -> AsyncIterator[Any]:
         credential_id = credential_id or connection["active_credential"]
         if not credential_id:
@@ -306,8 +307,10 @@ class CredentialBroker:
             # The numbered lease bounds the pool across processes. The shared
             # lease excludes catalog writes, rotation and native token refresh.
             async with (
-                self.store.session_lock(f"codex-inference:{credential_id}:{parallel_slot}"),
-                self.store.session_lock(credential_id, shared=True),
+                self.store.session_lock(
+                    f"codex-inference:{credential_id}:{parallel_slot}", wait=wait
+                ),
+                self.store.session_lock(credential_id, shared=True, wait=wait),
             ):
                 metadata = self.store.credential_metadata(credential_id)
                 if metadata["connection_id"] != connection["id"]:
@@ -328,7 +331,7 @@ class CredentialBroker:
                     yield readonly
                     return
             # Unknown/near expiry: release both leases before requesting exclusive access.
-        async with self.store.session_lock(credential_id):
+        async with self.store.session_lock(credential_id, wait=wait):
             metadata = self.store.credential_metadata(credential_id)
             if metadata["connection_id"] != connection["id"]:
                 raise ValueError("This credential does not belong to this connection")

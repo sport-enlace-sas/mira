@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterable
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import chain
 from pathlib import Path
 
 from mira.ai.catalog import codex_app_server
@@ -22,6 +23,7 @@ from mira.config import LLMConfig
 WEEK_MINUTES = 7 * 24 * 60
 CACHE_SECONDS = 300
 CLIENT_TIMEOUT = 20
+ROUTING_RESERVE_PERCENT = 5
 
 
 @dataclass
@@ -140,7 +142,9 @@ async def _codex_account(auth: dict, persist: Callable[[dict], None] | None) -> 
         auth["tokens"]["refresh_token"] = ""
     with suppress(OSError):  # Keep the identity if the rate-limit read times out.
         async with codex_app_server(auth, persist, timeout=CLIENT_TIMEOUT) as request:
-            account = (await request("account/read", {"refreshToken": False})).get("account") or {}
+            account = (await request("account/read", {"refreshToken": persist is not None})).get(
+                "account"
+            ) or {}
             if account.get("type") != "chatgpt":
                 return result
             result.email = _email(account.get("email"))
@@ -286,20 +290,30 @@ def _stored_windows(snapshot: dict) -> list[dict]:
     return normalized
 
 
-def effective_capacity(snapshots: Iterable[dict], model: str, now: float) -> dict:
+def effective_capacity(
+    snapshots: Iterable[dict], model: str, now: float, *, reserve_percent: int = 0
+) -> dict:
     """Use the latest fresh observation of each applicable provider window."""
     model_name = model.casefold()
     model_parts = re.split(r"[-./:\[\]]+", model_name)
     latest = {}
-    for report in snapshots:
-        if (
-            not isinstance(report, dict)
-            or report.get("stale")
-            or report.get("status") not in {"ready", "partial"}
-        ):
+    for report in chain.from_iterable(
+        (snapshot, *snapshot.get("retained_limits", []))
+        if reserve_percent and isinstance(snapshot, dict)
+        else (snapshot,)
+        for snapshot in snapshots
+    ):
+        if not isinstance(report, dict):
             continue
         checked = report.get("checked_at")
-        if not _recent(checked, now, CACHE_SECONDS):
+        known = report.get("status") in {"ready", "partial"} and not report.get("stale")
+        fresh = known and _recent(checked, now, CACHE_SECONDS)
+        if not fresh and (
+            not reserve_percent
+            or type(checked) not in (float, int)
+            or not 0 < checked <= now
+            or not (known or report.get("stale"))
+        ):
             continue
         for window in _stored_windows(report):
             scope = window["scope"].casefold()
@@ -310,18 +324,23 @@ def effective_capacity(snapshots: Iterable[dict], model: str, now: float) -> dic
             key = scope, window["window_minutes"]
             rank = checked, window["used_percent"], window["resets_at"] or 0
             if key not in latest or rank > latest[key][0]:
-                latest[key] = rank, window
+                latest[key] = rank, window, fresh
     applicable = [
         (rank[0], window)
-        for rank, window in latest.values()
+        for rank, window, fresh in latest.values()
         if window["resets_at"] is None or window["resets_at"] > now
+        if fresh or (window["resets_at"] and window["remaining_percent"] <= reserve_percent)
     ]
     limiting = min(
         (window for _, window in applicable),
         key=lambda w: (100 - w["used_percent"], -(w["resets_at"] or 0)),
         default={},
     )
-    exhausted = [(checked, w["resets_at"]) for checked, w in applicable if w["used_percent"] == 100]
+    exhausted = [
+        (checked, w["resets_at"])
+        for checked, w in applicable
+        if w["used_percent"] >= 100 - reserve_percent
+    ]
     blocked_until = max(
         (reset or checked + CACHE_SECONDS for checked, reset in exhausted), default=None
     )
@@ -330,7 +349,9 @@ def effective_capacity(snapshots: Iterable[dict], model: str, now: float) -> dic
     reset_known = all(reset is not None for _, reset in exhausted)
     return {
         "remaining_percent": limiting.get("remaining_percent"),
-        "resets_at": limiting.get("resets_at") if reset_known else None,
+        "resets_at": (blocked_until if exhausted else limiting.get("resets_at"))
+        if reset_known
+        else None,
         "blocked_until": blocked_until,
     }
 
@@ -343,6 +364,36 @@ def _weekly_from(windows: list[dict]) -> dict | None:
                 "resets_at": window["resets_at"],
             }
     return None
+
+
+def _retain_missing_limits(current: dict, previous: dict) -> list[dict]:
+    """A partial response cannot clear a previously reported active limit."""
+
+    def key(window: dict) -> tuple[str, int | None]:
+        return window["scope"].casefold(), window["window_minutes"]
+
+    reported = {key(window) for window in _stored_windows(current)}
+    retained = {}
+    now = current["checked_at"]
+    for source in [*previous.get("retained_limits", []), previous]:
+        checked = source.get("checked_at")
+        if type(checked) not in (int, float) or not 0 < checked <= now:
+            continue
+        for window in _stored_windows(source):
+            scope = key(window)
+            if (
+                scope not in reported
+                and (window["resets_at"] or 0) > now
+                and window["remaining_percent"] <= ROUTING_RESERVE_PERCENT
+                and checked >= retained.get(scope, {}).get("checked_at", 0)
+            ):
+                retained[scope] = {
+                    "status": "ready",
+                    "stale": True,
+                    "checked_at": checked,
+                    "windows": [window],
+                }
+    return list(retained.values())
 
 
 async def _read_account(store: AIStore, provider: str, credential_id: str, readonly: bool) -> dict:
@@ -444,6 +495,8 @@ async def _provider_snapshot(store: AIStore, provider: str, credential: dict) ->
             )
             if result["status"] != "api_key" and same_profile:
                 result["email"] = result["email"] or previous_email
+                if retained := _retain_missing_limits(result, cached):
+                    result["retained_limits"] = retained
                 previous = _stored_windows(cached)
                 if not result["windows"] and previous:
                     result.update(
@@ -477,4 +530,7 @@ async def session_usage(store: AIStore, connection_id: str, credential_id: str) 
     tokens = await asyncio.to_thread(
         store.recorded_tokens, credential_id, now - WEEK_MINUTES * 60, now
     )
-    return {**snapshot, "mira_tokens": tokens}
+    return {
+        **{key: value for key, value in snapshot.items() if key != "retained_limits"},
+        "mira_tokens": tokens,
+    }

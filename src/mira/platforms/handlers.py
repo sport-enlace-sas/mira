@@ -112,7 +112,14 @@ def _coverage_retry_at(result, runs: dict, *, now: float) -> float | None:
         )
         if failures
     }
-    transient = {"quota", "timeout", "session_timeout", "capacity_busy", "provider"}
+    transient = {
+        "quota",
+        "timeout",
+        "session_timeout",
+        "session_expiring",
+        "capacity_busy",
+        "provider",
+    }
     eligible = []
     for run in runs.values():
         if run["scenario"] not in incomplete or run["status"] != "failed":

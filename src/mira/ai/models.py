@@ -61,6 +61,7 @@ class FlowNode(BaseModel):
     retries: int = Field(default=0, ge=0, le=10)
     # Explicit capability budget, also validated against discovered limits.
     context_window: int = Field(default=120000, ge=1024)
+    routing_profile: Literal["any", "routine", "deep"] = "any"
     position: dict[str, float] = Field(default_factory=dict)
 
 
@@ -73,6 +74,7 @@ class FlowEdge(BaseModel):
 class FlowInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=120)
+    routing: Literal["ordered", "adaptive"] = "ordered"
     nodes: list[FlowNode] = Field(min_length=1)
     edges: list[FlowEdge]
     expected_version: int = Field(default=0, ge=0)
@@ -119,6 +121,7 @@ class DiagnosticInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     mode: Literal["simulation", "real"] = "simulation"
     flow_id: str | None = None
+    scenario: str | None = None
     connection_id: str | None = None
     credential_id: str | None = None
     model: str | None = None
@@ -131,6 +134,10 @@ class DiagnosticInput(BaseModel):
 
     @model_validator(mode="after")
     def session_prompt(self) -> DiagnosticInput:
+        if self.scenario is not None and (
+            self.scenario not in SCENARIOS or not self.flow_id or self.action != "flow"
+        ):
+            raise ValueError("Select a published flow and a review stage")
         if self.prompt is not None and (
             not self.prompt.strip()
             or self.action != "model"

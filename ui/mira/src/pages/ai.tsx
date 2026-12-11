@@ -70,6 +70,8 @@ const selectionDetails = new Map([
   ["preferred_account_busy", "Preferred account busy"],
   ["model_access", "Model access took priority"],
   ["available_capacity", "Available capacity"],
+  ["quota_reserve", "Quota reserved for recovery"],
+  ["session_expiring", "Session near expiration"],
 ])
 const phaseNames: Record<string, string> = {
   waiting_for_session: "Waiting for the account to become available",
@@ -112,6 +114,7 @@ export function RunTrace({ run }: { run: Run }) {
             ? "Simulation · no provider requests"
             : "Live test · uses provider quota"}{" "}
           · {date(run.created_at)}
+          {run.routing_profile && ` · ${run.routing_profile === "deep" ? "Deep review" : "Routine"} routing`}
         </p>
       </CardHeader>
       <CardContent className="space-y-4 pt-5">
@@ -1064,6 +1067,7 @@ export function AIPage() {
   const [showConnectionForm, setShowConnectionForm] = useState(false)
   const [firstConnection, setFirstConnection] = useState("")
   const [mode, setMode] = useState<"simulation" | "real">("simulation")
+  const [testScenario, setTestScenario] = useState("review")
   const [faults, setFaults] = useState<Record<string, string>>({})
   const [connectionName, setConnectionName] = useState("")
   const [provider, setProvider] = useState("claude-cli")
@@ -1170,6 +1174,7 @@ export function AIPage() {
     guardDraft(() => {
       setSection(next)
       setFlowDirty(false)
+      if (next === "diagnostics" && flow) void action(() => chooseFlow(flow.id))
       if (next === "flows" && !flow && flows.length) {
         void action(() => chooseFlow(assignments.review || flows[0].id))
       }
@@ -1623,6 +1628,14 @@ export function AIPage() {
                   </option>
                 ))}
               </select>
+              {flow?.routing === "adaptive" && (
+                <select aria-label="Review stage to test" className={selectClass} value={testScenario}
+                  onChange={(event) => setTestScenario(event.target.value)}>
+                  {Object.entries(scenarioNames).filter(([name]) => name !== "diagnostic").map(([name, label]) => (
+                    <option key={name} value={name}>{label}</option>
+                  ))}
+                </select>
+              )}
               <select
                 aria-label="Test mode"
                 className={selectClass}
@@ -1674,7 +1687,8 @@ export function AIPage() {
                 }
                 onClick={() =>
                   void action(() =>
-                    perform({ mode, flow_id: flow!.id, action: "flow", faults })
+                    perform({ mode, flow_id: flow!.id, action: "flow", faults,
+                      scenario: flow?.routing === "adaptive" ? testScenario : undefined })
                   )
                 }
               >

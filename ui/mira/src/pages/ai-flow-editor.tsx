@@ -145,6 +145,15 @@ function StepSettings({
               {permittedEfforts.map((effort) => <option key={effort} value={effort}>{effortNames[effort]}</option>)}
             </select>
           </div>
+          <div className="space-y-1">
+            <label htmlFor={id + "-profile"} className="text-sm font-medium">Adaptive profile</label>
+            <select id={id + "-profile"} className={selectClass} value={step.routing_profile ?? "any"}
+              onChange={(event) => onChange({ routing_profile: event.target.value as FlowNode["routing_profile"] })}>
+              <option value="any">Any request</option>
+              <option value="routine">Routine preferred</option>
+              <option value="deep">Deep review preferred</option>
+            </select>
+          </div>
           {([
             ["timeout", "Timeout (s)", 1, 7200],
             ["retries", "Retries", 0, 10],
@@ -180,12 +189,13 @@ export function FlowEditor({
 }) {
   const [baseline] = useState(() => flow.nodes.length ? orderedSteps(flow) : [defaultStep(connections, 0, now)])
   const [name, setName] = useState(flow.name)
+  const [routing, setRouting] = useState(flow.routing ?? "ordered")
   const [steps, setSteps] = useState(baseline)
   const [expanded, setExpanded] = useState(baseline[0]?.id ?? "")
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
   const addButton = useRef<HTMLButtonElement>(null)
-  const dirty = name !== flow.name || JSON.stringify(steps) !== JSON.stringify(baseline)
+  const dirty = name !== flow.name || routing !== (flow.routing ?? "ordered") || JSON.stringify(steps) !== JSON.stringify(baseline)
   const canEdit = editable && !saving
   const incomplete = steps.some((step) => !step.connection_id || !step.model.trim() || !step.name.trim())
 
@@ -214,6 +224,7 @@ export function FlowEditor({
       await save({
         ...flow,
         name: name.trim(),
+        routing,
         nodes: steps.map((step) => ({ ...step, name: step.name.trim(), model: step.model.trim() })),
         edges: steps.slice(1).map((step, index) => ({ source: steps[index].id, target: step.id })),
       })
@@ -230,7 +241,7 @@ export function FlowEditor({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
           <h3 className="flex items-center gap-2 text-base font-semibold"><GitBranch aria-hidden="true" className="size-4 text-sky-700 dark:text-sky-300" />Execution order</h3>
-          <p className="mt-1 text-sm text-muted-foreground">MIRA starts with the primary model and tries the next fallback when needed.</p>
+          <p className="mt-1 text-sm text-muted-foreground">{routing === "adaptive" ? "MIRA checks model fit, session health and availability before choosing from this flow." : "MIRA starts with the primary model and tries the next fallback when needed."}</p>
         </div>
         <div className="flex flex-wrap gap-2">
           <Badge variant="outline">{flow.version ? "Version " + flow.version : "New flow"}</Badge>
@@ -242,10 +253,18 @@ export function FlowEditor({
         <Input id="ai-flow-name" className="h-9" value={name} maxLength={120} required disabled={!canEdit}
           placeholder="PR review…" onChange={(event) => setName(event.target.value)} />
       </div>
+      <div className="max-w-lg space-y-1">
+        <label htmlFor="ai-flow-routing" className="text-sm font-medium">Model selection</label>
+        <select id="ai-flow-routing" className={selectClass} value={routing} disabled={!canEdit}
+          onChange={(event) => setRouting(event.target.value as "ordered" | "adaptive")}>
+          <option value="ordered">Configured order</option>
+          <option value="adaptive">Adaptive by request and session</option>
+        </select>
+      </div>
       <ol className="min-w-0 space-y-2" aria-label="Models in execution order">
         {steps.map((step, index) => {
           const connection = connections.find((item) => item.id === step.connection_id)
-          const label = index === 0 ? "Primary" : "Fallback " + index
+          const label = routing === "adaptive" ? ({ any: "Any request", routine: "Routine", deep: "Deep review" })[step.routing_profile ?? "any"] : index === 0 ? "Primary" : "Fallback " + index
           return (
             <li key={step.id} className="min-w-0">
               <Collapsible open={expanded === step.id} onOpenChange={(open) => setExpanded(open ? step.id : "")}

@@ -43,6 +43,7 @@ ISSUE_LABELS = {
     "provider": "Provider error",
     "quota": "Quota unavailable",
     "reasoning_incompatible": "Reasoning level unsupported",
+    "session_expiring": "Session needs renewal",
     "session_timeout": "Connection wait timed out",
     "timeout": "Model response timed out",
     "tools_incompatible": "Tool use unsupported",
