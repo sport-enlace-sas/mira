@@ -31,22 +31,32 @@ def _codex_catalog_due(catalog: dict, version: str, now: float) -> bool:
 
 
 async def refresh_due_codex_catalogs(store: AIStore) -> None:
-    """Refresh active Codex connections without waiting behind a review."""
+    """Refresh eligible Codex accounts without waiting behind a review."""
     version = os.environ.get("MIRA_CODEX_CLI_VERSION", "")
     for connection in store.connections():
-        credential_id = connection["active_credential"]
-        if connection["provider"] != "codex-cli" or not connection["enabled"] or not credential_id:
-            continue
-        cached = store.state(f"catalog:{credential_id}", {})
-        if not _codex_catalog_due(cached, version, time.time()):
-            continue
-        try:
-            await discover(store, connection["id"], credential_id, automatic=True)
-        except ConflictError:
-            continue
-        except ValueError as error:
-            # A session can be removed, rotated, or temporarily inaccessible.
-            logger.warning("Automatic Codex catalog refresh skipped: %s", type(error).__name__)
+        for credential_id in _catalog_accounts(store, connection):
+            cached = store.state(f"catalog:{credential_id}", {})
+            if not _codex_catalog_due(cached, version, time.time()):
+                continue
+            try:
+                await discover(store, connection["id"], credential_id, automatic=True)
+            except ConflictError:
+                continue
+            except ValueError as error:
+                # A session can be removed, rotated, or temporarily inaccessible.
+                logger.warning("Automatic Codex catalog refresh skipped: %s", type(error).__name__)
+
+
+def _catalog_accounts(store: AIStore, connection: dict) -> list[str]:
+    active = connection["active_credential"]
+    if connection["provider"] != "codex-cli" or not connection["enabled"] or not active:
+        return []
+    mode = store.credential_auth_mode(active)
+    return [
+        entry["id"]
+        for entry in store.routing_credentials(connection["id"])
+        if entry["id"] == active or (mode == "session" and entry["auth_mode"] == mode)
+    ]
 
 
 async def maintain_codex_catalogs(store: AIStore) -> None:
@@ -286,15 +296,10 @@ async def discover(
         version = os.environ.get("MIRA_CODEX_CLI_VERSION", "")
         if automatic:
             # Recheck inside the lock in case another process refreshed or rotated it.
-            connection, active = _catalog_connection(store, connection_id, None)
-            if (
-                active != credential_id
-                or connection["provider"] != "codex-cli"
-                or not connection["enabled"]
-                or not _codex_catalog_due(cached, version, time.time())
+            connection = store.connection(connection_id)
+            if credential_id not in _catalog_accounts(store, connection) or not _codex_catalog_due(
+                cached, version, time.time()
             ):
-                return cached
-            if store.credential_metadata(credential_id).get("status") != "ready":
                 return cached
         secret, revision = vault.read(credential_id)
         provider = connection["provider"]

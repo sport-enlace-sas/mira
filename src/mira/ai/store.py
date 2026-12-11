@@ -13,13 +13,14 @@ import fcntl
 import hashlib
 import hmac
 import json
+import math
 import os
 import sqlite3
 import stat
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,16 @@ CREATE INDEX IF NOT EXISTS ai_credentials_connection ON ai_credentials(connectio
 CREATE TABLE IF NOT EXISTS ai_session_aliases (
  fingerprint TEXT PRIMARY KEY, credential_id TEXT NOT NULL REFERENCES ai_credentials(id)
 );
+CREATE TABLE IF NOT EXISTS ai_credential_routing (
+ credential_id TEXT PRIMARY KEY REFERENCES ai_credentials(id) ON DELETE CASCADE,
+ auth_mode TEXT NOT NULL, account_key TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ai_credential_account ON ai_credential_routing(account_key);
+CREATE TABLE IF NOT EXISTS ai_account_profiles (
+ profile_key TEXT PRIMARY KEY, account_key TEXT NOT NULL, member_key TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS ai_account_aliases (alias_key TEXT PRIMARY KEY, account_key TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS ai_account_canonical ON ai_account_aliases(account_key);
 CREATE TABLE IF NOT EXISTS ai_flows (
  id TEXT PRIMARY KEY, name TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0
 );
@@ -82,11 +93,26 @@ class ConflictError(ValueError):
     """A concurrent update superseded the version supplied by the caller."""
 
 
+class CredentialNotFound(ValueError):
+    """The credential was removed before this operation could use it."""
+
+
 _CHECKPOINT_TTL_SECONDS = 7 * 24 * 60 * 60
 
 
 def new_id() -> str:
     return uuid.uuid4().hex
+
+
+def _token_claims(token: object) -> dict:
+    if not isinstance(token, str):
+        return {}
+    try:
+        payload = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    except (ValueError, IndexError, UnicodeError):
+        return {}
+    return claims if isinstance(claims, dict) else {}
 
 
 def reported_expiry(secret: dict) -> float | None:
@@ -97,10 +123,7 @@ def reported_expiry(secret: dict) -> float | None:
         return float(expires) / 1000
     token = auth.get("tokens", {}).get("access_token", "")
     try:
-        payload = token.split(".")[1]
-        expires = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4))).get(
-            "exp"
-        )
+        expires = _token_claims(token).get("exp")
         return float(expires) if expires else None
     except (ValueError, IndexError, TypeError, AttributeError):
         return None
@@ -195,6 +218,23 @@ class AIStore(FindingThreadOutbox):
             (key, json.dumps(value)),
         )
 
+    def record_quota(self, keys: Iterable[str], signal: dict) -> None:
+        """Merge concurrent provider cooldowns without shortening a known limit."""
+        until = signal.get("until")
+        if type(until) not in (int, float) or not math.isfinite(until) or until <= 0:
+            return
+        if self.db._backend == "sqlite":
+            existing = "CASE WHEN json_type(ai_state.data,'$.until') IN ('integer','real') THEN json_extract(ai_state.data,'$.until') ELSE 0 END"
+        else:
+            existing = "CASE WHEN jsonb_typeof(ai_state.data::jsonb->'until')='number' THEN (ai_state.data::jsonb->>'until')::numeric ELSE 0 END"
+        statement = self.sql(
+            "INSERT INTO ai_state VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data "
+            f"WHERE ({existing}) < ?"
+        )
+        encoded = json.dumps(signal)
+        with self.transaction(write=True) as cur:
+            cur.executemany(statement, [(key, encoded, until) for key in sorted(set(keys))])
+
     def permissions(self, user: Any) -> list[str]:
         if user.is_admin:
             return list(PERMISSIONS)
@@ -285,6 +325,16 @@ class AIStore(FindingThreadOutbox):
     def delete_credential(self, connection_id: str, credential_id: str, actor: int) -> None:
         with self.transaction(write=True) as cur:
             _, active = self._lock_connection(cur, connection_id)
+            if self.db._backend != "sqlite":
+                cur.execute("SELECT pg_advisory_xact_lock(784122311, 83)")
+            cur.execute(
+                self.sql(
+                    "SELECT COALESCE(a.account_key,i.account_key) FROM ai_credential_routing i "
+                    "LEFT JOIN ai_account_aliases a ON a.alias_key=i.account_key WHERE i.credential_id=?"
+                ),
+                (credential_id,),
+            )
+            group = cur.fetchone()
             cur.execute(
                 self.sql("SELECT id FROM ai_credentials WHERE id=? AND connection_id=?"),
                 (credential_id, connection_id),
@@ -310,10 +360,33 @@ class AIStore(FindingThreadOutbox):
                 ),
             )
             cur.execute(self.sql("DELETE FROM ai_credentials WHERE id=?"), (credential_id,))
+            if group:
+                self._clean_unused_account(cur, group[0])
             cur.execute(
                 self.sql("INSERT INTO ai_audit VALUES(?,?,?,?,?)"),
                 (new_id(), time.time(), actor, "credential.deleted", credential_id),
             )
+
+    def _clean_unused_account(self, cur: Any, key: str) -> None:
+        cur.execute(
+            self.sql(
+                "SELECT 1 FROM ai_credential_routing i LEFT JOIN ai_account_aliases a ON a.alias_key=i.account_key "
+                "WHERE COALESCE(a.account_key,i.account_key)=? LIMIT 1"
+            ),
+            (key,),
+        )
+        if cur.fetchone():
+            return
+        cur.execute(
+            self.sql("SELECT alias_key FROM ai_account_aliases WHERE account_key=?"), (key,)
+        )
+        aliases = [key, *(row[0] for row in cur.fetchall())]
+        cur.executemany(
+            self.sql("DELETE FROM ai_state WHERE id LIKE ?"),
+            [(f"account-quota:{alias}:%",) for alias in aliases],
+        )
+        cur.execute(self.sql("DELETE FROM ai_account_profiles WHERE account_key=?"), (key,))
+        cur.execute(self.sql("DELETE FROM ai_account_aliases WHERE account_key=?"), (key,))
 
     def delete_connection(self, connection_id: str, actor: int) -> None:
         with self.transaction(write=True) as cur:
@@ -348,12 +421,121 @@ class AIStore(FindingThreadOutbox):
             "SELECT connection_id,revision,data FROM ai_credentials WHERE id=?", (credential_id,)
         )
         if not rows:
-            raise ValueError("Credential not found")
+            raise CredentialNotFound("Credential not found")
         return {
             "id": credential_id,
             "connection_id": rows[0][0],
             "revision": rows[0][1],
             **json.loads(rows[0][2]),
+        }
+
+    def _routing_info(self, credential_id: str) -> tuple[str, str, list[str]]:
+        statement = (
+            "SELECT i.auth_mode,COALESCE(a.account_key,i.account_key),p.alias_key FROM ai_credential_routing i "
+            "LEFT JOIN ai_account_aliases a ON a.alias_key=i.account_key "
+            "LEFT JOIN ai_account_aliases p ON p.account_key=COALESCE(a.account_key,i.account_key) "
+            "WHERE i.credential_id=?"
+        )
+        rows = self.rows(statement, (credential_id,))
+        if not rows:
+            # Earlier vault records lack a routing projection. Extract it once.
+            Vault(self).backfill_routing(credential_id)
+            rows = self.rows(statement, (credential_id,))
+        if not rows:
+            return "unknown", credential_id, [credential_id]
+        mode, key, _ = rows[0]
+        return mode, key, sorted({key, *(alias for _, _, alias in rows if alias)})
+
+    def credential_auth_mode(self, credential_id: str) -> str:
+        return self._routing_info(credential_id)[0]
+
+    def routing_credentials(self, connection_id: str) -> list[dict]:
+        return self.routing_credentials_for([connection_id])[connection_id]
+
+    def routing_credentials_for(self, connection_ids: Iterable[str]) -> dict[str, list[dict]]:
+        groups: dict[str, list[dict]] = {key: [] for key in connection_ids}
+        if not groups:
+            return {}
+        placeholders = ",".join("?" for _ in groups)
+        rows = self.rows(
+            "SELECT n.id,n.data,n.active_credential,c.id,c.revision,c.data,i.auth_mode,"
+            "COALESCE(a.account_key,i.account_key),p.alias_key FROM ai_connections n "
+            "JOIN ai_credentials c ON c.connection_id=n.id "
+            "LEFT JOIN ai_credential_routing i ON i.credential_id=c.id "
+            "LEFT JOIN ai_account_aliases a ON a.alias_key=i.account_key "
+            "LEFT JOIN ai_account_aliases p ON p.account_key=COALESCE(a.account_key,i.account_key) "
+            f"WHERE n.id IN ({placeholders})",
+            tuple(groups),
+        )
+        seen, active = {}, {}
+        for cid, config, selected, credential_id, revision, raw, mode, account_key, alias in rows:
+            if credential_id in seen:
+                if alias:
+                    seen[credential_id]["account_aliases"].append(alias)
+                continue
+            if not selected or not json.loads(config).get("enabled"):
+                continue
+            active[cid] = selected
+            metadata = json.loads(raw)
+            if metadata.get("status") != "ready" or metadata.get("paused"):
+                continue
+            aliases = [account_key, alias] if alias else [account_key]
+            if not mode:
+                try:
+                    mode, account_key, aliases = self._routing_info(credential_id)
+                except ValueError:
+                    # A removed or unreadable legacy candidate cannot enter the pool.
+                    continue
+            item = {
+                **metadata,
+                "id": credential_id,
+                "connection_id": cid,
+                "revision": revision,
+                "auth_mode": mode,
+                "account_key": account_key,
+                "account_aliases": aliases,
+            }
+            groups[cid].append(item)
+            seen[credential_id] = item
+        for cid, credentials in groups.items():
+            credentials.sort(
+                key=lambda item: (item["id"] != active[cid], item.get("created_at", 0), item["id"])
+            )
+            for item in credentials:
+                item["account_aliases"].sort()
+        return groups
+
+    def credential_capacity(
+        self, credential_id: str, model: str, *, now: float | None = None
+    ) -> dict:
+        _, account_key, aliases = self._routing_info(credential_id)
+        return {
+            "account_aliases": aliases,
+            **self.account_capacities([account_key], model, now=now)[account_key],
+        }
+
+    def account_capacities(
+        self, account_keys: Iterable[str], model: str, *, now: float | None = None
+    ) -> dict[str, dict]:
+        from mira.ai.session_usage import effective_capacity
+
+        reports: dict[str, list[dict]] = {key: [] for key in account_keys}
+        if not reports:
+            return {}
+        placeholders = ",".join("?" for _ in reports)
+        rows = self.rows(
+            "SELECT COALESCE(a.account_key,i.account_key),s.data FROM ai_credential_routing i "
+            "LEFT JOIN ai_account_aliases a ON a.alias_key=i.account_key "
+            "JOIN ai_state s ON s.id = 'account-usage:' || i.credential_id "
+            f"WHERE COALESCE(a.account_key,i.account_key) IN ({placeholders})",
+            tuple(reports),
+        )
+        for account_key, data in rows:
+            reports[account_key].append(json.loads(data))
+        at = time.time() if now is None else now
+        return {
+            key: {"account_key": key, **effective_capacity(group, model, at)}
+            for key, group in reports.items()
         }
 
     def flows(self) -> list[dict]:
@@ -906,6 +1088,143 @@ class Vault:
         )
         return base64.b64encode(nonce + encrypted).decode()
 
+    def _identity_key(self, provider: str, *parts: str) -> str:
+        encoded = json.dumps(["account-v1", provider, *parts], separators=(",", ":")).encode()
+        return hmac.new(self._key(), encoded, hashlib.sha256).hexdigest()
+
+    def _routing_values(self, credential_id: str, provider: str, secret: dict) -> tuple[str, str]:
+        if key := secret.get("api_key"):
+            return "api_key", self._identity_key(provider, "api_key", key)
+        if token := secret.get("oauth_token"):
+            return "oauth_token", self._identity_key(provider, "oauth_token", token)
+        if aws := secret.get("aws"):
+            return "aws", self._identity_key(provider, "aws", aws["access_key_id"])
+        if auth := secret.get("auth"):
+            if provider == "codex-cli":
+                tokens = auth.get("tokens") or {}
+                claims = _token_claims(tokens.get("access_token"))
+                scope = claims.get("https://api.openai.com/auth")
+                if isinstance(scope, dict):
+                    workspace = scope.get("chatgpt_account_id")
+                    user = scope.get("chatgpt_user_id") or claims.get("sub")
+                    if (
+                        isinstance(workspace, str)
+                        and workspace
+                        and isinstance(user, str)
+                        and user
+                        and tokens.get("account_id") in (None, workspace)
+                    ):
+                        # The same workspace contains multiple members. These
+                        # claims group ready credentials, never grant access.
+                        return "session", self._identity_key(provider, "member", workspace, user)
+            if not secret.get("renewable"):
+                tokens = auth.get("tokens") or {}
+                token = tokens.get("access_token") or (auth.get("claudeAiOauth") or {}).get(
+                    "accessToken"
+                )
+                if isinstance(token, str) and token:
+                    workspace = tokens.get("account_id")
+                    return "session", "opaque-" + self._identity_key(
+                        provider, "access", workspace if isinstance(workspace, str) else "", token
+                    )
+            return "session", credential_id
+        return "unknown", credential_id
+
+    def backfill_routing(self, credential_id: str) -> tuple[str, str]:
+        secret, revision = self.read(credential_id)
+        connection = self.store.connection(
+            self.store.credential_metadata(credential_id)["connection_id"]
+        )
+        mode, key = self._routing_values(credential_id, connection["provider"], secret)
+        with self.store.transaction(write=True) as cur:
+            cur.execute(
+                self.store.sql(
+                    "INSERT INTO ai_credential_routing(credential_id,auth_mode,account_key) "
+                    "SELECT id,?,? FROM ai_credentials WHERE id=? AND revision=? "
+                    "ON CONFLICT(credential_id) DO NOTHING"
+                ),
+                (mode, key, credential_id, revision),
+            )
+            cur.execute(
+                self.store.sql(
+                    "SELECT auth_mode,account_key FROM ai_credential_routing WHERE credential_id=?"
+                ),
+                (credential_id,),
+            )
+            row = cur.fetchone()
+        return tuple(row) if row else ("unknown", credential_id)
+
+    def remember_account(
+        self, credential_id: str, provider: str, workspace: str, member: str
+    ) -> None:
+        profile_key = self._identity_key(provider, "profile", workspace, member)
+        self.store._routing_info(credential_id)
+        with self.store.transaction(write=True) as cur:
+            # Joining two groups can affect every member. Serialize only the
+            # short identity transaction across replicas, never a provider call.
+            if self.store.db._backend != "sqlite":
+                cur.execute("SELECT pg_advisory_xact_lock(784122311, 83)")
+            cur.execute(
+                self.store.sql(
+                    "SELECT i.account_key,COALESCE(a.account_key,i.account_key) FROM ai_credential_routing i "
+                    "LEFT JOIN ai_account_aliases a ON a.alias_key=i.account_key WHERE credential_id=?"
+                ),
+                (credential_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return
+            raw_key, current = row
+            member_key = (
+                raw_key
+                if provider == "codex-cli"
+                and raw_key != credential_id
+                and not raw_key.startswith("opaque-")
+                else ""
+            )
+            cur.execute(
+                self.store.sql(
+                    "INSERT INTO ai_account_profiles VALUES(?,?,?) ON CONFLICT(profile_key) DO NOTHING"
+                ),
+                (profile_key, current, member_key),
+            )
+            cur.execute(
+                self.store.sql(
+                    "SELECT account_key,member_key FROM ai_account_profiles WHERE profile_key=?"
+                ),
+                (profile_key,),
+            )
+            canonical, known_member = cur.fetchone()
+            if known_member and member_key and member_key != known_member:
+                # A reused email is weaker than distinct, scoped provider user IDs.
+                return
+            if member_key and not known_member:
+                cur.execute(
+                    self.store.sql(
+                        "UPDATE ai_account_profiles SET member_key=? WHERE profile_key=?"
+                    ),
+                    (member_key, profile_key),
+                )
+            if canonical != current:
+                cur.execute(
+                    self.store.sql(
+                        "UPDATE ai_account_profiles SET account_key=? WHERE account_key=?"
+                    ),
+                    (canonical, current),
+                )
+                cur.execute(
+                    self.store.sql(
+                        "UPDATE ai_account_aliases SET account_key=? WHERE account_key=?"
+                    ),
+                    (canonical, current),
+                )
+                cur.execute(
+                    self.store.sql(
+                        "INSERT INTO ai_account_aliases VALUES(?,?) ON CONFLICT(alias_key) DO UPDATE SET account_key=excluded.account_key"
+                    ),
+                    (current, canonical),
+                )
+
     def _session_alias(self, secret: dict) -> str | None:
         auth = secret.get("auth", {})
         token = auth.get("tokens", {}).get("refresh_token")
@@ -941,7 +1260,7 @@ class Vault:
             "SELECT ciphertext,revision FROM ai_credentials WHERE id=?", (credential_id,)
         )
         if not rows:
-            raise ValueError("Credential not found")
+            raise CredentialNotFound("Credential not found")
         blob = base64.b64decode(rows[0][0])
         try:
             secret = json.loads(
@@ -954,7 +1273,8 @@ class Vault:
     def stage(self, connection_id: str, kind: str, secret: dict | str, actor: int) -> str:
         from mira.ai.credentials import normalize_secret
 
-        data = normalize_secret(self.store.connection(connection_id)["provider"], kind, secret)
+        provider = self.store.connection(connection_id)["provider"]
+        data = normalize_secret(provider, kind, secret)
         credential_id = new_id()
         ciphertext = self.seal(credential_id, data)
         metadata = {
@@ -967,6 +1287,7 @@ class Vault:
             "expires_at": reported_expiry(data),
         }
         alias = self._session_alias(data)
+        routing = self._routing_values(credential_id, provider, data)
         with self.store.transaction(write=True) as cur:
             self.store._lock_connection(cur, connection_id)
             cur.execute(
@@ -974,6 +1295,10 @@ class Vault:
                 (credential_id, connection_id, ciphertext, json.dumps(metadata)),
             )
             self._register_session(cur, alias, credential_id)
+            cur.execute(
+                self.store.sql("INSERT INTO ai_credential_routing VALUES(?,?,?)"),
+                (credential_id, *routing),
+            )
         self.store.audit(actor, "credential.staged", credential_id)
         return credential_id
 
@@ -985,6 +1310,8 @@ class Vault:
         data.update(metadata or {})
         data["expires_at"] = reported_expiry(secret)
         ciphertext, alias = self.seal(credential_id, secret), self._session_alias(secret)
+        provider = self.store.connection(current["connection_id"])["provider"]
+        mode, account_key = self._routing_values(credential_id, provider, secret)
         with self.store.transaction() as cur:
             cur.execute(
                 self.store.sql(
@@ -997,6 +1324,34 @@ class Vault:
                     "Another operation refreshed the credential. The stale update was discarded"
                 )
             self._register_session(cur, alias, credential_id)
+            # An actual change of billing identity invalidates provider facts
+            # for this credential; separately metered MIRA attempts stay intact.
+            cur.execute(
+                self.store.sql(
+                    "DELETE FROM ai_state WHERE (id IN (?,?) OR id LIKE ? OR id LIKE ?) AND EXISTS "
+                    "(SELECT 1 FROM ai_credential_routing WHERE credential_id=? AND "
+                    "(auth_mode<>? OR (?<>credential_id AND account_key<>?)))"
+                ),
+                (
+                    f"account-usage:{credential_id}",
+                    f"catalog:{credential_id}",
+                    f"access:{credential_id}:%",
+                    f"quota:{credential_id}:%",
+                    credential_id,
+                    mode,
+                    account_key,
+                    account_key,
+                ),
+            )
+            cur.execute(
+                self.store.sql(
+                    "INSERT INTO ai_credential_routing VALUES(?,?,?) ON CONFLICT(credential_id) DO UPDATE SET "
+                    "auth_mode=excluded.auth_mode, account_key=CASE WHEN excluded.account_key=excluded.credential_id "
+                    "AND excluded.auth_mode=ai_credential_routing.auth_mode THEN ai_credential_routing.account_key "
+                    "ELSE excluded.account_key END"
+                ),
+                (credential_id, mode, account_key),
+            )
 
     def activate(
         self, connection_id: str, credential_id: str, actor: int, expected_active: str | None = None

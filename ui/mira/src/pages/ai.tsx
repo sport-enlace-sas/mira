@@ -56,6 +56,21 @@ function Label({
 }
 const date = (value?: number | null) =>
   value ? new Date(value * 1000).toLocaleString("en-US") : "Not checked"
+const sessionReference = (id: string) => id.slice(0, 8)
+const selectionLabels = {
+  configured: "Configured account",
+  alternate_account: "Alternate account for this model",
+  pinned_credential: "Pinned session",
+  account_unavailable: "No eligible account",
+}
+const selectionDetails = new Map([
+  ["previous_account_unavailable", "Previous account unavailable"],
+  ["preferred_account_unavailable", "Preferred account unavailable"],
+  ["preferred_account_quota", "Preferred account on cooldown"],
+  ["preferred_account_busy", "Preferred account busy"],
+  ["model_access", "Model access took priority"],
+  ["available_capacity", "Available capacity"],
+])
 const phaseNames: Record<string, string> = {
   waiting_for_session: "Waiting for the account to become available",
   requesting: "Provider is processing the request",
@@ -125,6 +140,17 @@ export function RunTrace({ run }: { run: Run }) {
                   · {step.model} ·{" "}
                   {effortNames[step.reasoning_effort] || step.reasoning_effort}
                 </p>
+                {step.credential_id && (
+                  <p className="flex flex-wrap items-baseline gap-x-2 text-xs text-muted-foreground">
+                    <span>Session <code className="font-mono">{sessionReference(step.credential_id)}</code></span>
+                    {step.selection_reason && (
+                      <span>
+                        {[selectionLabels[step.selection_reason], selectionDetails.get(step.selection_detail ?? "")]
+                          .filter(Boolean).join(" · ")}
+                      </span>
+                    )}
+                  </p>
+                )}
                 {step.cause && (
                   <div className="rounded-lg bg-muted/40 p-2.5 text-xs">
                     <p className="font-medium">
@@ -232,7 +258,7 @@ function SessionCard({
   const expired = !!session.expires_at && session.expires_at <= now
   const providerName = providerNames[connection.provider] || connection.provider
   const label = credentialKind[session.kind] || "Session"
-  const reference = session.id.slice(0, 8)
+  const reference = sessionReference(session.id)
   const running = diagnostic?.status === "running"
   const disabled = busy || testing
   const canProbe = canTest && connection.enabled && !!model.trim() && !disabled
@@ -300,7 +326,7 @@ function SessionCard({
                   variant="outline"
                   className={connection.enabled ? successTone : ""}
                 >
-                  {connection.enabled ? "In use" : "Selected"}
+                  Selected credential
                 </Badge>
               )}
             </div>
@@ -328,7 +354,7 @@ function SessionCard({
           </Badge>
         </summary>
         <div className="space-y-4 border-t bg-background/40 p-4 sm:p-5">
-          {expanded && ["claude-cli", "codex-cli"].includes(connection.provider) && (
+          {expanded && (
             <SessionUsagePanel connectionId={connection.id} credentialId={session.id} />
           )}
           <dl className="grid grid-cols-2 gap-3 rounded-lg border bg-muted/20 p-3 text-xs sm:grid-cols-3">

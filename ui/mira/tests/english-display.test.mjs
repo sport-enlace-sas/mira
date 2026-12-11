@@ -32,6 +32,59 @@ test("the session usage panel starts with English instructions and an English ac
   assert.match(html, /Checking session/)
 })
 
+test("the account panel shows each provider window and marks old limits", async () => {
+  const { SessionUsageDetails } = await server.ssrLoadModule("/src/pages/ai-session-usage.tsx")
+  assert.ok(SessionUsageDetails, "the account panel must expose provider limits and recorded demand")
+  const html = renderToStaticMarkup(createElement(SessionUsageDetails, { usage: {
+    status: "partial", stale: true, email: "operator@example.test", weekly: null, checked_at: 86400,
+    windows: [
+      { scope: "account", window_minutes: 300, used_percent: 25, remaining_percent: 75, resets_at: 172800 },
+      { scope: "opus", window_minutes: 10080, used_percent: 100, remaining_percent: 0, resets_at: null },
+    ],
+    mira_tokens: { input: 500, output: 100, attempts: 1, reported: 1 },
+  } }))
+  for (const text of ["5-hour window", "7-day window", "Opus", "75% remaining", "0% remaining",
+                      "25% used", "100% used", "Reset time not reported", "Last known limits",
+                      "operator@example.test", "1970-01-02T00:00:00.000Z", "1970-01-03T00:00:00.000Z"]) {
+    assert.ok(html.includes(text), text)
+  }
+  assert.equal((html.match(/<meter /g) ?? []).length, 2)
+})
+
+test("missing provider quotas preserve recorded demand and unknown token counts", async () => {
+  const { SessionUsageDetails } = await server.ssrLoadModule("/src/pages/ai-session-usage.tsx")
+  assert.ok(SessionUsageDetails, "recorded demand must be available independently of provider limits")
+  const usage = {
+    status: "unavailable", email: null, weekly: null, windows: [], checked_at: null, stale: false,
+    mira_tokens: { input: 1234, output: null, attempts: 2, reported: 0 },
+  }
+  const html = renderToStaticMarkup(createElement(SessionUsageDetails, { usage }))
+  assert.ok(html.includes("Provider limits unavailable"))
+  assert.match(html, /Input tokens<\/dt><dd[^>]*>1,234</)
+  assert.match(html, /Output tokens<\/dt><dd[^>]*>Not reported</)
+  assert.ok(html.includes("0 of 2 attempts reported both counts"))
+  assert.ok(!html.includes("<meter "))
+
+  const empty = renderToStaticMarkup(createElement(SessionUsageDetails, { usage: {
+    ...usage, status: "api_key", mira_tokens: { input: null, output: null, attempts: 0, reported: 0 },
+  } }))
+  assert.ok(empty.includes("No recorded attempts"))
+  assert.match(empty, /Input tokens<\/dt><dd[^>]*>0</)
+  assert.match(empty, /Output tokens<\/dt><dd[^>]*>0</)
+})
+
+test("older weekly snapshots still show the provider's reported remaining quota", async () => {
+  const { SessionUsageDetails } = await server.ssrLoadModule("/src/pages/ai-session-usage.tsx")
+  assert.ok(SessionUsageDetails, "weekly snapshots must remain readable")
+  const html = renderToStaticMarkup(createElement(SessionUsageDetails, { usage: {
+    status: "ready", email: null, weekly: { remaining_percent: 65, resets_at: null }, checked_at: 86400,
+    mira_tokens: { input: 7, output: 2, attempts: 1, reported: 1 },
+  } }))
+  assert.ok(html.includes("7-day window"))
+  assert.ok(html.includes("65% remaining"))
+  assert.ok(html.includes("35% used"))
+})
+
 test("run traces explain stored cause codes in English and preserve operator-provided names", async () => {
   const { RunTrace } = await server.ssrLoadModule("/src/pages/ai.tsx")
   const run = {
@@ -47,6 +100,42 @@ test("run traces explain stored cause codes in English and preserve operator-pro
   for (const original of ["Modelo del equipo", "Cuenta de pagos", "modelo/primario"]) {
     assert.ok(html.includes(original))
   }
+})
+
+test("run traces identify alternate accounts with the saved session's short reference", async () => {
+  const { RunTrace } = await server.ssrLoadModule("/src/pages/ai.tsx")
+  const step = {
+    node_id: "review", node_name: "Review", connection_name: "Review accounts", provider: "codex-cli",
+    model: "review-model", reasoning_effort: "high", result: "success", attempt: 1,
+    duration_ms: 321, usage: {}, cause: "", action: "",
+  }
+  const render = (selection) => renderToStaticMarkup(createElement(RunTrace, { run: {
+    id: "review", mode: "real", scenario: "review", status: "success", flow_version: 1,
+    steps: [{ ...step, ...selection }],
+  } }))
+  const alternate = render({ credential_id: "f4e57d2c-example", selection_reason: "alternate_account" })
+  assert.ok(alternate.includes("f4e57d2c"))
+  assert.ok(alternate.includes("Alternate account for this model"))
+  assert.ok(!alternate.includes("f4e57d2c-example"))
+  for (const [detail, explanation] of [
+    ["previous_account_unavailable", "Previous account unavailable"],
+    ["preferred_account_unavailable", "Preferred account unavailable"],
+    ["preferred_account_quota", "Preferred account on cooldown"],
+    ["preferred_account_busy", "Preferred account busy"],
+    ["model_access", "Model access took priority"],
+    ["available_capacity", "Available capacity"],
+  ]) {
+    const html = render({ credential_id: "f4e57d2c-example", selection_reason: "alternate_account", selection_detail: detail })
+    assert.ok(html.includes(explanation), detail)
+    assert.ok(!html.includes(detail))
+  }
+  const preferred = render({ credential_id: "f4e57d2c-example", selection_reason: "configured", selection_detail: "preferred_account" })
+  assert.ok(preferred.includes("Configured account"))
+  assert.ok(!preferred.includes("Alternate account"))
+  const pinned = render({ credential_id: "89b3d18b-example", selection_reason: "pinned_credential" })
+  assert.ok(pinned.includes("Pinned session"))
+  assert.ok(!pinned.includes("Alternate account"))
+  assert.ok(!render({}).includes("Alternate account"))
 })
 
 test("coverage disclosures only open categories that contain evidence", async () => {

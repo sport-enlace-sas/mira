@@ -1,0 +1,548 @@
+"""Model-first routing through the managed runtime, with no live CLI calls."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import time
+from contextlib import asynccontextmanager
+
+import pytest
+
+from mira.ai.credentials import ManagedClaude, ManagedCodex
+from mira.ai.inference_slots import inference_slots
+from mira.ai.models import SCENARIOS, ConnectionInput, FlowInput
+from mira.ai.runtime import AIRuntime, FlowExhaustedError
+from mira.ai.store import AIStore, Vault
+from mira.config import LLMConfig
+from mira.dashboard.db import AppDatabase
+from mira.exceptions import LLMError
+
+
+@pytest.fixture
+def store(tmp_path):
+    db = AppDatabase(str(tmp_path / "models.db"), admin_password="only-for-routing-tests")
+    try:
+        yield AIStore(db, tmp_path / "private")
+    finally:
+        db._sqlite_conn.close()
+
+
+def connection(store, name, *, enabled=True, base_url="https://api.openai.com/v1"):
+    definition = ConnectionInput(
+        name=name, provider="codex-cli", enabled=enabled, base_url=base_url
+    )
+    return store.save_connection(definition.model_dump(), 1)
+
+
+def ready_session(store, connection_id, account, *, activate=True, label="first"):
+    claims = {
+        "exp": time.time() + 7200,
+        "sub": account,
+        "https://api.openai.com/auth": {"chatgpt_account_id": account, "chatgpt_user_id": account},
+    }
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    tokens = {
+        "account_id": account,
+        "access_token": f"test.{payload}.signature",
+        "refresh_token": f"synthetic-{account}-{label}",
+    }
+    vault = Vault(store)
+    credential = vault.stage(connection_id, "session", {"tokens": tokens}, 1)
+    secret, revision = vault.read(credential)
+    vault.update(credential, revision, secret, {"status": "ready"})
+    if activate:
+        vault.activate(connection_id, credential, 1)
+    for model in ("astra", "sol"):
+        store.set_state(f"access:{credential}:{model}:off", {"status": "verified"})
+    return credential
+
+
+def model_flow(store, anchor_id):
+    flow = FlowInput(
+        name="Models",
+        nodes=[
+            {"id": model, "name": model, "model": model, "connection_id": anchor_id, "timeout": 2}
+            for model in ("astra", "sol")
+        ],
+        edges=[{"source": "astra", "target": "sol"}],
+    )
+    store.assign(dict.fromkeys(SCENARIOS, store.publish(flow, 1)), 1)
+
+
+@pytest.mark.parametrize("same_connection", [True, False])
+async def test_another_account_keeps_the_requested_model(store, monkeypatch, same_connection):
+    anchor = connection(store, "Primary")
+    sibling = anchor if same_connection else connection(store, "Secondary")
+    first = ready_session(store, anchor, "alpha")
+    second = ready_session(store, sibling, "beta", activate=not same_connection)
+    model_flow(store, anchor)
+    calls = []
+
+    async def infer(client, _prompt):
+        name = client.secret["auth"]["tokens"]["account_id"]
+        calls.append((name, client.effective_model))
+        if len(calls) == 1:
+            raise LLMError("claude_usage_limit", model=client.effective_model)
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    provider = AIRuntime(store).provider(LLMConfig())
+    assert await provider.complete([]) == '{"ok":true}'
+    assert calls == [("alpha", "astra"), ("beta", "astra")]
+    run = store.runs()[0]
+    assert [(s["credential_id"], s["connection_id"]) for s in run["steps"]] == [
+        (first, anchor),
+        (second, sibling),
+    ]
+    assert run["steps"][-1]["selection_reason"] == "alternate_account"
+    assert not provider.fallback_attempted
+    assert store.connection(anchor)["active_credential"] == first
+
+
+@pytest.mark.parametrize("separate_runtimes", [False, True])
+async def test_distinct_accounts_are_used_concurrently_before_waiting(
+    store, monkeypatch, separate_runtimes
+):
+    anchor = connection(store, "Primary")
+    ready_session(store, anchor, "alpha")
+    ready_session(store, anchor, "beta", activate=False)
+    model_flow(store, anchor)
+    started = asyncio.Queue()
+    release = asyncio.Semaphore(0)
+
+    async def infer(client, _prompt):
+        await started.put((client.secret["auth"]["tokens"]["account_id"], client.effective_model))
+        await release.acquire()
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    runtime = AIRuntime(store)
+
+    async def run(worker):
+        provider = (AIRuntime(store) if separate_runtimes else runtime).provider(LLMConfig())
+        provider.shared.update(worker=worker, job_id=str(worker))
+        return await provider.complete([])
+
+    tasks = [asyncio.create_task(run(i)) for i in (1, 2, 3)]
+    try:
+        accounts = {await asyncio.wait_for(started.get(), 3) for _ in range(2)}
+        assert accounts == {("alpha", "astra"), ("beta", "astra")}
+        assert started.empty()
+        release.release()
+        assert (await asyncio.wait_for(started.get(), 3))[1] == "astra"
+    finally:
+        for _ in tasks:
+            release.release()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def test_account_selection_excludes_disabled_unverified_and_paid_routes(store, monkeypatch):
+    anchor = connection(store, "Subscriptions")
+    ready_session(store, anchor, "alpha")
+    valid = ready_session(store, connection(store, "Secondary"), "beta")
+    denied = ready_session(store, connection(store, "Unverified"), "unknown")
+    store.set_state(f"access:{denied}:astra:off", {"status": "denied"})
+    ready_session(store, connection(store, "Disabled", enabled=False), "disabled")
+    ready_session(
+        store, connection(store, "Other origin", base_url="https://example.com/v1"), "other"
+    )
+    paid = Vault(store).stage(anchor, "session", {"OPENAI_API_KEY": "synthetic-paid-key"}, 1)
+    secret, revision = Vault(store).read(paid)
+    Vault(store).update(paid, revision, secret, {"status": "ready"})
+    store.set_state(f"access:{paid}:astra:off", {"status": "verified"})
+    model_flow(store, anchor)
+    calls = []
+
+    async def infer(client, _prompt):
+        name = (client.secret.get("auth") or {}).get("tokens", {}).get("account_id", "paid")
+        calls.append((name, client.effective_model))
+        if client.effective_model == "astra":
+            raise LLMError("claude_usage_limit", model="astra")
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    provider = AIRuntime(store).provider(LLMConfig())
+    await provider.complete([])
+    assert calls == [("alpha", "astra"), ("beta", "astra"), ("alpha", "sol")]
+    assert valid == store.runs()[0]["steps"][1]["credential_id"]
+    assert provider.fallback_attempted
+
+
+async def test_new_model_tries_listed_then_unknown_ready_account(store, monkeypatch):
+    anchor = connection(store, "team")
+    primary = ready_session(store, anchor, "alpha")
+    listed = ready_session(store, anchor, "listed", activate=False)
+    unknown = ready_session(store, anchor, "unknown", activate=False)
+    excluded = ready_session(store, anchor, "excluded", activate=False)
+    for cred in (listed, unknown, excluded):
+        store.set_state(f"access:{cred}:astra:off", {})
+    # Native discovery may omit a model that the account can actually run.
+    for cred, models in ((listed, ["astra"]), (unknown, ["sol"])):
+        store.set_state(
+            f"catalog:{cred}",
+            {
+                "status": "listed",
+                "checked_at": time.time(),
+                "models": [
+                    {"id": model, "status": "listed", "source": "codex:model/list"}
+                    for model in models
+                ],
+            },
+        )
+    store.set_state(f"access:{excluded}:astra:off", {"status": "denied"})
+    model_flow(store, anchor)
+    calls = []
+
+    async def infer(client, _prompt):
+        account = client.secret["auth"]["tokens"]["account_id"]
+        calls.append((account, client.effective_model))
+        if account in {"alpha", "listed"}:
+            raise LLMError("claude_usage_limit", model="astra")
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    await AIRuntime(store).provider(LLMConfig()).complete([])
+    assert calls == [("alpha", "astra"), ("listed", "astra"), ("unknown", "astra")]
+    assert store.connection(anchor)["active_credential"] == primary
+    assert store.state(f"access:{unknown}:astra:off")["status"] == "verified"
+
+
+async def test_shared_account_limit_blocks_its_other_models_and_duplicate_logins(
+    store, monkeypatch
+):
+    anchor = connection(store, "team")
+    ready_session(store, anchor, "alpha")
+    ready_session(store, anchor, "alpha", activate=False, label="second")
+    ready_session(store, connection(store, "independent"), "beta")
+    model_flow(store, anchor)
+    calls = []
+
+    async def infer(client, _prompt):
+        account = client.secret["auth"]["tokens"]["account_id"]
+        model = client.effective_model
+        calls.append((account, model))
+        if account == "alpha":
+            raise LLMError(
+                "codex_exit_failed", exit_code=1, detail="429 account-wide quota exhausted"
+            )
+        if model == "astra":
+            raise LLMError("claude_usage_limit", model=model)
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    await AIRuntime(store).provider(LLMConfig()).complete([])
+    assert calls == [("alpha", "astra"), ("beta", "astra"), ("beta", "sol")]
+
+
+@pytest.mark.parametrize("organization_limit", [False, True])
+async def test_claude_uses_only_authorized_commercial_credentials(
+    store, monkeypatch, organization_limit
+):
+    def claude_connection(name):
+        return store.save_connection(
+            ConnectionInput(name=name, provider="claude-cli").model_dump(), 1
+        )
+
+    def add(conn, kind, value, *, active):
+        vault = Vault(store)
+        cred = vault.stage(conn, kind, value, 1)
+        secret, rev = vault.read(cred)
+        vault.update(cred, rev, secret, {"status": "ready"})
+        if active:
+            vault.activate(conn, cred, 1)
+        store.set_state(f"access:{cred}:astra:off", {"status": "verified"})
+        return cred
+
+    anchor = claude_connection("Organization")
+    add(anchor, "api_key", "commercial-primary", active=True)
+    add(anchor, "oauth_token", "unrelated-personal", active=False)
+    add(anchor, "api_key", "commercial-secondary", active=False)
+    add(claude_connection("Separate billing"), "api_key", "unrelated-paid", active=True)
+    model_flow(store, anchor)
+    calls = []
+
+    async def infer(client, _prompt):
+        key = client.secret.get("api_key") or "personal"
+        calls.append((key, client.effective_model))
+        if key == "commercial-primary":
+            if organization_limit:
+                raise LLMError(
+                    "codex_exit_failed", exit_code=1, detail="429 organization-wide quota"
+                )
+            raise LLMError("claude_usage_limit", model=client.effective_model)
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedClaude, "_run_codex", infer)
+    runtime = AIRuntime(store)
+    assert runtime.review_capacity() == 1
+    if organization_limit:
+        with pytest.raises(FlowExhaustedError):
+            await runtime.provider(LLMConfig()).complete([])
+        assert calls == [("commercial-primary", "astra")]
+    else:
+        await runtime.provider(LLMConfig()).complete([])
+        assert calls == [("commercial-primary", "astra"), ("commercial-secondary", "astra")]
+
+
+async def test_pinned_login_waits_for_its_shared_account_without_borrowing(store, monkeypatch):
+    anchor = connection(store, "team")
+    primary = ready_session(store, anchor, "alpha")
+    alias = ready_session(store, anchor, "alpha", activate=False, label="other-login")
+    ready_session(store, anchor, "beta", activate=False)
+    model_flow(store, anchor)
+    started = asyncio.Queue()
+    finish = asyncio.Event()
+
+    async def infer(client, prompt):
+        started.put_nowait(client.secret["auth"]["tokens"]["refresh_token"])
+        await finish.wait()
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    first = AIRuntime(store).provider(LLMConfig())
+    second = AIRuntime(store).provider(LLMConfig())
+    run = asyncio.create_task(first._call("complete", [], credential_id=primary))
+    pinned = None
+    try:
+        assert (await asyncio.wait_for(started.get(), 2)).endswith("first")
+        pinned = asyncio.create_task(second._call("complete", [], credential_id=alias))
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(started.get(), 0.1)
+        finish.set()
+        assert (await asyncio.wait_for(started.get(), 2)).endswith("other-login")
+    finally:
+        finish.set()
+        await asyncio.gather(*(task for task in (run, pinned) if task), return_exceptions=True)
+    assert store.runs()[0]["steps"][0]["selection_reason"] == "pinned_credential"
+    assert store.connection(anchor)["active_credential"] == primary
+
+
+@pytest.mark.parametrize("reset_delta,expected", [(600, "beta"), (-1, "alpha")])
+async def test_account_selection_respects_only_current_provider_windows(
+    store, monkeypatch, reset_delta, expected
+):
+    anchor = connection(store, "team")
+    primary = ready_session(store, anchor, "alpha")
+    ready_session(store, anchor, "beta", activate=False)
+    now = time.time()
+    store.set_state(
+        f"account-usage:{primary}",
+        {
+            "status": "ready",
+            "checked_at": now,
+            "windows": [
+                {
+                    "scope": "account",
+                    "window_minutes": 300,
+                    "used_percent": 100,
+                    "remaining_percent": 0,
+                    "resets_at": now + reset_delta,
+                }
+            ],
+        },
+    )
+    model_flow(store, anchor)
+    calls = []
+
+    async def infer(client, _prompt):
+        calls.append((client.secret["auth"]["tokens"]["account_id"], client.effective_model))
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    await AIRuntime(store).provider(LLMConfig()).complete([])
+    assert calls == [(expected, "astra")]
+    if reset_delta > 0:
+        assert store.runs()[0]["steps"][0]["selection_detail"] == "preferred_account_quota"
+
+
+def test_managed_activation_accepts_another_verified_account(store):
+    anchor = connection(store, "team")
+    primary = ready_session(store, anchor, "alpha")
+    ready_session(store, anchor, "beta", activate=False)
+    model_flow(store, anchor)
+    vault = Vault(store)
+    secret, revision = vault.read(primary)
+    vault.update(primary, revision, secret, {"status": "auth_blocked"})
+    runtime = AIRuntime(store)
+    runtime.activate(1)
+    assert runtime.managed() and runtime.review_capacity() == 1
+
+
+@pytest.mark.parametrize("phase", ["before_request", "after_success"])
+async def test_deleting_a_secondary_during_review_preserves_the_result(store, monkeypatch, phase):
+    anchor = connection(store, "team")
+    primary = ready_session(store, anchor, "alpha")
+    secondary = ready_session(store, anchor, "beta", activate=False)
+    ready_session(store, anchor, "gamma", activate=False)
+    store.set_state(f"quota:{primary}:astra", {"until": time.time() + 120})
+    model_flow(store, anchor)
+    runtime = AIRuntime(store)
+    provider = runtime.provider(LLMConfig())
+    calls = []
+    delete_now, resume = asyncio.Event(), asyncio.Event()
+
+    async def infer(client, _prompt):
+        calls.append((client.secret["auth"]["tokens"]["account_id"], client.effective_model))
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    original = runtime.broker.provider
+
+    @asynccontextmanager
+    async def during_selection(conn, config, selected_id, **kwargs):
+        if selected_id == secondary and phase == "before_request":
+            delete_now.set()
+            await resume.wait()
+        async with original(conn, config, selected_id, **kwargs) as client:
+            yield client
+        if selected_id == secondary and phase == "after_success":
+            delete_now.set()
+            await resume.wait()
+
+    monkeypatch.setattr(runtime.broker, "provider", during_selection)
+    task = asyncio.create_task(provider.complete([]))
+    try:
+        await asyncio.wait_for(delete_now.wait(), 3)
+        store.delete_credential(anchor, secondary, 1)
+        resume.set()
+        assert await asyncio.wait_for(task, 3) == '{"ok":true}'
+    finally:
+        resume.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert calls == [("gamma" if phase == "before_request" else "beta", "astra")]
+    assert store.runs()[0]["steps"][-1]["result"] == "success"
+    assert not store.state(f"access:{secondary}:astra:off", {})
+
+
+async def test_distributed_wait_wakes_for_second_slot_and_releases_all_aliases(store):
+    entered = asyncio.Event()
+    finish = asyncio.Event()
+    choices = [("account-a:0", "alias:0"), ("account-a:1", "alias:1")]
+
+    async def waiter():
+        async with inference_slots(store, choices, wait=True):
+            entered.set()
+            await finish.wait()
+
+    async with store.session_lock("alias:0"):
+        async with store.session_lock("alias:1"):
+            task = asyncio.create_task(waiter())
+            await asyncio.sleep(0.05)
+            assert not entered.is_set()
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        async with (
+            store.session_lock("alias:1", wait=False),
+            store.session_lock("account-a:1", wait=False),
+        ):
+            pass
+
+
+async def test_repeated_model_nodes_keep_model_identity_and_do_not_repeat_failed_inference(
+    store, monkeypatch
+):
+    first, second = connection(store, "First"), connection(store, "Second")
+    ready_session(store, first, "alpha")
+    ready_session(store, second, "beta")
+    nodes = [
+        {"id": "primary", "name": "First", "model": "astra", "connection_id": first},
+        {"id": "peer", "name": "Second", "model": "astra", "connection_id": second},
+        {"id": "fallback", "name": "Fallback", "model": "sol", "connection_id": first},
+    ]
+    flow = FlowInput(
+        name="Equivalent nodes",
+        nodes=nodes,
+        edges=[{"source": "primary", "target": "peer"}, {"source": "peer", "target": "fallback"}],
+    )
+    store.assign(dict.fromkeys(SCENARIOS, store.publish(flow, 1)), 1)
+    runtime = AIRuntime(store)
+    simulation = runtime.provider(LLMConfig())
+    await simulation._call("complete", [], mode="simulation", faults={"primary": "quota"})
+    assert not simulation.fallback_attempted
+    calls = []
+
+    async def infer(client, _prompt):
+        calls.append((client.secret["auth"]["tokens"]["account_id"], client.effective_model))
+        return "invalid response" if client.effective_model == "astra" else '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    provider = runtime.provider(LLMConfig())
+    await provider.complete([])
+    assert calls == [("alpha", "astra"), ("beta", "astra"), ("alpha", "sol")]
+    assert provider.fallback_attempted
+
+
+async def test_a_revoked_login_tries_its_sibling_without_changing_model(store, monkeypatch):
+    anchor = connection(store, "One account")
+    revoked = ready_session(store, anchor, "alpha")
+    good = ready_session(store, anchor, "alpha", activate=False, label="second-login")
+    model_flow(store, anchor)
+    calls = []
+
+    async def infer(client, _prompt):
+        token = client.secret["auth"]["tokens"]["refresh_token"]
+        calls.append((token, client.effective_model))
+        if token.endswith("-first"):
+            raise LLMError("codex_auth_failed")
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    provider = AIRuntime(store).provider(LLMConfig())
+    assert await provider.complete([]) == '{"ok":true}'
+    assert calls[-1] == ("synthetic-alpha-second-login", "astra")
+    assert {model for _, model in calls} == {"astra"}
+    assert store.credential_metadata(revoked)["status"] == "auth_blocked"
+    assert store.credential_metadata(good)["status"] == "ready"
+    assert not provider.fallback_attempted
+
+
+@pytest.mark.parametrize("compact,age,expected", [(True, 0, "medium"), (False, 7200, "high")])
+async def test_routing_uses_the_same_effective_effort_as_inference(
+    store, monkeypatch, compact, age, expected
+):
+    anchor = connection(store, "team")
+    cred = ready_session(store, anchor, "alpha")
+    model = "gpt-6.2-sol"
+    flow = FlowInput(
+        name="Report",
+        nodes=[
+            {
+                "id": "report",
+                "name": "Report",
+                "connection_id": anchor,
+                "model": model,
+                "reasoning_effort": "high",
+            }
+        ],
+        edges=[],
+    )
+    store.assign(dict.fromkeys(SCENARIOS, store.publish(flow, 1)), 1)
+    store.set_state(
+        f"catalog:{cred}",
+        {
+            "checked_at": time.time() - age,
+            "status": "listed",
+            "models": [{"id": model, "reasoning_efforts": ["medium"]}],
+        },
+    )
+    store.set_state(f"access:{cred}:{model}:high", {"status": "denied" if compact else "verified"})
+    store.set_state(f"access:{cred}:{model}:medium", {"status": "verified"})
+    used = []
+
+    async def infer(client, _prompt):
+        used.append(client.config.reasoning_effort)
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    report = AIRuntime(store).provider(LLMConfig()).for_scenario("walkthrough")
+    report.shared["compact_report"] = compact
+    await report.complete([])
+    assert used == [expected]
+    assert store.runs()[0]["steps"][0]["configured_effort"] == "high"

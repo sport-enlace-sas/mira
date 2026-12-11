@@ -420,7 +420,9 @@ async def _consume_review_jobs(
             runtime = current()
             try:
                 available = (
-                    runtime is not None and runtime.managed() and runtime.review_capacity() > 0
+                    runtime is not None
+                    and runtime.managed()
+                    and await asyncio.to_thread(runtime.review_capacity) > 0
                 )
             except ValueError:
                 # Configuration can change between the assignment and credential reads.
@@ -570,6 +572,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from mira.ai.api import get_store
+        from mira.ai.capacity_refresh import maintain_session_limits
         from mira.ai.catalog import maintain_codex_catalogs
         from mira.analysis.thread_learning import supervise_thread_feedback
         from mira.core.finding_delivery import supervise_finding_publication
@@ -686,17 +689,19 @@ def create_app(
         )
 
         catalog_task = asyncio.create_task(maintain_codex_catalogs(get_store(_app_db)))
+        limits_task = asyncio.create_task(maintain_session_limits(get_store(_app_db)))
         try:
             yield
         finally:
             catalog_task.cancel()
+            limits_task.cancel()
             for task in finding_tasks:
                 task.cancel()
             await asyncio.gather(*finding_tasks, return_exceptions=True)
             if report_delivery_task is not None:
                 report_delivery_task.cancel()
                 await asyncio.gather(report_delivery_task, return_exceptions=True)
-            await asyncio.gather(catalog_task, return_exceptions=True)
+            await asyncio.gather(catalog_task, limits_task, return_exceptions=True)
             if thread_feedback_task is not None:
                 thread_feedback_task.cancel()
                 await asyncio.gather(thread_feedback_task, return_exceptions=True)

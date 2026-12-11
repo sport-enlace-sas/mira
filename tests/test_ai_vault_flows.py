@@ -2346,6 +2346,32 @@ def usage_store(request, store, tmp_path):
             admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
+async def test_distinct_workers_share_account_slots_and_the_longest_provider_reset(usage_store):
+    from mira.ai.inference_slots import AccountBusy, inference_slots
+
+    store = usage_store
+    cid, credential = connection(store, "codex-cli")
+    account = store.routing_credentials_for([cid])[cid][0]
+    assert account["id"] == credential
+    key = account["account_key"]
+    alias = f"legacy:{key}"
+    choices = [(f"{key}:0", f"{alias}:0"), (f"{key}:1", f"{alias}:1")]
+    async with inference_slots(store, choices, wait=False) as first:
+        async with inference_slots(store, choices, wait=False) as second:
+            assert {first, second} == {0, 1}
+            with pytest.raises(AccountBusy):
+                async with inference_slots(store, [(f"{alias}:0",), (f"{alias}:1",)], wait=False):
+                    pytest.fail("An existing login cannot add a third slot")
+        async with inference_slots(store, choices, wait=False) as next_worker:
+            assert next_worker == second
+
+    until = time.time() + 600
+    state_key = f"account-quota:{key}:*"
+    store.record_quota([state_key], {"until": until, "reset_at": until})
+    store.record_quota([state_key], {"until": until - 300, "reset_at": None})
+    assert store.state(state_key) == {"until": until, "reset_at": until}
+
+
 def test_session_usage_counts_only_measured_real_steps_in_seven_days(usage_store):
     from mira.ai.session_usage import WEEK_MINUTES, _fresh, _weekly
 
@@ -2395,6 +2421,9 @@ def test_session_usage_counts_only_measured_real_steps_in_seven_days(usage_store
         assert _weekly(invalid, None) is None
     assert _weekly(99, now - 1) is None
     assert not _fresh({"checked_at": now, "weekly": {"resets_at": now - 1}, "status": "ready"}, now)
+    assert not _fresh(
+        {"checked_at": now, "weekly": {"remaining_percent": "invalid"}, "status": "ready"}, now
+    )
 
 
 async def test_unavailable_session_quota_keeps_recorded_tokens_and_credential_health(

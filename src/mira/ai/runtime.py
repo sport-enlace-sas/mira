@@ -9,16 +9,25 @@ import time
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 
 from jsonschema import validate
 from jsonschema.exceptions import ValidationError as SchemaValidationError
 
+from mira.ai.account_routing import (
+    AccountRoute,
+    AccountRouter,
+    account_wide_limit,
+    effective_node,
+    quota_key,
+)
 from mira.ai.audit import AuditWriter
 from mira.ai.credentials import CredentialBroker
+from mira.ai.inference_slots import AccountBusy
 from mira.ai.models import SCENARIOS, FlowInput, FlowNode
 from mira.ai.review_turns import ReviewTurns
-from mira.ai.store import AIStore, new_id
+from mira.ai.store import AIStore, CredentialNotFound, new_id
 from mira.config import LLMConfig, load_config
 from mira.exceptions import LLMError
 from mira.llm.utils import OUTPUT_LANGUAGE
@@ -38,6 +47,10 @@ class FlowExhaustedError(LLMError):
 
 class _SessionTimeoutError(TimeoutError):
     """The node exhausted its budget while acquiring its exclusive session."""
+
+
+class _RouteUnavailable(Exception):
+    """The selected account became ineligible while its request was queued."""
 
 
 def configure(store: AIStore) -> AIRuntime:
@@ -64,12 +77,6 @@ def batch_limit(provider: Any, configured: int) -> int:
             return min(configured, provider.batch_slots)
         return min(configured, provider.batch_capacity)
     return configured
-
-
-def quota_key(provider: str, model: str) -> str:
-    if provider == "claude-cli" and "fable" in model.lower():
-        return "claude-fable"
-    return model
 
 
 def classify(error: Exception) -> tuple[str, str]:
@@ -105,6 +112,17 @@ def classify(error: Exception) -> tuple[str, str]:
         )
         cursor = cursor.__cause__ or cursor.__context__
     text = " ".join(chain)
+    if any(
+        word in text
+        for word in (
+            "model_not_found",
+            "model_not_supported",
+            "model is not supported",
+            "model is not available for",
+            "model is not available to",
+        )
+    ):
+        return "access", "Choose a model this account can access"
     if any(word in text for word in ("almacén", "recuperación", "vault")):
         return "vault", "Restore the vault key and backup"
     if any(
@@ -154,6 +172,7 @@ class AIRuntime:
     def __init__(self, store: AIStore, *, codex_parallel_requests: int = 1) -> None:
         self.store = store
         self.codex_parallel_requests = codex_parallel_requests
+        self.account_router = AccountRouter(store, codex_parallel_requests)
         self.broker = CredentialBroker(store)
         self.audit_writer = AuditWriter(store)
         self._worker_sessions: dict[str, _WorkerSession] = {}
@@ -179,18 +198,33 @@ class AIRuntime:
         return FlowProvider(self, config, config.ai_scenario, self.snapshot())
 
     def review_capacity(self) -> int:
-        """Count available active connections in the assigned review flow."""
+        """Count distinct available accounts in the assigned review flow."""
         review_id = self.store.assignments().get("review")
         if not review_id:
             return 0
         flow = self.store.flow(review_id)
-        return len(
-            {
-                node["connection_id"]
-                for node in flow["nodes"]
-                if self._node_available(self.store.connection(node["connection_id"]), node["model"])
-            }
-        )
+        return len(self.account_capacities([FlowNode.model_validate(n) for n in flow["nodes"]]))
+
+    def account_capacities(self, nodes: list[FlowNode]) -> dict[str, int]:
+        connections = {node.connection_id for node in nodes}
+        capacities = {}
+        for node in nodes:
+            connection = self.store.connection(node.connection_id)
+            for route in self.account_router.candidates(node, connection, connections):
+                if (
+                    connection["enabled"]
+                    and route.credential.get("status") == "ready"
+                    and not route.credential.get("paused")
+                    and route.reason != "account_unavailable"
+                    and (
+                        route.signal
+                        if route.account_key
+                        else self.account_router.cooldown(route, node.model)
+                    ).get("until", 0)
+                    <= time.time()
+                ):
+                    capacities[route.capacity_key] = self.inference_capacity(route.connection)
+        return capacities
 
     def _node_available(self, connection: dict, model: str) -> bool:
         active = connection["active_credential"]
@@ -245,22 +279,26 @@ class AIRuntime:
             raise ValueError("Assign a flow to each scenario")
         for flow in snapshot.values():
             available = False
-            for node in flow["nodes"]:
-                connection = self.store.connection(node["connection_id"])
+            nodes = [FlowNode.model_validate(raw) for raw in flow["nodes"]]
+            connections = {node.connection_id for node in nodes}
+            for node in nodes:
+                connection = self.store.connection(node.connection_id)
                 if not connection["enabled"] or not connection["active_credential"]:
                     raise ValueError("Some connections have no active credential")
-                credential = self.store.credential_metadata(connection["active_credential"])
-                access = self.store.state(
-                    f"access:{credential['id']}:{node['model']}:{node['reasoning_effort']}", {}
-                )
-                if credential["status"] != "ready" or access.get("status") not in {
-                    "verified",
-                    "quota",
-                }:
+                statuses = {
+                    self.store.state(
+                        f"access:{r.credential_id}:{node.model}:{node.reasoning_effort}", {}
+                    ).get("status")
+                    for r in self.account_router.candidates(node, connection, connections)
+                    if r.credential.get("status") == "ready"
+                    and not r.credential.get("paused")
+                    and r.reason != "account_unavailable"
+                }
+                if not statuses.intersection({"verified", "quota"}):
                     raise ValueError(
                         "Verify all models and reasoning effort levels before activation"
                     )
-                available |= access.get("status") == "verified"
+                available |= "verified" in statuses
             if not available:
                 raise ValueError("Each flow needs at least one model with verified access")
         self.store._private_dir()
@@ -289,14 +327,6 @@ class FlowProvider:
         self.runtime, self.scenario, self.snapshot = runtime, scenario, snapshot
         nodes = self._nodes(snapshot[scenario]) if scenario in snapshot else []
         node_connections = [runtime.store.connection(node.connection_id) for node in nodes]
-        # Fallback nodes can share the same credential and its two Codex slots.
-        capacities = {
-            connection["active_credential"]: runtime.inference_capacity(connection)
-            for connection in node_connections
-            if connection.get("enabled") and connection.get("active_credential")
-        }
-        self.batch_capacity = max(1, len(capacities))
-        self.batch_slots = max(1, sum(capacities.values()))
         api_only = bool(node_connections) and all(
             c["provider"] not in {"claude-cli", "codex-cli"} for c in node_connections
         )
@@ -323,6 +353,19 @@ class FlowProvider:
         )
         self.last_provider = "primary"
 
+    @cached_property
+    def _capacities(self) -> dict[str, int]:
+        flow = self.snapshot.get(self.scenario)
+        return self.runtime.account_capacities(self._nodes(flow)) if flow else {}
+
+    @property
+    def batch_capacity(self) -> int:
+        return max(1, len(self._capacities))
+
+    @property
+    def batch_slots(self) -> int:
+        return max(1, sum(self._capacities.values()))
+
     def _nodes(self, flow: dict) -> list[FlowNode]:
         return FlowInput.model_validate(
             {key: value for key, value in flow.items() if key in {"name", "nodes", "edges"}}
@@ -337,6 +380,33 @@ class FlowProvider:
             trace.observe(run)
         else:
             self.runtime.store.save_run(run)
+
+    def _record_access(self, credential_id: str, node: FlowNode, status: str) -> None:
+        # A retired saved credential may disappear after the inference lease is
+        # released. Keep its measured run, without recreating its deleted catalog.
+        store = self.runtime.store
+        with store.transaction(write=True) as cur:
+            if store.db._backend != "sqlite":
+                # Deletion locks the connection first. Share that order and use
+                # a fresh statement snapshot after any concurrent deletion.
+                cur.execute(
+                    store.sql(
+                        "SELECT n.id FROM ai_connections n JOIN ai_credentials c ON c.connection_id=n.id "
+                        "WHERE c.id=? FOR KEY SHARE OF n"
+                    ),
+                    (credential_id,),
+                )
+            cur.execute(
+                store.sql(
+                    "INSERT INTO ai_state(id,data) SELECT ?,? FROM ai_credentials WHERE id=? "
+                    "ON CONFLICT(id) DO UPDATE SET data=excluded.data"
+                ),
+                (
+                    f"access:{credential_id}:{node.model}:{node.reasoning_effort}",
+                    json.dumps({"status": status, "checked_at": time.time()}),
+                    credential_id,
+                ),
+            )
 
     @property
     def attempted_models(self) -> list[str]:
@@ -430,6 +500,7 @@ class FlowProvider:
         run: dict,
         *,
         worker: int | None,
+        route: AccountRoute,
     ) -> Any:
         config = self.config.model_copy(
             update={
@@ -505,14 +576,26 @@ class FlowProvider:
                                 step["session_slot"] = slot
                                 step["session_capacity"] = capacity
                                 step["turn_wait_ms"] = int((time.monotonic() - wait_started) * 1000)
+                            if route.account_key:
+                                slot = await reservation.enter_async_context(
+                                    self.runtime.account_router.inference_slot(route, slot)
+                                )
+                                step["session_slot"] = slot
+                                step["session_capacity"] = capacity
+                                step["turn_wait_ms"] = int((time.monotonic() - wait_started) * 1000)
                         wait_started = time.monotonic()
                         try:
-                            if session_remaining <= 0:
+                            if not route.account_key and session_remaining <= 0:
                                 raise TimeoutError()
-                            async with asyncio.timeout(session_remaining):
-                                if renewal == 0:
+                            # A busy managed account retains the requested model.
+                            # Its credential lease is cancellable independently of inference.
+                            async with asyncio.timeout(
+                                None if route.account_key else session_remaining
+                            ):
+                                # Saved accounts on one connection have independent capacity.
+                                if renewal == 0 and active_id == connection["active_credential"]:
                                     await reservation.enter_async_context(
-                                        self.runtime.worker_connection(node.connection_id, worker)
+                                        self.runtime.worker_connection(connection["id"], worker)
                                     )
                                 options = (
                                     {"parallel_slot": slot}
@@ -524,6 +607,14 @@ class FlowProvider:
                                         connection, config, active_id, **options
                                     )
                                 )
+                                if route.account_key:
+                                    # The credential lease is held. Recheck administrative
+                                    # changes and rate-limit signals learned while waiting.
+                                    unavailable = await asyncio.to_thread(
+                                        self.runtime.account_router.unavailable, route, node
+                                    )
+                                    if unavailable:
+                                        raise _RouteUnavailable(unavailable)
                                 shared_revision = getattr(provider, "shared_revision", None)
                                 step["session_mode"] = (
                                     "shared" if shared_revision is not None else "exclusive"
@@ -562,6 +653,8 @@ class FlowProvider:
                     if shared_revision is not None:
                         self.runtime.broker.touch_shared(active_id, shared_revision)
                     return result
+                except (CredentialNotFound, _RouteUnavailable):
+                    raise
                 except Exception as error:
                     if renewal == 0 and metadata.get("renewable") and classify(error)[0] == "auth":
                         step["refresh_attempted"] = True
@@ -616,29 +709,52 @@ class FlowProvider:
         )
         worker = self.shared.get("worker") if mode == "real" else None
         node_order = list(enumerate(nodes))
+        preferred = (
+            self.runtime.store.connection(nodes[0].connection_id)["provider"],
+            nodes[0].model,
+        )
+        failed_accounts: dict[tuple, str] = {}
+        compact_walkthrough = bool(
+            mode == "real" and self.shared.get("compact_report") and self.scenario == "walkthrough"
+        )
+        routes = self.runtime.account_router.routes(
+            node_order,
+            pinned=credential_id,
+            managed=mode == "real",
+            flow_connections={node.connection_id for node in nodes},
+            compact_walkthrough=compact_walkthrough,
+        )
         timed_out_sessions: set[str] = set()
         strategy = self.shared.get("review_strategy") or self.shared.get("live_trial")
         try:
-            for position, (index, node) in enumerate(node_order):
-                connection = self.runtime.store.connection(node.connection_id)
-                active_id = credential_id or connection["active_credential"]
-                metadata = self.runtime.store.credential_metadata(active_id) if active_id else {}
+            async for position, index, node, route in routes:
+                connection, metadata = route.connection, route.credential
+                active_id = route.credential_id
                 catalog = self.runtime.store.state(f"catalog:{active_id}", {})
                 info: dict = next(
                     (m for m in catalog.get("models", []) if m["id"] == node.model), {}
                 )
                 configured_effort = node.reasoning_effort
-                if (
-                    mode == "real"
-                    and self.shared.get("compact_report")
-                    and self.scenario == "walkthrough"
-                    and connection["provider"] == "codex-cli"
-                    and node.model in {"gpt-6.1-sol", "gpt-6.2-sol"}
-                    and configured_effort in {"high", "xhigh", "max"}
-                    and (not info.get("reasoning_efforts") or "medium" in info["reasoning_efforts"])
-                ):
-                    node = node.model_copy(update={"reasoning_effort": "medium"})
+                node = (
+                    node.model_copy(update={"reasoning_effort": route.selected_effort})
+                    if route.selected_effort
+                    else effective_node(node, connection["provider"], compact_walkthrough, info)
+                )
                 incompatible = ""
+                account_attempt = (
+                    route.account_key,
+                    connection["provider"],
+                    node.model,
+                    node.reasoning_effort,
+                    node.timeout,
+                    node.retries,
+                    node.context_window,
+                )
+                if route.account_key and failed_accounts.get(account_attempt) not in {
+                    None,
+                    node.id,
+                }:
+                    incompatible = "account_already_attempted"
                 if connection["provider"] == "codex-cli" and (
                     method == "review" or kwargs.get("force_tool") == "submit_review"
                 ):
@@ -655,7 +771,8 @@ class FlowProvider:
                 if request_size + output_budget > context_limit:
                     incompatible = "context_incompatible"
                 if (
-                    info.get("reasoning_efforts")
+                    route.selected_effort is None
+                    and info.get("reasoning_efforts")
                     and node.reasoning_effort != "off"
                     and node.reasoning_effort not in info["reasoning_efforts"]
                 ):
@@ -674,7 +791,10 @@ class FlowProvider:
                         "node_id": node.id,
                         "node_name": node.name,
                         "provider": connection["provider"],
-                        "connection_id": node.connection_id,
+                        "configured_connection_id": node.connection_id,
+                        "connection_id": connection["id"],
+                        "selection_reason": route.reason,
+                        "selection_detail": route.detail or route.reason,
                         "credential_id": active_id,
                         "credential_revision": metadata.get("revision", 0),
                         "connection_name": connection["name"],
@@ -715,7 +835,11 @@ class FlowProvider:
                         break
                     if mode == "real" and (
                         not active_id
-                        or (metadata.get("status") == "auth_blocked" and not credential_id)
+                        or (
+                            (metadata.get("status") != "ready" or metadata.get("paused"))
+                            and not credential_id
+                        )
+                        or route.reason == "account_unavailable"
                     ):
                         step.update(
                             result="skipped",
@@ -723,8 +847,11 @@ class FlowProvider:
                             action="Reconnect the account or rotate the credential",
                         )
                         break
-                    quota_scope = quota_key(connection["provider"], node.model)
-                    cooldown = self.runtime.store.state(f"quota:{active_id}:{quota_scope}", {})
+                    cooldown = (
+                        route.signal
+                        if route.account_key
+                        else self.runtime.account_router.cooldown(route, node.model)
+                    )
                     if mode == "real" and cooldown.get("until", 0) > time.time():
                         step.update(
                             result="skipped",
@@ -736,6 +863,7 @@ class FlowProvider:
                         break
                     if (
                         worker is not None
+                        and not route.account_key
                         and position < len(nodes)
                         and self.runtime.worker_connection_busy(node.connection_id, worker)
                         and any(
@@ -755,8 +883,9 @@ class FlowProvider:
                         # timeout, including the wait for its connection.
                         node_order.append((index, node))
                         break
-                    self.last_provider = "primary" if index == 0 else "fallback"
-                    self.shared["fallback"] |= index > 0
+                    model_changed = (connection["provider"], node.model) != preferred
+                    self.last_provider = "fallback" if model_changed else "primary"
+                    self.shared["fallback"] |= model_changed
                     for key, value in (
                         ("models", node.model),
                         ("providers", connection["provider"]),
@@ -791,13 +920,11 @@ class FlowProvider:
                                 step,
                                 run,
                                 worker=worker,
+                                route=route,
                             )
                             if step.get("session_mode") != "shared":
                                 await self.runtime.broker.health(active_id, "ready")
-                            self.runtime.store.set_state(
-                                f"access:{active_id}:{node.model}:{node.reasoning_effort}",
-                                {"status": "verified", "checked_at": time.time()},
-                            )
+                            self._record_access(active_id, node, "verified")
                         step.update(
                             result="success",
                             phase="finished",
@@ -810,32 +937,65 @@ class FlowProvider:
                     except asyncio.CancelledError:
                         step.update(result="cancelled", phase="finished", cause="cancelled")
                         raise
+                    except (CredentialNotFound, _RouteUnavailable) as error:
+                        cause = (
+                            "credential_removed"
+                            if isinstance(error, CredentialNotFound)
+                            else str(error)
+                        )
+                        route.login_failed = cause in {"auth", "credential_removed"}
+                        step.update(
+                            result="skipped",
+                            phase="finished",
+                            cause=cause,
+                            action="Try another eligible account",
+                        )
+                        break
+                    except AccountBusy:
+                        route.busy = True
+                        step.update(
+                            result="skipped",
+                            phase="finished",
+                            cause="capacity_busy",
+                            action="Try another account for this model",
+                        )
+                        break
                     except Exception as error:
                         cause, action = classify(error)
+                        route.login_failed = cause == "auth"
+                        if (
+                            not route.login_failed
+                            and route.account_key
+                            and step.get("session_acquired_at")
+                        ):
+                            failed_accounts[account_attempt] = node.id
                         step.update(result="failed", phase="finished", cause=cause, action=action)
                         if mode == "real":
                             if cause == "auth":
                                 await self.runtime.broker.health(active_id, "auth_blocked")
+                            elif cause == "access" and route.account_key:
+                                self._record_access(active_id, node, "denied")
                             elif cause == "quota":
-                                self.runtime.store.set_state(
-                                    f"access:{active_id}:{node.model}:{node.reasoning_effort}",
-                                    {"status": "quota", "checked_at": time.time()},
-                                )
+                                self._record_access(active_id, node, "quota")
                                 cursor: BaseException | None = error
                                 retry_at, reset_at = time.time() + 30, None
+                                account_wide = False
                                 visited: set[int] = set()
                                 while cursor is not None and id(cursor) not in visited:
                                     visited.add(id(cursor))
                                     retry_at = getattr(cursor, "retry_at", retry_at)
                                     reset_at = getattr(cursor, "reset_at", reset_at)
+                                    account_wide |= getattr(
+                                        cursor, "quota_scope", None
+                                    ) == "account" or account_wide_limit(str(cursor))
                                     cursor = cursor.__cause__ or cursor.__context__
-                                self.runtime.store.set_state(
-                                    f"quota:{active_id}:{quota_scope}",
-                                    {
-                                        "until": reset_at or retry_at,
-                                        "reset_at": reset_at,
-                                        "cause": "quota",
-                                    },
+                                signal = {
+                                    "until": reset_at or retry_at,
+                                    "reset_at": reset_at,
+                                    "cause": "quota",
+                                }
+                                self.runtime.account_router.record_quota(
+                                    route, node.model, signal, account_wide=account_wide
                                 )
                         if strategy in {"v3", "v4"} and cause == "session_timeout":
                             timed_out_sessions.add(active_id)
@@ -851,6 +1011,7 @@ class FlowProvider:
             run["status"] = "cancelled"
             raise
         finally:
+            await routes.aclose()
             run["finished_at"] = time.time()
             self._publish_run(run)
 

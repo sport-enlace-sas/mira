@@ -1,0 +1,402 @@
+"""Choose a managed account within a flow node without changing its credential pointer."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from collections.abc import AsyncIterator, Collection
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+
+from mira.ai.catalog import CODEX_CATALOG_TTL
+from mira.ai.inference_slots import inference_slots
+from mira.ai.models import FlowNode
+from mira.ai.store import AIStore
+
+
+def quota_key(provider: str, model: str) -> str:
+    if provider == "claude-cli" and "fable" in model.lower():
+        return "claude-fable"
+    return model
+
+
+def account_wide_limit(detail: str) -> bool:
+    detail = detail.lower()
+    return any(
+        marker in detail
+        for marker in (
+            "account-wide quota",
+            "account-wide usage limit",
+            "account-wide rate limit",
+            "account usage limit",
+            "usage limit for your account",
+            "account rate limit",
+            "organization-wide quota",
+        )
+    )
+
+
+def effective_node(
+    node: FlowNode, provider: str, compact_walkthrough: bool, info: dict
+) -> FlowNode:
+    if (
+        compact_walkthrough
+        and provider == "codex-cli"
+        and node.model in {"gpt-6.1-sol", "gpt-6.2-sol"}
+        and node.reasoning_effort in {"high", "xhigh", "max"}
+        and (not info.get("reasoning_efforts") or "medium" in info["reasoning_efforts"])
+    ):
+        return node.model_copy(update={"reasoning_effort": "medium"})
+    return node
+
+
+@dataclass
+class AccountRoute:
+    connection: dict
+    credential: dict
+    reason: str
+    account_key: str = ""
+    remaining: float | None = None
+    signal: dict = field(default_factory=dict)
+    wait_for_slot: bool = True
+    busy: bool = False
+    login_failed: bool = False
+    access_rank: int = 0
+    detail: str = ""
+    selected_effort: str | None = None
+
+    @property
+    def credential_id(self) -> str:
+        return self.credential.get("id", "")
+
+    @property
+    def capacity_key(self) -> str:
+        # Commercial Claude keys on one billing connection share one service slot.
+        if self.account_key and self.connection["provider"] == "claude-cli":
+            return f"commercial-connection:{self.connection['id']}"
+        return self.account_key or self.credential_id
+
+    @property
+    def identities(self) -> set[str]:
+        return {self.account_key, *self.credential.get("account_aliases", [])}
+
+
+class AccountRouter:
+    def __init__(self, store: AIStore, codex_slots: int) -> None:
+        self.store = store
+        self.codex_slots = codex_slots
+        self.demand: dict[str, int] = {}
+
+    def configured(self, connection: dict, pinned: str | None = None) -> AccountRoute:
+        selected = pinned or connection["active_credential"]
+        credential = self.store.credential_metadata(selected) if selected else {}
+        route = AccountRoute(
+            connection, credential, "pinned_credential" if pinned else "configured"
+        )
+        if (
+            pinned
+            and credential["connection_id"] == connection["id"]
+            and connection["provider"] in {"codex-cli", "claude-cli"}
+        ):
+            mode = self.store.credential_auth_mode(pinned)
+            if (connection["provider"], mode) in {
+                ("codex-cli", "session"),
+                ("claude-cli", "api_key"),
+            }:
+                profile = self.store.credential_capacity(pinned, "")
+                route.account_key = profile["account_key"]
+                route.credential["account_aliases"] = profile.get("account_aliases", [])
+        return route
+
+    def candidates(
+        self,
+        node: FlowNode,
+        connection: dict,
+        flow_connections: set[str],
+        *,
+        compact_walkthrough: bool = False,
+    ) -> list[AccountRoute]:
+        primary = self.configured(connection)
+        provider = connection["provider"]
+        if (
+            not connection["enabled"]
+            or not primary.credential_id
+            or provider not in {"codex-cli", "claude-cli"}
+        ):
+            return [primary]
+        mode = self.store.credential_auth_mode(primary.credential_id)
+        # Subscription and metered credentials are separate commercial routes.
+        # Consumer Claude OAuth is never added to the service pool.
+        if (provider, mode) not in {("codex-cli", "session"), ("claude-cli", "api_key")}:
+            return [primary]
+
+        compatible = []
+        for other in self.store.connections():
+            if not other["enabled"] or any(
+                other[k] != connection[k] for k in ("provider", "base_url", "region")
+            ):
+                continue
+            if provider == "claude-cli" and other["id"] not in flow_connections:
+                continue
+            compatible.append(other)
+        members = self.store.routing_credentials_for([c["id"] for c in compatible])
+        possible = []
+        for other in compatible:
+            for item in members[other["id"]]:
+                if item["auth_mode"] == mode:
+                    possible.append(
+                        AccountRoute(
+                            other,
+                            item,
+                            "configured"
+                            if item["id"] == primary.credential_id
+                            else "alternate_account",
+                            account_key=item["account_key"],
+                        )
+                    )
+
+        now = time.time()
+        observations = self.store.account_capacities(
+            {r.account_key for r in possible}, node.model, now=now
+        )
+        keys = set()
+        for route in possible:
+            identifier = route.credential_id
+            keys.update(self._quota_keys(route, node.model))
+            keys.add(f"catalog:{identifier}")
+            keys.add(f"access:{identifier}:{node.model}:{node.reasoning_effort}")
+            if compact_walkthrough:
+                keys.add(f"access:{identifier}:{node.model}:medium")
+        states = self._states(keys)
+        result: list[AccountRoute] = []
+        for route in possible:
+            item = route.credential
+            if (item.get("expires_at") or float("inf")) <= now and not item.get("renewable"):
+                continue
+            identifier = route.credential_id
+            catalog = states.get(f"catalog:{identifier}", {})
+            info = next(
+                (item for item in catalog.get("models", []) if item["id"] == node.model), {}
+            )
+            recent = now - (catalog.get("checked_at") or 0) < CODEX_CATALOG_TTL
+            selected = effective_node(node, provider, compact_walkthrough, info if recent else {})
+            access = states.get(
+                f"access:{identifier}:{node.model}:{selected.reasoning_effort}", {}
+            ).get("status")
+            rank = self._access_rank(selected, access, catalog, now)
+            if rank is None:
+                continue
+            route.access_rank = rank
+            route.selected_effort = selected.reasoning_effort
+            observation = observations[route.account_key]
+            route.remaining = observation["remaining_percent"]
+            route.signal = self._signal(route, node.model, states, observation)
+            result.append(route)
+        if not result:
+            primary.reason = "account_unavailable"
+        return result or [primary]
+
+    @staticmethod
+    def _access_rank(node: FlowNode, access: str | None, catalog: dict, now: float) -> int | None:
+        """Prefer proven access, then discovery, then ready accounts with no evidence yet."""
+        if access == "denied":
+            return None
+        if access in {"verified", "quota"}:
+            return 0
+        if (
+            catalog.get("status") == "listed"
+            and now - (catalog.get("checked_at") or 0) < CODEX_CATALOG_TTL
+        ):
+            for item in catalog.get("models", []):
+                if item["id"] == node.model:
+                    efforts = item.get("reasoning_efforts") or []
+                    if (
+                        node.reasoning_effort == "off"
+                        or not efforts
+                        or node.reasoning_effort in efforts
+                    ):
+                        return 1
+                    return None
+            # Native discovery can omit models that accept real requests.
+        return 2
+
+    @staticmethod
+    def _quota_keys(route: AccountRoute, model: str) -> tuple[str, ...]:
+        scope = quota_key(route.connection["provider"], model)
+        legacy = f"quota:{route.credential_id}:{scope}"
+        if not route.account_key:
+            return (legacy,)
+        return (
+            legacy,
+            *(
+                f"account-quota:{identity}:{window}"
+                for identity in sorted(route.identities)
+                for window in (scope, "*")
+            ),
+            f"account-quota:{route.capacity_key}:*",
+        )
+
+    def record_quota(
+        self, route: AccountRoute, model: str, signal: dict, *, account_wide: bool
+    ) -> None:
+        scope = quota_key(route.connection["provider"], model)
+        keys = {f"quota:{route.credential_id}:{scope}"}
+        if route.account_key:
+            for identity in route.identities:
+                keys.add(f"account-quota:{identity}:{'*' if account_wide else scope}")
+            if account_wide:
+                keys.add(f"account-quota:{route.capacity_key}:*")
+        self.store.record_quota(keys, signal)
+
+    def _states(self, keys: Collection[str]) -> dict:
+        if not keys:
+            return {}
+        placeholders = ",".join("?" for _ in keys)
+        return {
+            key: json.loads(data)
+            for key, data in self.store.rows(
+                f"SELECT id,data FROM ai_state WHERE id IN ({placeholders})", tuple(keys)
+            )
+        }
+
+    def _signal(self, route: AccountRoute, model: str, states: dict, observed: dict) -> dict:
+        signals = [states.get(key, {}) for key in self._quota_keys(route, model)]
+        if until := observed.get("blocked_until"):
+            signals.append({"until": until, "reset_at": observed.get("resets_at")})
+        return max(signals, key=lambda signal: signal.get("until") or 0, default={})
+
+    def cooldown(self, route: AccountRoute, model: str) -> dict:
+        keys = self._quota_keys(route, model)
+        observed = (
+            self.store.credential_capacity(route.credential_id, model) if route.account_key else {}
+        )
+        return self._signal(route, model, self._states(keys), observed)
+
+    def unavailable(self, route: AccountRoute, node: FlowNode) -> str | None:
+        current = self.store.credential_metadata(route.credential_id)
+        selected = self.store.connection(route.connection["id"])
+        anchor = (
+            selected
+            if selected["id"] == node.connection_id
+            else self.store.connection(node.connection_id)
+        )
+        if not selected["enabled"] or not anchor["enabled"]:
+            return "connection_disabled"
+        if route.reason != "pinned_credential":
+            if current["status"] != "ready" or current.get("paused"):
+                return "auth"
+            if (
+                not anchor["active_credential"]
+                or self.store.credential_auth_mode(anchor["active_credential"])
+                != route.credential["auth_mode"]
+            ):
+                return "credential_changed"
+        if self.cooldown(route, node.model).get("until", 0) > time.time():
+            return "quota"
+        return None
+
+    def slots(self, route: AccountRoute) -> int:
+        return self.codex_slots if route.connection["provider"] == "codex-cli" else 1
+
+    @asynccontextmanager
+    async def inference_slot(
+        self, route: AccountRoute, preferred_slot: int | None
+    ) -> AsyncIterator[int | None]:
+        if not route.account_key:
+            yield preferred_slot
+            return
+        slots = sorted(range(self.slots(route)), key=lambda slot: slot != (preferred_slot or 1) - 1)
+        while True:
+            keys = sorted(route.identities | {route.capacity_key})
+            choices = [tuple(f"account-inference:{key}:{slot}" for key in keys) for slot in slots]
+            async with inference_slots(self.store, choices, wait=route.wait_for_slot) as index:
+                current = await asyncio.to_thread(
+                    self.store.credential_capacity, route.credential_id, ""
+                )
+                route.account_key = current["account_key"]
+                route.credential["account_aliases"] = current.get(
+                    "account_aliases", route.credential.get("account_aliases", [])
+                )
+                if route.identities.issubset(keys):
+                    yield slots[index] + 1
+                    return
+            # A native profile linked two previous identities during the wait.
+            # Release and acquire all aliases before starting the turn.
+
+    async def routes(
+        self,
+        order: list,
+        *,
+        pinned: str | None,
+        managed: bool,
+        flow_connections: set[str],
+        compact_walkthrough: bool,
+    ) -> AsyncIterator[tuple[int, int, FlowNode, AccountRoute]]:
+        for position, (index, node) in enumerate(order):
+            connection = self.store.connection(node.connection_id)
+            if pinned or not managed:
+                route = self.configured(connection, pinned)
+                if route.account_key and managed:
+                    route.signal = self.cooldown(route, node.model)
+                yield position, index, node, route
+                continue
+            candidates = await asyncio.to_thread(
+                self.candidates,
+                node,
+                connection,
+                flow_connections,
+                compact_walkthrough=compact_walkthrough,
+            )
+            if not candidates[0].account_key:
+                yield position, index, node, candidates[0]
+                continue
+            now = time.time()
+            candidates.sort(
+                key=lambda r: (
+                    r.signal.get("until", 0) > now,
+                    self.demand.get(r.capacity_key, 0) >= self.slots(r),
+                    r.access_rank,
+                    self.demand.get(r.capacity_key, 0) / self.slots(r),
+                    -(r.remaining if r.remaining is not None else 0),
+                    r.reason != "configured",
+                )
+            )
+            accounts = {}
+            for route in candidates:
+                accounts.setdefault(route.account_key, []).append(route)
+            options = [logins.pop(0) for logins in accounts.values()]
+            count = len(options)
+            primary = next((r for r in candidates if r.reason == "configured"), None)
+            for number, route in enumerate(options):
+                # Try any other account before waiting behind a busy one.
+                route.wait_for_slot = count == 1 or number >= count
+                if route.reason == "configured":
+                    route.detail = "preferred_account"
+                elif number:
+                    route.detail = "previous_account_unavailable"
+                elif primary is None:
+                    route.detail = "preferred_account_unavailable"
+                elif primary.signal.get("until", 0) > now:
+                    route.detail = "preferred_account_quota"
+                elif self.demand.get(primary.capacity_key, 0) >= self.slots(primary):
+                    route.detail = "preferred_account_busy"
+                elif route.access_rank < primary.access_rank:
+                    route.detail = "model_access"
+                else:
+                    route.detail = "available_capacity"
+                capacity_key = route.capacity_key
+                self.demand[capacity_key] = self.demand.get(capacity_key, 0) + 1
+                try:
+                    yield position, index, node, route
+                finally:
+                    self.demand[capacity_key] -= 1
+                    if not self.demand[capacity_key]:
+                        del self.demand[capacity_key]
+                if route.busy:
+                    route.busy = False
+                    options.append(route)
+                elif route.login_failed and accounts.get(route.account_key):
+                    # Authentication belongs to the login. Quota and model
+                    # failures belong to its account and must not be replayed.
+                    options.insert(number + 1, accounts[route.account_key].pop(0))
