@@ -223,6 +223,8 @@ class ActivityResponse(BaseModel):
 
 class ReviewAuditResult(BaseModel):
     conclusion: str
+    strategy_revision: str | None = None
+    review_version: str | None = None
     files_reviewed: int | None = None
     files_total: int | None = None
     findings_count: int | None = None
@@ -312,6 +314,7 @@ class FindingVerificationSummary(BaseModel):
 class ReviewJobModel(BaseModel):
     id: int
     trial_arm: str | None = None
+    review_strategy: str = ""
     platform: str
     owner: str
     repo: str

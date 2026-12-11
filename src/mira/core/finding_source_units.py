@@ -177,7 +177,7 @@ def select_units(tree, path, source, pointers, question, vocabulary, *, target, 
             and re.search(r"(?<![\w$])" + re.escape(span.name.casefold()) + r"(?![\w$])", question)
         ):
             selected[span] = None
-        elif span.kind == "test" and target:
+        elif span.kind == "test" and target and vocabulary:
             # A review can describe a differently worded or translated test. Prefer its
             # title, then distinctive setup/assertion text inside the callback.
             title = set(re.findall(r"\w+", span.name.casefold()))
@@ -209,21 +209,24 @@ class UnitPage:
     # A long source line is contiguous slices in successive pages, in Unicode code points.
     fragment: tuple[int, int, int] | None = None  # start (inclusive), stop (exclusive), full length
 
-    def record(self, dossier, covered, offsets):
+    def record(self, dossier, covered, offsets, supplement=()):
+        """Record only source actually present in this prompt. Return whether it adds evidence."""
         visible = {
             (ref.repository, ref.sha, ref.path, n): code
             for ref in dossier
             for n, code in _numbered_source_lines(ref)
         }
+        changed = False
         for ref in self.refs:
             path = (ref.repository, ref.sha, ref.path)
             for n, code in _numbered_source_lines(ref):
                 if visible.get((*path, n)) != code:
                     raise ValueError("Pinned source page did not fit in the verifier dossier")
+                if n in covered[path]:
+                    continue
+                changed = True
                 if self.fragment:
                     start, stop, length = self.fragment
-                    if n in covered[path]:
-                        continue
                     if start != offsets.get((*path, n), 0):
                         raise ValueError("Noncontiguous pinned source line")
                     if stop < length:
@@ -231,6 +234,15 @@ class UnitPage:
                         continue
                     offsets.pop((*path, n), None)
                 covered[path].add(n)
+        # A budgeted dossier may omit a supplement or carry only a quote from a
+        # long line. Count a supplementary line only when its full text is visible.
+        for ref in supplement:
+            path = (ref.repository, ref.sha, ref.path)
+            for n, code in _numbered_source_lines(ref):
+                if n not in covered[path] and visible.get((*path, n)) == code:
+                    covered[path].add(n)
+                    changed = True
+        return changed
 
     def description(self):
         if not self.fragment:
@@ -243,7 +255,7 @@ class UnitPage:
         )
 
 
-def unit_pages(units):
+def unit_pages(units, budget=_PAGE_CHARS):
     """Page every line of an identified unit, including arbitrarily long redacted lines."""
     page = []
     cost = 0
@@ -254,7 +266,7 @@ def unit_pages(units):
         for n in range(span.start, span.end + 1):
             line = unit.lines[n - 1]
             prefix = f"{n}: "
-            piece_size = _PAGE_CHARS - header - len(prefix) - 1
+            piece_size = budget - header - len(prefix) - 1
             if len(line) > piece_size:
                 if rows:
                     page.append(_page_ref(unit, rows))
@@ -267,7 +279,7 @@ def unit_pages(units):
                     yield UnitPage([ref], (start, stop, len(line)))
                 continue
             item = prefix + line
-            if cost + len(item) + 1 + (0 if rows else header) > _PAGE_CHARS:
+            if cost + len(item) + 1 + (0 if rows else header) > budget:
                 if rows:
                     page.append(_page_ref(unit, rows))
                 yield UnitPage(page)

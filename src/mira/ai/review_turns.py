@@ -22,17 +22,16 @@ class ReviewTurns:
         self.capacity = capacity
         self.foreground: OrderedDict[str, deque[asyncio.Future]] = OrderedDict()
         self.background: OrderedDict[str, deque[asyncio.Future]] = OrderedDict()
-        self._active: dict[asyncio.Future, tuple[int, float, bool]] = {}
+        self._active: dict[asyncio.Future, tuple[int, float, bool, str]] = {}
         self.turn = 0
         self.last: dict[bool, str] = {}
         self._clock = clock
         self._queued: dict[asyncio.Future, float] = {}
         self._ranks: dict[asyncio.Future, int] = {}
-        # One admitted request per PR and phase on this credential. Remaining
-        # chunks wait locally, outside the broker. FIFO between the two phases
-        # alternates security and review whenever both have work.
-        self._admission: dict[tuple[str, bool, str], asyncio.Lock] = {}
-        self._users: dict[tuple[str, bool, str], int] = {}
+        # Admit a bounded number of requests for each PR and phase. Other chunks
+        # wait here, outside the broker, so another PR can take its next turn.
+        self._admission: dict[tuple[str, bool, str, int], asyncio.Semaphore] = {}
+        self._users: dict[tuple[str, bool, str, int], int] = {}
         self._credit = 0.0
         self._last_background = False
 
@@ -67,7 +66,8 @@ class ReviewTurns:
                 ranks = self._queued if now - oldest >= _MAX_WAIT else self._ranks
                 pr = min(lane, key=lambda key: ranks[lane[key][0]])
             else:
-                pr = next(iter(lane))
+                active_prs = {entry[3] for entry in self._active.values()}
+                pr = next((key for key in lane if key not in active_prs), next(iter(lane)))
             waiting = lane.pop(pr)
             ticket = waiting.popleft()
             if waiting:
@@ -78,7 +78,7 @@ class ReviewTurns:
                 continue
             occupied = {entry[0] for entry in self._active.values()}
             slot = next(i for i in range(1, self.capacity + 1) if i not in occupied)
-            self._active[ticket] = (slot, now, background)
+            self._active[ticket] = (slot, now, background, pr)
             self._last_background = background
             self.last[background] = pr
             self.turn += 1
@@ -90,14 +90,21 @@ class ReviewTurns:
 
     @asynccontextmanager
     async def acquire(
-        self, pr: str, *, background: bool, rank: int = 0, phase: str = ""
+        self,
+        pr: str,
+        *,
+        background: bool,
+        rank: int = 0,
+        phase: str = "",
+        parallel_batches: bool = False,
     ) -> AsyncIterator[int]:
         if phase not in {"security", "review"}:
             async with self._ticket(pr, background, rank) as slot:
                 yield slot
             return
-        key = (pr, background, phase)
-        gate = self._admission.setdefault(key, asyncio.Lock())
+        limit = self.capacity if parallel_batches and not background else 1
+        key = (pr, background, phase, limit)
+        gate = self._admission.setdefault(key, asyncio.Semaphore(limit))
         self._users[key] = self._users.get(key, 0) + 1
         try:
             async with gate, self._ticket(pr, background, rank) as slot:

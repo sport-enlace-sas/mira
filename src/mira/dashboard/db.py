@@ -538,6 +538,8 @@ class ReviewJob:
     historical: bool = False
     base_sha: str = ""
     publish_on_return: bool = False
+    review_strategy: str = ""
+    audit_generation: int = 0
 
 
 @dataclass
@@ -570,6 +572,7 @@ class ReviewJobStatus:
     updated_at: float
     base_sha: str = ""
     historical: bool = False
+    review_strategy: str = ""
 
 
 _REVIEW_OBSERVATION_SCHEMA = """
@@ -770,6 +773,8 @@ class AppDatabase:
         for name, definition in (
             ("base_sha", "TEXT NOT NULL DEFAULT ''"),
             ("snapshot_data", "TEXT NOT NULL DEFAULT ''"),
+            ("review_strategy", "TEXT NOT NULL DEFAULT ''"),
+            ("audit_generation", "INTEGER NOT NULL DEFAULT 0"),
             ("historical", "INTEGER NOT NULL DEFAULT 0"),
             ("publish_on_return", "INTEGER NOT NULL DEFAULT 0"),
             ("deferred_full_reaudit", "INTEGER NOT NULL DEFAULT 0"),
@@ -940,6 +945,12 @@ class AppDatabase:
                 )
                 cur.execute(
                     "ALTER TABLE mira_review_jobs ADD COLUMN IF NOT EXISTS snapshot_data TEXT NOT NULL DEFAULT ''"
+                )
+                cur.execute(
+                    "ALTER TABLE mira_review_jobs ADD COLUMN IF NOT EXISTS review_strategy TEXT NOT NULL DEFAULT ''"
+                )
+                cur.execute(
+                    "ALTER TABLE mira_review_jobs ADD COLUMN IF NOT EXISTS audit_generation INTEGER NOT NULL DEFAULT 0"
                 )
                 cur.execute(
                     "ALTER TABLE mira_review_jobs ADD COLUMN IF NOT EXISTS base_sha TEXT NOT NULL DEFAULT ''"
@@ -1749,6 +1760,7 @@ class AppDatabase:
         base_sha: str = "",
         trial_assignment: Assignment | None = None,
         trial_base: str = "",
+        review_strategy: str = "",
     ) -> bool:
         """Queue each immutable pair once. Legacy jobs keep their head-only identity."""
         if trial_assignment and not re.fullmatch(r"[0-9a-f]{40}", trial_base):
@@ -1834,17 +1846,19 @@ class AppDatabase:
                         "AND snapshot_data<>'' AND historical=0 AND status='running'",
                         (*key, head_sha, base_sha),
                     )
+            fresh_audit = legacy_manual or (manual_since is not None and not resume)
             execute(
                 "INSERT INTO mira_review_jobs (platform, owner, repo, pr_number, head_sha,base_sha, pr_url, "
                 "pr_title, installation_id, is_private, force_full_review, status, "
-                "next_attempt_at, created_at, updated_at,snapshot_data,version_time,historical) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?) "
+                "next_attempt_at, created_at, updated_at,snapshot_data,version_time,historical,review_strategy,audit_generation) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(platform, owner, repo, pr_number, head_sha,base_sha) DO UPDATE SET "
                 "status=CASE WHEN mira_review_jobs.status='cancelling' THEN 'cancelling' ELSE 'pending' END, "
                 "attempts=CASE WHEN mira_review_jobs.status='cancelling' THEN mira_review_jobs.attempts ELSE 0 END, "
                 "error=CASE WHEN mira_review_jobs.status='cancelling' THEN 'pr_reopen_requested' ELSE '' END, "
                 "next_attempt_at=excluded.next_attempt_at, "
                 "force_full_review=excluded.force_full_review, "
+                "audit_generation=mira_review_jobs.audit_generation+excluded.audit_generation, "
                 "historical=excluded.historical, "
                 "version_time=CASE WHEN excluded.version_time>mira_review_jobs.version_time "
                 "THEN excluded.version_time ELSE mira_review_jobs.version_time END, "
@@ -1863,13 +1877,15 @@ class AppDatabase:
                     pr_title,
                     installation_id,
                     int(is_private) if sqlite else is_private,
-                    legacy_manual or (manual_since is not None and not resume),
+                    fresh_audit,
                     now + defer_seconds,
                     now,
                     now,
                     snapshot_data,
                     version_time,
                     historical,
+                    review_strategy if snapshot_data and not trial_assignment else "",
+                    int(fresh_audit),
                     allow_reopen,
                     authoritative,
                     reaudit and manual_since is not None,
@@ -1961,12 +1977,13 @@ class AppDatabase:
         claim = (
             "status='running', attempts=CASE WHEN deferred_full_reaudit=1 THEN 1 ELSE attempts+1 END, "
             "force_full_review=CASE WHEN deferred_full_reaudit=1 THEN TRUE ELSE force_full_review END, "
+            "audit_generation=audit_generation+deferred_full_reaudit, "
             "publish_on_return=CASE WHEN deferred_full_reaudit=1 THEN 0 ELSE publish_on_return END, "
             "deferred_full_reaudit=0, error='', provider_used='', fallback_used=FALSE, models_attempted=''"
         )
         fields = (
             "platform,owner,repo,pr_number,head_sha,pr_url,pr_title,installation_id,is_private,"
-            "attempts,force_full_review,snapshot_data,historical,base_sha,publish_on_return"
+            "attempts,force_full_review,snapshot_data,historical,base_sha,publish_on_return,review_strategy,audit_generation"
         )
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
@@ -1993,7 +2010,9 @@ class AppDatabase:
             self._pg_commit()
         if row is None:
             return None
-        return ReviewJob(*row[:11], bool(row[11]), row[12], bool(row[13]), row[14], bool(row[15]))
+        return ReviewJob(
+            *row[:11], bool(row[11]), row[12], bool(row[13]), row[14], bool(row[15]), *row[16:]
+        )
 
     def has_claimable_review_jobs(self, *, current_only: bool = False) -> bool:
         scope = "AND historical=0 " if current_only else ""
@@ -2473,7 +2492,7 @@ class AppDatabase:
     def get_review_job_request(self, job_id: int) -> ReviewJob | None:
         sql = (
             "SELECT id,platform,owner,repo,pr_number,head_sha,pr_url,pr_title,"
-            "installation_id,is_private,attempts,force_full_review,snapshot_data,historical,base_sha,publish_on_return "
+            "installation_id,is_private,attempts,force_full_review,snapshot_data,historical,base_sha,publish_on_return,review_strategy,audit_generation "
             "FROM mira_review_jobs WHERE id=?"
         )
         if self._backend == "sqlite":
@@ -2585,7 +2604,7 @@ class AppDatabase:
         columns = (
             "id,platform,owner,repo,pr_number,head_sha,pr_url,pr_title,status,attempts,error,"
             "provider_used,fallback_used,models_attempted,audit_duration_ms,input_tokens,output_tokens,"
-            "ocr_status,ocr_version,ocr_duration_ms,ocr_error,next_attempt_at,created_at,updated_at,base_sha,historical"
+            "ocr_status,ocr_version,ocr_duration_ms,ocr_error,next_attempt_at,created_at,updated_at,base_sha,historical,review_strategy"
         )
         order = "created_at DESC, id DESC"
         if prioritize_active:
@@ -2634,6 +2653,7 @@ class AppDatabase:
                 updated_at=float(row[23]),
                 base_sha=row[24],
                 historical=bool(row[25]),
+                review_strategy=row[26],
             )
             for row in rows
         ]

@@ -146,7 +146,8 @@ async def finding_context(
         "installation_id": installation_id,
         "marker_base_sha": pr.base_sha,
         "bot_name": bot_name,
-        "trial_arm": trial_arm,
+        "trial_arm": trial_arm if trial_arm != "v4" else "",
+        "review_version": manifest.get("review_version") or trial_arm,
         "scope": scope,
         "baseline": baseline,
     }
@@ -174,8 +175,16 @@ def preserve_verified_narrative(
     )
 
 
-def rebind_narrative(store, job_id: int, pr: PRInfo, comment_id: int, manifest_id: str) -> bool:
-    """Keep completed narrative and fence an old in-flight writer on a manual re-audit."""
+def rebind_narrative(
+    store,
+    job_id: int,
+    pr: PRInfo,
+    comment_id: int,
+    manifest_id: str,
+    *,
+    private_installation: int | None = None,
+) -> bool:
+    """Bind a saved narrative to its exact public audit and preserve its generated content."""
     with store.transaction(write=True) as cur:
         lock = "" if store.db._backend == "sqlite" else " FOR UPDATE"
         cur.execute(
@@ -188,18 +197,41 @@ def rebind_narrative(store, job_id: int, pr: PRInfo, comment_id: int, manifest_i
         report = json.loads(raw)
         old_pr = report["pr"]
         fields = ("owner", "repo", "number", "base_sha", "head_sha")
-        if report.get("comment_id") != comment_id or any(
-            old_pr[k] != getattr(pr, k) for k in fields
+        if any(old_pr[k] != getattr(pr, k) for k in fields):
+            return False
+        if private_installation is not None and (
+            report.get("installation_id") != private_installation
+            or report.get("marker_base_sha") != pr.base_sha
+            or status == "cancelled"
         ):
             return False
-        if report.get("coverage_manifest_id") == manifest_id:
+        old_comment = report.get("comment_id")
+        from_private = private_installation is not None and old_comment is None
+        if not from_private and old_comment != comment_id:
+            return False
+        if old_comment == comment_id and report.get("coverage_manifest_id") == manifest_id:
             return True
+        if from_private:
+            report.update(comment_id=comment_id, publication="dashboard")
+            if status in {"completed", "partial", "failed"}:
+                report["private_terminal_status"] = status
+                report["failures"] = 0
+                status = "pending"
+            # A running private writer adopts this destination at its next durable write.
+        elif status == "running":
+            status = "pending"  # Fence a writer holding the previous public manifest.
         report["coverage_manifest_id"] = manifest_id
         cur.execute(
             store.sql(
-                "UPDATE ai_review_reports SET data=?,status=?,next_attempt_at=? WHERE job_id=?"
+                "UPDATE ai_review_reports SET data=?,summary_data=?,status=?,next_attempt_at=? WHERE job_id=?"
             ),
-            (json.dumps(report), "pending" if status == "running" else status, time.time(), job_id),
+            (
+                json.dumps(report),
+                json.dumps(store._review_report_projection(report)),
+                status,
+                time.time(),
+                job_id,
+            ),
         )
         return True
 
@@ -296,6 +328,7 @@ async def _consume_finding(store, app_auth, claim):
             llm.shared.update(
                 job_id=str(claim["job_id"]),
                 live_trial=context.get("trial_arm"),
+                review_strategy=context.get("review_version") or context.get("trial_arm"),
                 adaptive_audit=True,
                 background=True,
                 audit_trace=meter,

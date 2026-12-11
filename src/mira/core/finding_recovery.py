@@ -10,6 +10,7 @@ import sys
 from collections import defaultdict
 from functools import partial
 
+from mira.core.batch_checkpoints import V4_REVISION, checkpoint_prefix
 from mira.core.finding_work import finding_context, finding_from_record, queue_records
 from mira.core.passes import pending_finding_verdict
 from mira.core.review_reports import audit_comment_marker
@@ -57,6 +58,22 @@ def recovery_records(rows, checkpoint_comments, machine_findings):
             record["evidence_request"] = _verdict_text(redact_evidence(decision["reason"]), 1200)
         records[key] = record
     return records
+
+
+def checkpoint_comments(manifest: dict, prefix: str, checkpoints: dict) -> list[dict]:
+    batches = checkpoints.values()
+    if manifest.get("review_version") == "v4":
+        # Fresh audits of the same pair share a prefix. The immutable manifest
+        # names the precise review and security batches that backed its claims.
+        recorded = [("review", row) for row in manifest.get("groups", [])]
+        recorded.extend((row.get("stage"), row) for row in manifest.get("pass_batches", []))
+        keys = [
+            f"{prefix}{stage}:{row['batch_digest']}"
+            for stage, row in recorded
+            if stage and row.get("batch_digest")
+        ]
+        batches = [checkpoints[key] for key in dict.fromkeys(keys) if key in checkpoints]
+    return [comment for batch in batches for comment in batch.get("comments", [])]
 
 
 async def recover_pending(
@@ -135,10 +152,14 @@ async def recover_pending(
         or snapshot.policy_digest != manifest["policy_digest"]
     ):
         raise ValueError("Original policy or merge base could not be verified")
-    arm = "v3" if manifest.get("strategy_revision") not in ("bounded", None) else "v1"
-    prefix = f"{arm}:{repo}:{pr.number}:{pr.base_sha}:{pr.head_sha}:"
+    arm = manifest.get("review_version") or (
+        "v3" if manifest.get("strategy_revision") not in ("bounded", None) else "v1"
+    )
+    prefix = checkpoint_prefix(
+        arm, pr, installation, revision=manifest.get("strategy_revision") or V4_REVISION
+    )
     checkpoints = await asyncio.to_thread(store.load_review_checkpoints, prefix)
-    comments = [c for batch in checkpoints.values() for c in batch.get("comments", [])]
+    comments = checkpoint_comments(manifest, prefix, checkpoints)
     machine = await scan_secrets((await asyncio.to_thread(parse_diff, snapshot.diff)).files)
     records = recovery_records(rows, comments, machine)
     if len(records) != len(rows):

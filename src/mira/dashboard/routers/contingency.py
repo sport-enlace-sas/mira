@@ -123,7 +123,10 @@ def enqueue_resolved_review(
             author=target.author,
         )
         snapshot.update(
-            snapshot_data=json.dumps(asdict(info)), version_time=received_at, base_sha=target.base
+            snapshot_data=json.dumps(asdict(info)),
+            version_time=received_at,
+            base_sha=target.base,
+            review_strategy=config.review.exact_review_strategy,
         )
     queued = dashboard._app_db.enqueue_review_job(
         owner=target.owner,

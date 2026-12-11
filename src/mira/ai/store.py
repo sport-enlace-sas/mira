@@ -491,7 +491,9 @@ class AIStore(FindingThreadOutbox):
         return json.loads(rows[0][0]) if rows else None
 
     def enqueue_review_report(self, job_id: int, report: dict) -> None:
-        if report.get("trial_arm") == "v3" and "repair_attempt" in report:
+        if "repair_attempt" in report and (
+            report.get("trial_arm") == "v3" or report.get("review_version") == "v4"
+        ):
             prior = self.review_report_summaries([job_id]).get(job_id)
             if (
                 not prior
@@ -575,10 +577,36 @@ class AIStore(FindingThreadOutbox):
     def update_review_report(
         self, job_id: int, attempt: int, report: dict, *, status: str, delay: int = 0
     ) -> bool:
-        return bool(
-            self.execute(
-                "UPDATE ai_review_reports SET status=?,next_attempt_at=?,data=?,summary_data=? "
-                "WHERE job_id=? AND status='running' AND attempts=?",
+        with self.transaction(write=True) as cur:
+            if report.get("comment_id") is None:
+                lock = "" if self.db._backend == "sqlite" else " FOR UPDATE"
+                cur.execute(
+                    self.sql(
+                        "SELECT data FROM ai_review_reports WHERE job_id=? AND status='running' AND attempts=?"
+                        + lock
+                    ),
+                    (job_id, attempt),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return False
+                bound = json.loads(row[0])
+                if bound.get("comment_id") is not None:
+                    # A private audit became public during inference or its final write.
+                    # Keep that inference and deliver it to the registered comment.
+                    report.update(
+                        comment_id=bound["comment_id"],
+                        coverage_manifest_id=bound["coverage_manifest_id"],
+                    )
+                    if status in {"completed", "partial", "failed"}:
+                        report["private_terminal_status"] = status
+                        report["failures"] = 0
+                        status, delay = "pending", 0
+            cur.execute(
+                self.sql(
+                    "UPDATE ai_review_reports SET status=?,next_attempt_at=?,data=?,summary_data=? "
+                    "WHERE job_id=? AND status='running' AND attempts=?"
+                ),
                 (
                     status,
                     time.time() + delay,
@@ -588,7 +616,7 @@ class AIStore(FindingThreadOutbox):
                     attempt,
                 ),
             )
-        )
+            return bool(cur.rowcount)
 
     @staticmethod
     def _review_report_projection(info: dict) -> dict:

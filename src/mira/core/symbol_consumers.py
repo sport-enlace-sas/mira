@@ -8,6 +8,7 @@ import hashlib
 import os
 import re
 import subprocess
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
@@ -139,6 +140,7 @@ def consumer_uses(
     symbols: list[str],
     *,
     exclude: tuple[str, ...] = (),
+    ignored_path: Callable[[str], object] | None = None,
 ) -> list[dict]:
     names = [name for name in symbols if _IDENTIFIER.fullmatch(name)]
     if not names:
@@ -165,7 +167,7 @@ def consumer_uses(
     pattern = re.compile(r"(?<![\w$])(" + "|".join(map(re.escape, names)) + r")(?![\w$])")
     selected: dict[tuple[str, bool], tuple[tuple[int, ...], dict]] = {}
     for path in paths:
-        if path in ignored:
+        if path in ignored or (ignored_path is not None and ignored_path(path)):
             continue
         source = git("show", f"{sha}:{path}").decode("utf-8", errors="replace")
         if not pattern.search(source):

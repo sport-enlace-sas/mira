@@ -456,7 +456,7 @@ def list_review_jobs(limit: int = 200, prioritize_active: bool = False) -> list[
     jobs = _api._app_db.list_review_jobs(limit, prioritize_active=prioritize_active)
     store = get_store(_api._app_db)
     job_ids = [job.id for job in jobs]
-    trial_arms = job_arms(_api._app_db, job_ids) if configured_trial() else {}
+    trial_arms = job_arms(_api._app_db, job_ids)
     traces = store.review_traces(job_ids)
     deliveries = store.review_report_summaries([job.id for job in jobs if job.base_sha])
     summaries = {

@@ -110,11 +110,19 @@ def build_coverage_manifest(pr: PRInfo, payload: dict, *, job_id: int | None = N
         "groups": payload.get("groups") or [],
         "pass_batches": payload.get("pass_batches") or [],
         **(
-            {"review_version": "v3", "recoveries": payload.get("recoveries") or []}
-            if payload.get("review_version") == "v3"
+            {
+                "review_version": payload["review_version"],
+                "recoveries": payload.get("recoveries") or [],
+            }
+            if payload.get("review_version") in {"v3", "v4"}
             else ({"recoveries": payload["recoveries"]} if payload.get("recoveries") else {})
         ),
         "strategy_revision": payload.get("strategy_revision"),
+        **(
+            {"audit_generation": payload.get("audit_generation", 0)}
+            if payload.get("review_version") == "v4"
+            else {}
+        ),
         "estimate": payload.get("estimate"),
         "metrics": payload.get("metrics"),
         "related_context": related_context,
@@ -229,6 +237,8 @@ async def save_coverage_manifest(
             report["finding_verification"].get("prior_findings", []),
             report["counts"],
         ]
+        if report.get("review_version") == "v4":
+            identity.extend(["v4", report["strategy_revision"], report["audit_generation"]])
         report_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:32]
         report["id"] = report_id
         if report["url"]:

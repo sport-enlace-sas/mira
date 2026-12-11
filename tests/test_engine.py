@@ -403,12 +403,13 @@ class TestReviewEngine:
         ("arm", "private_consumer", "exact"),
         [
             ("v3", False, True),
+            ("v4", False, True),
             ("v3", True, True),
             ("v3", False, False),
             ("v1", False, True),
             ("", False, True),
         ],
-        ids=["v3", "v3-private-consumer", "v3-no-snapshot", "v1", "unassigned"],
+        ids=["v3", "v4", "v3-private-consumer", "v3-no-snapshot", "v1", "unassigned"],
     )
     async def test_adaptive_review_finishes_check_before_narrative_is_enqueued(
         self, mock_llm, mock_provider, monkeypatch, arm, sample_diff_text, private_consumer, exact
@@ -500,7 +501,13 @@ class TestReviewEngine:
             assert "initial_product_summary" not in entry
             assert change not in str(entry["messages"])
             assert change not in mock_provider.update_comment.await_args.args[2]
-        elif arm == "v3" and exact:
+        elif arm in {"v3", "v4"} and exact:
+            if arm == "v4":
+                assert (entry["review_version"], entry["trial_arm"], entry["compact_report"]) == (
+                    "v4",
+                    "",
+                    True,
+                )
             assert entry["initial_product_summary"] == change
             assert change in mock_provider.update_comment.await_args.args[2]
             messages = mock_llm.review.await_args.args[0]
@@ -4221,3 +4228,653 @@ async def test_queue_is_bound_to_original_report_and_check_through_the_review_en
     mock_provider.finish_check_run.assert_not_awaited()
     assert "Verifying findings" in mock_provider.update_comment.await_args.args[2]
     mock_provider.post_review.assert_not_awaited()
+
+
+_V4_PATCH = (
+    "diff --git a/src/labels/formatter.ts b/src/labels/formatter.ts\n"
+    "--- a/src/labels/formatter.ts\n+++ b/src/labels/formatter.ts\n@@ -1 +1 @@\n"
+    '-export const formatLabel = () => "draft";\n+export const formatLabel = () => "ready";\n'
+)
+
+
+@pytest.fixture
+def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
+    from mira.ai.api import get_store
+    from mira.core.flow_orchestrator import active_review_group
+    from mira.core.review_snapshot import ChangedPath, ReviewSnapshot
+    from mira.dashboard import api
+    from mira.dashboard.db import AppDatabase
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path / "indexes"))
+    db = AppDatabase(str(tmp_path / "reviews.db"), admin_password="local-test-password")
+    monkeypatch.setattr(api, "_app_db", db)
+    store = get_store(db)
+    mock_provider.get_file_history.return_value = {}
+    mock_provider.find_consumer_uses.return_value = []
+    mock_provider.get_file_content.return_value = ""
+    mock_provider.get_repo_tree.return_value = []
+    mock_provider.find_bot_comment.return_value = 731
+    mock_provider.start_check_run.return_value = 823
+    mock_llm.snapshot = {
+        "review": {
+            "id": "review-flow",
+            "version": 1,
+            "nodes": [{"id": "backup", "model": "review-backup"}],
+        }
+    }
+    mock_llm.shared = {"review_strategy": "v4"}
+    config = MiraConfig()
+    config.review.exact_coverage = True
+    config.review.code_context = config.review.agentic_tools = config.review.walkthrough = False
+    config.review.overlap.enabled = False
+    config.review.security_pass = True
+
+    async def review(messages):
+        trace = mock_llm.shared["audit_trace"]
+        group, batch = active_review_group.get()
+        if group == mock_llm.shared.get("timeout_flow"):
+            raise TimeoutError("The provider did not finish this batch")
+        generation = mock_llm.shared["generation"]
+        trace.observe(
+            {
+                "id": f"call-{trace.job_id}-{batch}" + (f"-g{generation}" if generation else ""),
+                "job_id": str(trace.job_id),
+                "scenario": "review",
+                "mode": mock_llm.shared.get("mode", "real"),
+                "review_group": group,
+                "review_batch": batch,
+                "status": "success",
+                "flow_id": "review-flow",
+                "flow_version": mock_llm.snapshot["review"]["version"],
+                "created_at": trace.started_at,
+                "finished_at": trace.started_at,
+                "steps": [
+                    {
+                        "node_id": "backup",
+                        "provider": "test",
+                        "model": "review-backup",
+                        "result": "success",
+                    }
+                ],
+            }
+        )
+        return mock_llm.shared.get(
+            "response",
+            '{"comments":[],"key_issues":[],"summary":"OK","metadata":{"reviewed_files":1}}',
+        )
+
+    mock_llm.review.side_effect = review
+
+    async def run(
+        head,
+        job,
+        *,
+        patch=_V4_PATCH,
+        exclusions=(),
+        base="b",
+        merge_base="c",
+        fresh=False,
+        retry=False,
+        generation=0,
+        expected_failed_paths=(),
+        private=False,
+        restore_private=False,
+        publish_guard=None,
+    ):
+        pr = replace(
+            mock_provider.get_pr_info.return_value,
+            head_sha=head if len(head) == 40 else head * 40,
+            base_sha=base * 40,
+        )
+        mock_provider.find_bot_comment.return_value = 1000 + job
+        mock_provider.start_check_run.return_value = 2000 + job
+        mock_provider.get_review_snapshot.return_value = ReviewSnapshot(
+            patch,
+            tuple(ChangedPath(f.path) for f in parse_diff(patch).files),
+            exclusions,
+            merge_base * 40,
+            route_files=(),
+        )
+        trace = ReviewTrace(SimpleNamespace(store=store, submit=MagicMock()), job, 1, 1)
+        mock_llm.shared.update(audit_trace=trace, generation=generation)
+        engine = ReviewEngine(
+            config,
+            mock_llm,
+            provider=mock_provider,
+            trace=trace,
+            installation_id=91,
+            resume_checkpoints=not fresh or retry,
+            reuse_previous_heads=not fresh,
+            can_publish=publish_guard or (lambda: not private),
+            private_delivery_guard=lambda: private,
+        )
+        engine.trial_arm = "v4"
+        engine.audit_generation = generation
+        engine.restore_private_report = restore_private
+        result = await engine.review_pr(pr.url, pr_info=pr)
+        run.last_result = result
+        trace.finish("completed")
+        assert result.coverage_manifest and set(result.failed_paths) == set(expected_failed_paths)
+        return result.coverage_manifest, trace.result
+
+    run.config = config
+    return run
+
+
+@pytest.mark.parametrize("state", ["pending", "completed", "in_flight"])
+async def test_v4_redelivery_publishes_the_saved_private_narrative_once(
+    v4_review_job, mock_provider, monkeypatch, state
+):
+    from mira.ai.api import get_store
+    from mira.core.report_delivery import attempt_report_delivery
+    from mira.dashboard import api
+
+    monkeypatch.setenv("MIRA_PUBLIC_ORIGIN", "https://mira.example.com")
+    v4_review_job.config.review.walkthrough = True
+    v4_review_job.config.review.walkthrough_sequence_diagram = False
+    job = 713
+    store = get_store(api._app_db)
+    first, _ = await v4_review_job("a", job, private=True)
+    assert store.review_report_summaries([job])[job]["publication"] == "dashboard"
+    started, finish = asyncio.Event(), asyncio.Event()
+    if state != "in_flight":
+        finish.set()
+
+    async def generate(*args, **kwargs):
+        started.set()
+        await finish.wait()
+        return json.dumps(
+            {
+                "summary": "Editors can update catalog labels.",
+                "flow_diagrams": [
+                    {"id": group["flow"], "reason": "Label copy only."} for group in first["groups"]
+                ],
+            }
+        )
+
+    narrative = SimpleNamespace(complete_with_tools=AsyncMock(side_effect=generate))
+    active_task = None
+    if state != "pending":
+        active_task = asyncio.create_task(
+            attempt_report_delivery(store, *store.claim_review_report(), mock_provider, narrative)
+        )
+        await asyncio.wait_for(started.wait(), 5)
+        if state == "completed":
+            await active_task
+            assert store.review_report_summaries([job])[job]["status"] == "completed"
+
+    body = ""
+
+    async def update(pr, comment_id, markdown):
+        nonlocal body
+        assert (pr.base_sha, pr.head_sha, comment_id) == ("b" * 40, "a" * 40, job + 1000)
+        body = markdown
+
+    async def edit(pr, comment_id, rewrite, *, expected_author):
+        nonlocal body
+        assert expected_author and comment_id == job + 1000
+        assert rewrite(body.replace(pr.base_sha, "e" * 40, 1)) is None
+        assert rewrite(body.replace(pr.head_sha, "d" * 40, 1)) is None
+        assert rewrite(body.replace(public["id"], first["id"])) is None
+        replacement = rewrite(body)
+        assert replacement
+        body = replacement
+        return True
+
+    mock_provider.update_comment.side_effect = update
+    mock_provider.edit_audit_comment.side_effect = edit
+    try:
+        public, _ = await v4_review_job("a", job, restore_private=True)
+    finally:
+        finish.set()
+        if active_task:
+            await active_task
+    assert public["id"] != first["id"] and public["id"] in body
+    if claim := store.claim_review_report():
+        await attempt_report_delivery(store, *claim, mock_provider, narrative)
+    assert store.review_report_summaries([job])[job]["publication"] == "github"
+    assert "Editors can update catalog labels." in body
+    assert store.review_report_summaries([job])[job]["status"] == "completed"
+    assert store.claim_review_report() is None
+    narrative.complete_with_tools.assert_awaited_once()
+    mock_provider.edit_audit_comment.assert_awaited_once()
+
+
+@pytest.mark.parametrize("move_after", ["check", "comment"])
+async def test_v4_redelivery_handles_a_new_head_during_publication(
+    v4_review_job, mock_provider, move_after
+):
+    from mira.ai.api import get_store
+    from mira.core.review_reports import _AUDIT_RECORD_BOUNDARY
+    from mira.dashboard import api
+
+    v4_review_job.config.review.walkthrough = True
+    job = 715
+    await v4_review_job("a", job, private=True)
+    current = True
+
+    async def finish_check(*args, **kwargs):
+        nonlocal current
+        if move_after == "check":
+            current = False
+
+    async def update(pr, comment_id, markdown):
+        nonlocal current
+        if move_after == "comment" and _AUDIT_RECORD_BOUNDARY in markdown:
+            current = False
+
+    mock_provider.finish_check_run.side_effect = finish_check
+    mock_provider.update_comment.side_effect = update
+    manifest, _ = await v4_review_job("a", job, restore_private=True, publish_guard=lambda: current)
+    assert not current
+    assert v4_review_job.last_result.needs_publication_on_return is (move_after == "check")
+    _, _, outbox = get_store(api._app_db).claim_review_report()
+    if move_after == "comment":
+        assert (outbox["comment_id"], outbox["coverage_manifest_id"]) == (
+            1000 + job,
+            manifest["id"],
+        )
+    else:
+        assert outbox["comment_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_v4_reuses_the_original_real_review_without_skipping_new_sha_security(
+    v4_review_job,
+    mock_provider,
+    mock_llm,
+):
+    first, _ = await v4_review_job("a", 101)
+    mock_provider.get_all_bot_threads.return_value = [
+        BotThreadRecord("other", "docs/unrelated.md", 1, "Unrelated discussion", True)
+    ]
+    second, trace = await v4_review_job("d", 102)
+    assert mock_llm.review.await_count == 1
+    assert first["groups"][0]["calls"] == 1 and first["audit_generation"] == 0
+    group = second["groups"][0]
+    assert group["reused"] and group["calls"] == 0
+    assert (group["reused_from_sha"], group["reused_from_job"]) == ("a" * 40, 101)
+    assert (group["source_run_id"], group["source_provider"], group["source_model"]) == (
+        "call-101-0",
+        "test",
+        "review-backup",
+    )
+    assert [
+        batch["reused"] for batch in second["pass_batches"] if batch["stage"] == "security"
+    ] == [False]
+    mock_provider.find_consumer_uses.assert_not_awaited()
+    assert (trace["review_version"], trace["strategy_revision"]) == ("v4", "v4-hybrid-1")
+    assert second["head_sha"] == "d" * 40 and second["complete"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        "prompt",
+        "patch",
+        "policy",
+        "flow",
+        "temperature",
+        "base",
+        "merge_base",
+        "fresh",
+        "simulated",
+    ],
+)
+async def test_v4_requires_the_exact_input_and_an_original_model(
+    v4_review_job, mock_llm, mock_provider, change
+):
+    if change == "simulated":
+        mock_llm.shared["mode"] = "simulation"
+    await v4_review_job("a", 101)
+    options = {}
+    if change == "prompt":
+        mock_provider.get_pr_info.return_value = replace(
+            mock_provider.get_pr_info.return_value, title="Changed acceptance criteria"
+        )
+    elif change == "patch":
+        options["patch"] = _V4_PATCH.replace('"ready"', '"posted"')
+    elif change == "policy":
+        options["exclusions"] = (("artifacts/*.bin", "Generated artifacts"),)
+    elif change == "flow":
+        mock_llm.snapshot["review"]["version"] = 2
+    elif change == "temperature":
+        v4_review_job.config.llm.temperature = 0.7
+    elif change in {"base", "merge_base"}:
+        options[change] = "f"
+    elif change == "fresh":
+        options["fresh"] = True
+    mock_llm.shared["mode"] = "real"
+    second, _ = await v4_review_job("d", 102, **options)
+    assert second["review_version"] == "v4"
+    assert not second["groups"][0]["reused"] and mock_llm.review.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_v4_private_excluded_review_preserves_strategy_and_exact_pair(
+    v4_review_job, mock_llm
+):
+    report, trace = await v4_review_job(
+        "a",
+        104,
+        exclusions=(("src/labels/*.ts", "Generated"),),
+        private=True,
+        fresh=True,
+        generation=3,
+    )
+    for record in (report, trace):
+        assert record["review_version"] == "v4"
+        assert record["strategy_revision"] == "v4-hybrid-1"
+    assert (
+        report["counts"]["ignored"] == 1
+        and not report["groups"]
+        and report["audit_generation"] == 3
+    )
+    assert trace["reviewed_base_sha"] == "b" * 40 and trace["reviewed_head_sha"] == "a" * 40
+    assert "published_check_at" not in trace and "trial_verified" not in trace
+    mock_llm.review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_v4_rereads_pinned_consumers_before_reusing_a_high_risk_group(
+    v4_review_job, mock_provider, mock_llm
+):
+    patch = _V4_PATCH.replace("src/labels", "src/payments")
+    use = {
+        "path": "src/payments/processor.ts",
+        "kind": "consumer",
+        "symbol": "formatLabel",
+        "line": 5,
+        "excerpt": "const label = formatLabel();",
+    }
+    mock_provider.find_consumer_uses.return_value = [use]
+    await v4_review_job("a", 101, patch=patch)
+    second, _ = await v4_review_job("d", 102, patch=patch)
+    mock_provider.find_consumer_uses.return_value = [
+        {**use, "excerpt": "if (formatLabel()) serve();"}
+    ]
+    third, _ = await v4_review_job("e", 103, patch=patch)
+    assert [call.args[2] for call in mock_provider.find_consumer_uses.await_args_list] == [
+        c * 40 for c in "ade"
+    ]
+    assert {(ref["sha"], ref["path"]) for ref in second["related_context"]} == {
+        ("d" * 40, use["path"])
+    }
+    assert second["groups"][0]["reused"] and not third["groups"][0]["reused"]
+    assert mock_llm.review.await_count == 2
+    assert use["excerpt"] in str(mock_llm.review.await_args_list[0].args[0])
+
+
+@pytest.mark.asyncio
+async def test_v4_declared_library_follows_real_consumers_at_their_pinned_heads(
+    v4_review_job, mock_provider, mock_llm, monkeypatch
+):
+    from mira.config import RelatedReviewContract
+
+    library = "test/libs-backend-commizzion"
+    consumer = "test/api-commizzion"
+    v4_review_job.config.review.related_contracts = {
+        library: RelatedReviewContract(
+            package="@acme/common",
+            path="libs/common/package.json",
+            consumers={consumer: ["package.json"]},
+        )
+    }
+    mock_provider.get_pr_info.return_value = replace(
+        mock_provider.get_pr_info.return_value, repo="libs-backend-commizzion"
+    )
+    monkeypatch.setattr(
+        "mira.dashboard.api._app_db.get_repo",
+        lambda *_a, **_kw: SimpleNamespace(private=True, status="ready", conventions=""),
+    )
+    mock_provider.get_pinned_consumer_head.return_value = "f" * 40
+    mock_provider.get_file_content.return_value = '{"dependencies":{"@acme/common":"1"}}'
+    lookup = {
+        "path": "src/caller.ts",
+        "kind": "consumer",
+        "symbol": "formatLabel",
+        "line": 7,
+        "excerpt": "const result = formatLabel();",
+    }
+    mock_provider.find_consumer_uses.side_effect = lambda owner, repo, sha, package, symbols: (
+        [lookup] if repo == "api-commizzion" else []
+    )
+    library_patch = _V4_PATCH.replace("src/labels", "libs/common/src")
+    signup_patch = _V4_PATCH.replace("src/labels/formatter", "src/signup/screen").replace(
+        "formatLabel", "showSignup"
+    )
+    report, _ = await v4_review_job("a", 101, patch=library_patch + signup_patch)
+    assert [
+        (r["repository"], r["sha"], r["path"])
+        for r in report["related_context"]
+        if r.get("kind") == "consumer"
+    ] == [(consumer, "f" * 40, "src/caller.ts")]
+    by_flow = {
+        json.loads(call.args[0][-1]["content"].split("\n\n", 1)[0])["flow"]: call.args[0][-1][
+            "content"
+        ]
+        for call in mock_llm.review.await_args_list
+    }
+    assert lookup["excerpt"] in by_flow["shared"]
+    assert consumer not in by_flow["registration"]
+
+
+@pytest.mark.asyncio
+async def test_v4_manual_reaudit_restarts_only_its_own_exact_high_risk_work(
+    v4_review_job, mock_llm
+):
+    patch = _V4_PATCH.replace("src/labels", "src/payments")
+    await v4_review_job("a", 101, patch=patch)
+    manual, _ = await v4_review_job("a", 102, patch=patch, fresh=True)
+    resumed, _ = await v4_review_job("a", 102, patch=patch, fresh=True, retry=True)
+    assert mock_llm.review.await_count == 2
+    assert not manual["groups"][0]["reused"]
+    assert resumed["groups"][0]["reused_from_job"] == 102
+    assert [
+        batch["reused"] for batch in resumed["pass_batches"] if batch["stage"] == "security"
+    ] == [True]
+
+
+@pytest.mark.asyncio
+async def test_v4_reused_draft_requires_verification_on_the_new_version(
+    v4_review_job, mock_provider, mock_llm
+):
+    from mira.ai.api import get_store
+    from mira.dashboard import api
+
+    mock_llm.shared["response"] = json.dumps(
+        {
+            "comments": [
+                {
+                    "path": "src/labels/formatter.ts",
+                    "line": 1,
+                    "severity": "warning",
+                    "category": "bug",
+                    "title": "Unexpected status",
+                    "body": "Pending work is presented as ready.",
+                    "confidence": 0.98,
+                }
+            ],
+            "metadata": {"reviewed_files": 1},
+            "summary": "Check the caller.",
+        }
+    )
+    runs = [await v4_review_job("a", 101), await v4_review_job("d", 102)]
+    assert mock_llm.review.await_count == 1 and runs[1][0]["groups"][0]["reused"]
+    for (manifest, trace), head in zip(runs, "ad", strict=True):
+        detail = get_store(api._app_db).finding_verification_detail(manifest["id"])
+        assert detail["counts"]["queued"] == 1 and manifest["verification_pending"]
+        assert manifest["head_sha"] == trace["reviewed_head_sha"] == head * 40
+        assert manifest["findings"] == []
+    assert runs[0][0]["id"] != runs[1][0]["id"]
+    mock_provider.post_review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_v4_missing_declared_consumer_access_keeps_coverage_pending(
+    v4_review_job, mock_provider
+):
+    from mira.config import RelatedReviewContract
+
+    v4_review_job.config.review.related_contracts = {
+        "test/repo": RelatedReviewContract(
+            package="@test/common",
+            path="libs/common/package.json",
+            consumers={"test/private-api": ["package.json"]},
+        )
+    }
+    result, _ = await v4_review_job(
+        "a", 101, patch=_V4_PATCH.replace("src/labels", "libs/common/src")
+    )
+    assert result["related_pending"] == 1 and not result["complete"]
+    assert "test/private-api" not in str(result["related_context"])
+    mock_provider.get_default_head.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_v4_resumes_only_the_latest_manual_generation_after_a_batch_times_out(
+    v4_review_job, mock_llm
+):
+    payment = _V4_PATCH.replace("src/labels/formatter", "src/payments/label")
+    signup = _V4_PATCH.replace("src/labels/formatter", "src/signup/view").replace(
+        "formatLabel", "signupText"
+    )
+    patch = payment + signup
+    await v4_review_job("a", 102, patch=patch, fresh=True, generation=1)
+    mock_llm.shared["timeout_flow"] = "registration"
+    mock_llm.shared["response"] = (
+        '{"comments":[],"key_issues":[],"summary":"Reviewed again","metadata":{"reviewed_files":1}}'
+    )
+    partial, _ = await v4_review_job(
+        "a",
+        102,
+        patch=patch,
+        fresh=True,
+        generation=2,
+        expected_failed_paths=["src/signup/view.ts"],
+    )
+    assert not partial["complete"]
+    mock_llm.shared.pop("timeout_flow")
+    resumed, _ = await v4_review_job("a", 102, patch=patch, fresh=True, generation=2, retry=True)
+    groups = {g["flow"]: g for g in resumed["groups"]}
+    assert groups["payments"]["reused"] and groups["payments"]["source_run_id"].endswith("-g2")
+    assert (
+        not groups["registration"]["reused"]
+        and resumed["complete"]
+        and resumed["audit_generation"] == 2
+    )
+    assert mock_llm.review.await_count == 5
+
+
+@pytest.mark.asyncio
+async def test_v4_requires_a_snapshot_before_it_can_infer(mock_llm, mock_provider):
+    config = MiraConfig()
+    config.review.exact_coverage = True
+    engine = ReviewEngine(config, mock_llm, provider=mock_provider, dry_run=True)
+    engine.trial_arm = "v4"
+    mock_provider.get_review_snapshot = None
+    with pytest.raises(RuntimeError, match="immutable GitHub snapshot"):
+        await engine.review_pr(mock_provider.get_pr_info.return_value.url)
+    mock_llm.review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_v4_filters_unchanged_consumers_before_ranking_on_the_frozen_head(
+    v4_review_job, mock_provider, mock_llm, tmp_path
+):
+    import hashlib
+    import os
+    import subprocess
+    from functools import partial
+    from pathlib import Path
+
+    from mira.providers.github import GitHubProvider
+
+    ignored = "src/generated/payments.ts"
+    allowed = "src/generated/nested/invoice.ts"
+    definition = "src/payments/formatter.ts"
+    repo = tmp_path / "source"
+    repo.mkdir()
+    for path, code in (
+        (ignored, "export const generated = formatLabel();"),
+        (allowed, "export const invoice = formatLabel();"),
+        (definition, 'export const formatLabel = () => "ready";'),
+    ):
+        target = repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(code + "\n")
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Mira", "-c", "user.email=mira@example.invalid", *args],
+            cwd=repo,
+            text=True,
+        ).strip()
+
+    git("init", "--quiet")
+    git("add", ".")
+    git("commit", "--quiet", "-m", "Pinned consumer fixture")
+    head = git("rev-parse", "HEAD")
+    key = hashlib.sha256(f"test/repo@{head}".encode()).hexdigest()
+    cache = Path(os.environ["MIRA_INDEX_DIR"]) / "_consumer_objects" / key
+    cache.parent.mkdir(parents=True)
+    git("clone", "--bare", "--quiet", ".", str(cache))
+
+    lookup = partial(GitHubProvider.find_consumer_uses, mock_provider)
+    assert [r["path"] for r in await lookup("test", "repo", head, "", ["formatLabel"])] == [ignored]
+    mock_provider.find_consumer_uses.side_effect = lookup
+    report, _ = await v4_review_job(
+        head,
+        101,
+        patch=_V4_PATCH.replace("src/labels/formatter.ts", definition),
+        exclusions=(("src/generated/*.ts", "Generated"),),
+    )
+    assert {r["path"] for r in report["related_context"] if r.get("symbol") == "formatLabel"} == {
+        allowed
+    }
+    assert allowed in str(mock_llm.review.await_args.args[0]) and ignored not in str(
+        mock_llm.review.await_args.args[0]
+    )
+
+
+@pytest.mark.asyncio
+async def test_v4_applies_frozen_policy_only_to_local_contract_files_before_the_read_limit(
+    v4_review_job, mock_provider, monkeypatch
+):
+    ignored = ["generated/a.ts", "generated/b.ts"]
+    allowed = "src/contract.ts"
+    repo = "test/repo"
+    remote = "test/consumer"
+    monkeypatch.setattr(
+        "mira.dashboard.api._app_db.get_repo",
+        lambda *_a, **_kw: SimpleNamespace(private=True, status="ready", conventions=""),
+    )
+    edges = [
+        SimpleNamespace(
+            target_repo=repo,
+            source_repo=source,
+            refs=[SimpleNamespace(file_path=path) for path in [*ignored, allowed]],
+        )
+        for source in (repo, remote)
+    ]
+    monkeypatch.setattr(
+        "mira.index.relationships.RelationshipStore",
+        lambda: SimpleNamespace(
+            resolve_edges=lambda: edges, list_overrides=lambda: (), close=lambda: None
+        ),
+    )
+    mock_provider.get_pinned_consumer_head.return_value = "f" * 40
+    mock_provider.get_file_content.return_value = "pinned contract source"
+    report, _ = await v4_review_job(
+        "a",
+        101,
+        patch=_V4_PATCH.replace("src/labels", "src/payments"),
+        exclusions=(("generated/*.ts", "Generated"),),
+    )
+    locations = {(ref["repository"], ref["path"], ref["sha"]) for ref in report["related_context"]}
+    assert locations == {(repo, allowed, "a" * 40), *((remote, path, "f" * 40) for path in ignored)}
+    assert not any(
+        call.args[0].repo == "repo" and call.args[1] in ignored
+        for call in mock_provider.get_file_content.await_args_list
+    )

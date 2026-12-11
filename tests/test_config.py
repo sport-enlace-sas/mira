@@ -39,6 +39,15 @@ def test_four_workers_and_two_codex_slots_belong_to_deployment(tmp_path):
         set_global_defaults(overlay)
 
 
+def test_managed_review_strategy_is_opt_in_and_deployment_owned(tmp_path):
+    overlay = tmp_path / ".mira.yaml"
+    overlay.write_text("review:\n  exact_review_strategy: v4\n")
+    assert load_config(overlay).review.exact_review_strategy == "v1"
+    set_global_defaults(Path(__file__).resolve().parents[1] / "deploy/inlaze-advisory.yaml")
+    overlay.write_text("review:\n  exact_review_strategy: v1\n")
+    assert load_config(overlay).review.exact_review_strategy == "v4"
+
+
 class TestBaseUrlValidation:
     """base_url is trusted deployment input, but obvious misconfigurations
     (non-http schemes, plain http to a public host) fail loudly at load."""

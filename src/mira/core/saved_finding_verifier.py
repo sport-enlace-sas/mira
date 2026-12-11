@@ -36,7 +36,7 @@ from mira.models import PRInfo, ReviewComment
 
 _SOURCE_BUDGET = 18_000
 _OPERATION_TIMEOUT = 18 * 60
-_EVIDENCE_POLICY = "complete-units-v1"
+_EVIDENCE_POLICY = "complete-units-v2"
 _MAX_LOOKUP_QUESTIONS = 4
 _TEST_QUESTION = re.compile(r"\b(?:tests?|pruebas?|specs?|casos?)\b", re.I)
 _HISTORICAL_CLAIM = re.compile(
@@ -432,10 +432,9 @@ def _historical_anchor(pr, token, scope, own_tree, finding, request):
     if path not in paths:
         path = next((current for current, previous in paths.items() if previous == path), path)
     previous = paths.get(path) or path
+    claim = _FILE_HINT.sub(" ", _URL.sub(" ", f"{finding.title} {finding.body} {request}"))
     if previous == path and not (
-        path in paths
-        and path not in own_tree.blobs
-        or _HISTORICAL_CLAIM.search(f"{finding.title} {finding.body} {request}")
+        path in paths and path not in own_tree.blobs or _HISTORICAL_CLAIM.search(claim)
     ):
         return path, []
     if not valid_pin(pr.owner, pr.repo, pr.base_sha):
@@ -464,9 +463,10 @@ def _historical_anchor(pr, token, scope, own_tree, finding, request):
     return path, [replace(historical, kind="historical")] if historical else []
 
 
-def _inspect(trees, finding, request, history=()):
+def _inspect(trees, finding, request, history=(), *, anchor=None, whole_anchor=()):
     _, own_tree, _ = trees[0]
-    anchor = own_tree.read(finding.path)
+    if anchor is None:
+        anchor = own_tree.read(finding.path)
     wanted = _question_names(request, finding, anchor or "")
     terms = list(dict.fromkeys([*wanted, *_terms(finding, anchor or "", request)]))[:18]
     if history:
@@ -639,7 +639,35 @@ def _inspect(trees, finding, request, history=()):
         for refs in by_repo.values()
         if i < len(refs)
     ]
-    return bounded_sources(ordered, _SOURCE_BUDGET), limited
+    refs = bounded_sources(ordered, _SOURCE_BUDGET)
+    if whole_anchor:
+        # Preserve callers, tests, explicit requests and authorized related evidence.
+        # Incidental definitions in other local modules can use the remaining space.
+        required = [
+            ref
+            for ref in refs
+            if ref.kind != "definition"
+            or ref.repository != own_tree.repository
+            or ref.path in requests[ref.repository]
+            or ref.symbol in named
+        ]
+        refs = bounded_sources([*required, *whole_anchor, *refs], _SOURCE_BUDGET)
+    return refs, limited
+
+
+def _initial_evidence(trees, finding, request, history):
+    tree = trees[0][1]
+    anchor = tree.read(finding.path) or ""
+    units = select_units(tree, finding.path, anchor, [finding.line], "", set(), target=True)
+    unit = units[0] if units else None
+    whole = []
+    if unit and unit.span.kind != "file":
+        pages = unit_pages([unit], budget=_SOURCE_BUDGET)
+        first = next(pages)
+        if not first.fragment and next(pages, None) is None:
+            whole = first.refs
+    refs, limited = _inspect(trees, finding, request, history, anchor=anchor, whole_anchor=whole)
+    return refs, limited, unit
 
 
 def _contextual_proof(finding, basis, cites, refs):
@@ -733,9 +761,7 @@ async def _grade(llm, indexing_llm, finding, refs, request, history, unit_contex
         else:
             cited_history = True
     grade = {**grade, "citations": cites}
-    needs_proof = False
     if cited_history and not cites and grade["relation"] != "missing_context":
-        needs_proof = True
         grade = {
             **grade,
             "relation": "missing_context",
@@ -748,7 +774,6 @@ async def _grade(llm, indexing_llm, finding, refs, request, history, unit_contex
             or _ADMITTED_EVIDENCE_GAP.search(grade["reason"])
         )
         if absence or (cites and not _contextual_proof(finding, grade["basis"], cites, refs)):
-            needs_proof = True
             proof = (
                 "a reachable caller, its input and the guard or test that determines the outcome"
                 if grade["basis"] == "caller"
@@ -767,7 +792,6 @@ async def _grade(llm, indexing_llm, finding, refs, request, history, unit_contex
         raise FindingVerificationUnavailable(
             "The verifier returned a decision without decisive matching proof."
         )
-    row["needs_proof"] = needs_proof
     row["carry"] = _cited_lines(cites, refs)
     return row
 
@@ -843,12 +867,12 @@ def _cited_lines(citations, refs):
     return result
 
 
-async def _follow_up(llm, indexing_llm, trees, finding, row, request, history, inspected):
+async def _follow_up(llm, indexing_llm, trees, finding, row, request, history, inspected, anchor):
     original = list(inspected)
     lookups = {}
     alternatives_tried = set()
     units = {}
-    covered = defaultdict(set)
+    covered = _shown_lines(inspected)
     offsets = {}
     carry = row["carry"]
     limited = False
@@ -883,11 +907,7 @@ async def _follow_up(llm, indexing_llm, trees, finding, row, request, history, i
         limited |= selection_limited
         new_units = [u for u in found if u.key not in units]
         units.update((u.key, u) for u in new_units)
-        known = _shown_lines(inspected)
-        changed = any(v - known[k] for k, v in _shown_lines(supplement).items())
-        if not new_units and (
-            repeated or not (changed or row.get("needs_proof") and len(lookups) == 1)
-        ):
+        if repeated and not new_units:
             break
         extents = ", ".join(
             f"{u.path} ({u.span.kind}, lines {u.span.start}-{u.span.end})" for u in new_units[:12]
@@ -902,12 +922,15 @@ async def _follow_up(llm, indexing_llm, trees, finding, row, request, history, i
             )
         for page in unit_pages(new_units) if new_units else [UnitPage([])]:
             dossier = bounded_sources([*page.refs, *carry, *supplement], _SOURCE_BUDGET)
+            if not page.record(dossier, covered, offsets, supplement):
+                continue
             row = await _grade(
                 llm, indexing_llm, finding, dossier, question, history, note + page.description()
             )
-            page.record(dossier, covered, offsets)
             inspected.extend(dossier)
             carry = bounded_sources([*row["carry"], *carry], 3000)
+    if anchor:
+        units.setdefault(anchor.key, anchor)
     receipts = [u.receipt(covered[u.repository, u.sha, u.path]) for u in units.values()]
     return row, receipts, limited or any(not r["complete"] for r in receipts)
 
@@ -1026,7 +1049,9 @@ async def verify_saved_finding(
                 _historical_anchor, pr, token, scope, trees[0][1], finding, request
             )
         finding = replace(finding, path=path)
-        refs, limited = await asyncio.to_thread(_inspect, trees, finding, request, history)
+        refs, limited, unit = await asyncio.to_thread(
+            _initial_evidence, trees, finding, request, history
+        )
         own = f"{pr.owner}/{pr.repo}"
         anchored = any(ref.kind == "anchor" for ref in refs)
         side = "RIGHT" if anchored else "FILE"
@@ -1038,7 +1063,7 @@ async def verify_saved_finding(
         ):
             side = "LEFT"
         missing_anchor = not anchored and (not history or not refs)
-        if missing_anchor and not await asyncio.to_thread(trees[0][1].read, finding.path):
+        if missing_anchor and not unit:
             message = (
                 f"The pinned revision has no readable, authorized source line at "
                 f"{finding.path}:{finding.line}. A reviewable excerpt of that implementation is required."
@@ -1060,27 +1085,31 @@ async def verify_saved_finding(
                 history=history,
                 side=side,
             )
-        if missing_anchor:
+        complete = unit and unit.receipt(_shown_lines(refs)[own, pr.head_sha, path])["complete"]
+        if missing_anchor and not complete:
             # An empty or long line cannot be an inline anchor. Resolve the readable
             # current file's unit before deciding whether the author needs to help.
             row = {
                 "disposition": "pending",
                 "reason": request or finding.title or finding.path,
                 "carry": [],
-                "needs_proof": True,
                 "sources": [],
                 "basis": "unspecified",
             }
             inspected = []
         else:
-            row = await _grade(llm, indexing_llm, finding, refs, request, history)
-            inspected = list(refs)
-        receipts = []
-        if row["disposition"] == "pending":
-            row, receipts, followup_limited = await _follow_up(
-                llm, indexing_llm, trees, finding, row, request, history, inspected
+            note = (
+                f"The complete pinned {unit.span.kind} in {unit.path} spans lines "
+                f"{unit.span.start}-{unit.span.end}. "
+                if complete
+                else ""
             )
-            limited |= followup_limited
+            row = await _grade(llm, indexing_llm, finding, refs, request, history, note)
+            inspected = list(refs)
+        row, receipts, followup_limited = await _follow_up(
+            llm, indexing_llm, trees, finding, row, request, history, inspected, unit
+        )
+        limited |= followup_limited
         if (
             missing_anchor
             and row["disposition"] != "pending"
@@ -1088,6 +1117,7 @@ async def verify_saved_finding(
                 cite["repository"] == read["repository"] == own
                 and cite["sha"] == read["sha"] == pr.head_sha
                 and cite["path"] == read["path"] == finding.path
+                and unit.span.start <= cite["line"] <= unit.span.end
                 and any(start <= cite["line"] <= end for start, end in read["read_ranges"])
                 for cite in row["sources"]
                 for read in receipts

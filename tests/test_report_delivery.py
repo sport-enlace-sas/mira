@@ -1,7 +1,7 @@
 """Delivery retries leave the completed SHA's technical evidence intact."""
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -59,6 +59,61 @@ def _setup(tmp_path):
         pending_narrative_diagram=True,
     )
     return store, pr, payload, markdown
+
+
+@pytest.mark.parametrize("terminal", ["completed", "partial", "failed"])
+async def test_late_private_writer_keeps_the_bound_comment_and_its_generated_result(
+    tmp_path, terminal
+):
+    from mira.core.finding_work import rebind_narrative
+
+    store, pr, payload, _ = _setup(tmp_path)
+    payload.update(
+        comment_id=None,
+        marker_base_sha=pr.base_sha,
+        coverage_manifest_id="private",
+        review_version="v4",
+        diagram_requested=terminal == "partial",
+    )
+    store.enqueue_review_report(42, payload)
+    job, attempt, private = store.claim_review_report()
+    private.update(
+        summary="Saved narrative" if terminal != "failed" else "",
+        publication="dashboard",
+        history=[],
+    )
+    assert store.update_review_report(job, attempt, private, status="running")
+
+    def bind(target, installation=12, comment=86):
+        return rebind_narrative(
+            store, job, target, comment, "restored", private_installation=installation
+        )
+
+    for other in (
+        replace(pr, owner="other"),
+        replace(pr, number=5),
+        replace(pr, base_sha="c" * 40),
+        replace(pr, head_sha="d" * 40),
+    ):
+        assert not bind(other)
+    assert not bind(pr, installation=23)
+    assert bind(pr)
+    assert not bind(pr, comment=87)
+    # Generation is durable. The original worker is about to finish privately
+    # using the copy it fetched before the engine attached the public comment.
+    private.pop("messages")
+    assert store.update_review_report(job, attempt, private, status=terminal)
+    restored = store.claim_review_report()
+    assert (restored[2]["comment_id"], restored[2]["coverage_manifest_id"]) == (86, "restored")
+    provider = SimpleNamespace(edit_audit_comment=AsyncMock(return_value=True))
+    llm = SimpleNamespace(walkthrough=AsyncMock(), complete_with_tools=AsyncMock())
+    await attempt_report_delivery(store, *restored, provider, llm)
+    llm.walkthrough.assert_not_awaited()
+    llm.complete_with_tools.assert_not_awaited()
+    provider.edit_audit_comment.assert_awaited_once()
+    result = store.review_report_summaries([job])[job]
+    assert (result["status"], result["publication"]) == (terminal, "github")
+    assert store.claim_review_report() is None
 
 
 @pytest.mark.asyncio
@@ -774,3 +829,57 @@ async def test_deferred_overlap_skips_newer_head(tmp_path, monkeypatch):
     await report_delivery._deliver_overlap(report, pr, provider, object())
     assert report["overlap_status"] == "superseded"
     compare.assert_not_awaited()
+
+
+async def test_frozen_provider_completes_an_author_checked_persisted_narrative(
+    tmp_path, monkeypatch
+):
+    import time
+
+    from scripts import run_review_pilot
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path / "indexes"))
+    store, pr, payload, markdown = _setup(tmp_path)
+    pin = {
+        "repository": f"{pr.owner}/{pr.repo}",
+        "head": pr.head_sha,
+        "base": pr.base_sha,
+        "base_ref": pr.base_branch,
+        "pr": pr.number,
+        "consumer_heads": {},
+    }
+    monkeypatch.setattr(run_review_pilot, "git", lambda *_: b"Pinned subject")
+    provider = run_review_pilot.local_provider(pin, tmp_path, time.monotonic())
+    comment = await provider.post_comment(pr, markdown)
+    summary = "Operators can download the statement."
+    payload.update(
+        comment_id=comment,
+        bot_name="MirAcodeAI[bot]",
+        review_version="v4",
+        summary=summary,
+        diagram_requested=False,
+    )
+    store.enqueue_review_report(907, payload)
+    await attempt_report_delivery(store, *store.claim_review_report(), provider, None)
+    result = store.review_report_summaries([907])[907]
+    assert (result["status"], result["summary_status"], result["publication"]) == (
+        "completed",
+        "completed",
+        "github",
+    )
+    finished = provider.comments[comment]
+    assert summary in finished
+
+    def edit(_):
+        return "unrelated change"
+
+    assert await provider.edit_audit_comment(pr, comment, edit, expected_author="someone") is False
+    assert await provider.edit_audit_comment(replace(pr, number=2), comment, edit) is False
+    assert await provider.edit_audit_comment(pr, comment, edit, can_publish=lambda: False) is False
+    assert (
+        await provider.edit_audit_comment(
+            replace(pr, head_sha="f" * 40), comment, edit, can_publish=lambda: True
+        )
+        is None
+    )
+    assert provider.comments[comment] == finished

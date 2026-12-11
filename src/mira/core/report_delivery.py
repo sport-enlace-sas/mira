@@ -376,7 +376,8 @@ async def attempt_report_delivery(
     diagram_requested = report["diagram_requested"]
     flows = report.get("flows") or []
     started = time.monotonic()
-    reason = ""
+    saved_status = report.get("private_terminal_status")
+    reason = "incomplete_private_narrative" if saved_status in {"partial", "failed"} else ""
     allowed = can_continue or (lambda: True)
 
     async def cancel_delivery() -> None:
@@ -409,13 +410,13 @@ async def attempt_report_delivery(
             return
 
     large = len(flows) > _FLOWS_PER_PAGE
-    paged = large or report.get("trial_arm") == "v3"
+    paged = large or report.get("trial_arm") == "v3" or report.get("review_version") == "v4"
     if large:
         report["compact_report"] = True
     requested_flows = _pending_flows(flows)
     if paged:
         requested_flows = requested_flows[:_FLOWS_PER_PAGE]
-    needs_generation = (
+    needs_generation = not saved_status and (
         not report.get("summary")
         or diagram_requested
         and not report.get("diagram")
@@ -521,7 +522,7 @@ async def attempt_report_delivery(
 
     body_ready = bool(report.get("summary"))
     diagram_ready = bool(report.get("diagram")) if diagram_requested else None
-    retrying = page_done or (bool(reason) and failures < _MAX_ATTEMPTS)
+    retrying = page_done or (bool(reason) and not saved_status and failures < _MAX_ATTEMPTS)
     if not await asyncio.to_thread(allowed):
         history.update(outcome="cancelled")
         await cancel_delivery()
@@ -659,6 +660,7 @@ async def _consume_reports(store: AIStore, app_auth: GitHubAppAuth) -> None:
                 llm.shared.update(
                     job_id=str(job_id),
                     live_trial=report.get("trial_arm"),
+                    review_strategy=report.get("review_version") or report.get("trial_arm"),
                     adaptive_audit=True,
                     background=True,
                     compact_report=bool(report.get("compact_report"))

@@ -289,7 +289,7 @@ def prepare_revisions(cases: list[dict], mirrors: Path) -> None:
             )
 
 
-def local_provider(case: dict, mirrors: Path, entered: float):
+def local_provider(case: dict, mirrors: Path, entered: float, *, bot_name: str = "miracodeai"):
     from mira.models import PRInfo
     from mira.providers.base import BaseProvider
 
@@ -390,7 +390,9 @@ def local_provider(case: dict, mirrors: Path, entered: float):
         async def get_default_head(self, owner, repo):
             return case["consumer_heads"][f"{owner}/{repo}"]
 
-        async def find_consumer_uses(self, owner, repo, sha, package, symbols, *, exclude=()):
+        async def find_consumer_uses(
+            self, owner, repo, sha, package, symbols, *, exclude=(), ignored_path=None
+        ):
             from mira.core.symbol_consumers import consumer_uses
 
             repository = f"{owner}/{repo}"
@@ -403,7 +405,15 @@ def local_provider(case: dict, mirrors: Path, entered: float):
             with suppress(FileExistsError):
                 location.symlink_to(mirror(mirrors, repository).resolve(), target_is_directory=True)
             return await asyncio.to_thread(
-                consumer_uses, owner, repo, sha, "", package, symbols, exclude=exclude
+                consumer_uses,
+                owner,
+                repo,
+                sha,
+                "",
+                package,
+                symbols,
+                exclude=exclude,
+                ignored_path=ignored_path,
             )
 
         async def start_check_run(self, pr_info, **kwargs):
@@ -429,11 +439,32 @@ def local_provider(case: dict, mirrors: Path, entered: float):
         async def update_comment(self, pr_info, comment_id, body):
             self.comments[comment_id] = body
 
-        async def edit_audit_comment(self, pr_info, comment_id, edit):
-            new = edit(self.comments[comment_id])
-            if not isinstance(new, str):
+        async def edit_audit_comment(
+            self, pr_info, comment_id, rewrite, *, expected_author="", can_publish=None
+        ):
+            if (
+                (pr_info.owner.casefold(), pr_info.repo.casefold(), pr_info.number)
+                != (self.info.owner.casefold(), self.info.repo.casefold(), self.info.number)
+                or comment_id not in self.comments
+                or expected_author
+                and expected_author.casefold().removesuffix("[bot]")
+                != bot_name.casefold().removesuffix("[bot]")
+            ):
                 return False
-            self.comments[comment_id] = new
+            body = self.comments[comment_id]
+            updated = rewrite(body)
+            if updated is None:
+                return False
+            if updated != body:
+                if can_publish is not None:
+                    if (pr_info.base_sha, pr_info.head_sha) != (
+                        self.info.base_sha,
+                        self.info.head_sha,
+                    ):
+                        return None
+                    if not can_publish():
+                        return False
+                self.comments[comment_id] = updated
             return True
 
         async def resolve_outdated_review_threads(self, pr_info):
