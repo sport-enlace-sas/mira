@@ -1,6 +1,34 @@
+from threading import get_ident
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
+
+
+async def test_worker_reads_account_capacity_off_the_server_event_loop(monkeypatch):
+    from mira.ai import runtime
+    from mira.config import MiraConfig
+    from mira.dashboard import api
+    from mira.platforms.server import _consume_review_jobs
+
+    class JobClaimed(Exception):
+        pass
+
+    main_thread = get_ident()
+    observed = []
+    ai = Mock()
+
+    def read_capacity():
+        observed.append(get_ident())
+        return 1
+
+    ai.review_capacity.side_effect = read_capacity
+    db = Mock()
+    db.claim_next_review_job.side_effect = JobClaimed
+    monkeypatch.setattr(runtime, "current", lambda: ai)
+    monkeypatch.setattr(api, "_app_db", db)
+    with pytest.raises(JobClaimed):
+        await _consume_review_jobs(Mock(), "mira", MiraConfig(), worker=2)
+    assert len(observed) == 1 and observed[0] != main_thread
 
 
 @pytest.mark.parametrize("first_error", [None, ValueError("session was removed")])

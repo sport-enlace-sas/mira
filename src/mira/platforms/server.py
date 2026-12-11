@@ -420,7 +420,9 @@ async def _consume_review_jobs(
             runtime = current()
             try:
                 available = (
-                    runtime is not None and runtime.managed() and runtime.review_capacity() > 0
+                    runtime is not None
+                    and runtime.managed()
+                    and await asyncio.to_thread(runtime.review_capacity) > 0
                 )
             except ValueError:
                 # Configuration can change between the assignment and credential reads.
