@@ -202,7 +202,11 @@ class AIRuntime:
         return len(self._scenario_capacities("review"))
 
     def finding_verification_capacity(self) -> int:
-        return sum(self._scenario_capacities("self_critique").values())
+        # Account capacities are deduplicated across both flows. Claude API
+        # routes may only select accounts explicitly present in their own flow.
+        accounts = self._scenario_capacities("self_critique")
+        accounts.update(self._scenario_capacities("fix_verification"))
+        return sum(accounts.values())
 
     def _scenario_capacities(self, scenario: str) -> dict[str, int]:
         flow_id = self.store.assignments().get(scenario)

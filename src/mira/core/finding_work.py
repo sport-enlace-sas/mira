@@ -295,6 +295,14 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
         await asyncio.gather(task, renew, return_exceptions=True)
 
 
+def _finding_scenario(severity: Severity, source_pass: str) -> str:
+    return (
+        "fix_verification"
+        if severity == Severity.BLOCKER or source_pass == "security"
+        else "self_critique"
+    )
+
+
 async def _consume_finding(store, app_auth, claim):
     from mira.ai.runtime import FlowProvider, current
     from mira.core.report_delivery import ReportMeter
@@ -320,7 +328,9 @@ async def _consume_finding(store, app_auth, claim):
             scope["missing_consumer_evidence"] = True
             scope["related"] = [r for r in related if r["repository"] in allowed]
         config = load_config()
-        llm = create_llm(llm_config_for("self_critique", config.llm))
+        finding = finding_from_record(claim["candidate"])
+        scenario = _finding_scenario(finding.severity, finding.source_pass)
+        llm = create_llm(llm_config_for(scenario, config.llm))
         indexing = (
             llm
             if isinstance(llm, FlowProvider)
@@ -342,7 +352,7 @@ async def _consume_finding(store, app_auth, claim):
         result = await verify_saved_finding(
             provider,
             pr,
-            finding_from_record(claim["candidate"]),
+            finding,
             llm=llm,
             indexing_llm=indexing,
             scope=scope,
