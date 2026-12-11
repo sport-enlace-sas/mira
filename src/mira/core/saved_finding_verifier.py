@@ -707,6 +707,10 @@ async def _grade(llm, indexing_llm, finding, refs, request, history, unit_contex
         "For suspected credentials, distinguish a fixture/example from live use using its actual "
         "wiring and use. Secret-shaped values are redacted; never infer a credential is active or "
         "fabricated from its shape or directory alone. Quote visible code, never a redaction marker. "
+        "For supported findings, the reason is the public code-review explanation. State the "
+        "triggering input or state and the observable consequence supported by the cited code. "
+        "For a coverage gap, name what the test still allows. Include the smallest supported correction "
+        "when the evidence shows one. Explain what happens without repeating the draft title. "
         "For missing evidence name the specific input, caller or contract in your reason and "
         "end with a concrete question its author can answer. "
         + unit_context

@@ -82,6 +82,30 @@ def test_native_confirmed_body_places_verified_reason_evidence_prompt_and_real_r
     )
 
 
+def test_native_body_shows_verified_trigger_impact_and_fix_without_repeating_the_title():
+    finding = replace(DRAFT, title="Incomplete test coverage")
+    reason = (
+        "The failed notification test checks only the title. "
+        "If the tone changes, this test still passes. Assert the expected tone beside the title."
+    )
+    visible, _ = body(finding, {**VERIFIED, "reason": reason}).split("**Code inspected**", 1)
+
+    assert visible.count("The failed notification test checks only the title.") == 1
+    assert "**Confirmed finding**" in visible
+    assert "If the tone changes, this test still passes." in visible
+    assert "Assert the expected tone beside the title." in visible
+
+
+def test_native_body_does_not_repeat_a_legacy_title_only_verdict():
+    finding = replace(DRAFT, title="The failed notification test checks only the title")
+    reason = f"{finding.title}."
+    visible, _ = body(finding, {**VERIFIED, "reason": reason}).split("**Code inspected**", 1)
+
+    assert visible.count(finding.title) == 1
+    assert "**Confirmed finding**" in visible
+    assert finding.body not in visible
+
+
 def test_possible_finding_keeps_the_reported_impact_and_asks_the_open_question_at_the_code():
     draft = replace(DRAFT, body="A rounded refund could leave a one-cent balance.")
     rendered = body(

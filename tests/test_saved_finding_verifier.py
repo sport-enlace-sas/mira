@@ -1343,3 +1343,7 @@ async def test_saved_finding_does_not_change_the_assigned_deep_verification_flow
     with pytest.raises(verifier.FindingVerificationUnavailable):
         await verifier._grade(llm, llm, finding, [], "", [])
     assert submit.await_args.kwargs["scenario"] == "fix_verification"
+    directions = submit.await_args.kwargs["supporting_evidence"]
+    assert "triggering input or state" in directions
+    assert "observable consequence" in directions
+    assert "smallest supported correction" in directions
