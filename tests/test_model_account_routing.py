@@ -237,6 +237,46 @@ def test_adaptive_flow_keeps_persisted_nodes_readable_by_older_workers(store):
     assert store.flow(flow_id)["nodes"][0]["routing_profile"] == "deep"
 
 
+async def test_adaptive_flow_prefers_the_selected_session_until_its_reserve(store, monkeypatch):
+    anchor = connection(store, "team")
+    selected = ready_session(store, anchor, "selected")
+    alternate = ready_session(store, anchor, "alternate", activate=False)
+    adaptive_flow(store, anchor)
+    now = time.time()
+
+    def set_quota(identifier, used):
+        store.set_state(
+            f"account-usage:{identifier}",
+            {
+                "status": "ready",
+                "checked_at": now,
+                "windows": [
+                    {
+                        "scope": "account",
+                        "window_minutes": 300,
+                        "used_percent": used,
+                        "resets_at": now + 1800,
+                    }
+                ],
+            },
+        )
+
+    set_quota(selected, 70)
+    set_quota(alternate, 10)
+    used = []
+
+    async def infer(client, _prompt):
+        used.append(client.secret["auth"]["tokens"]["account_id"])
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    runtime = AIRuntime(store)
+    await runtime.provider(LLMConfig()).complete([])
+    set_quota(selected, 95)
+    await runtime.provider(LLMConfig()).complete([])
+    assert used == ["selected", "alternate"]
+
+
 async def test_adaptive_flow_does_not_send_a_policy_block_to_another_model(store, monkeypatch):
     anchor = connection(store, "team")
     ready_session(store, anchor, "alpha")

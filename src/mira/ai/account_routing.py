@@ -473,8 +473,9 @@ class AccountRouter:
                     adaptive and self.session_expiring(r.credential, node, now),
                     self.demand.get(r.capacity_key, 0) >= self.slots(r),
                     r.access_rank,
-                    self.demand.get(r.capacity_key, 0) / self.slots(r),
                     adaptive and r.remaining is None,
+                    adaptive and r.reason != "configured",
+                    self.demand.get(r.capacity_key, 0) / self.slots(r),
                     -(r.remaining if r.remaining is not None else 0),
                     r.reason != "configured",
                 )

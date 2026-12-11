@@ -23,6 +23,7 @@ from mira.ai.models import (
     DiagnosticInput,
     FlowInput,
     FlowNode,
+    SessionSettingsInput,
 )
 from mira.ai.runtime import FlowExhaustedError, FlowProvider, configure
 from mira.ai.session_usage import session_usage
@@ -161,8 +162,12 @@ def create_ai_router(db: Any) -> APIRouter:
         }
 
     @router.get("/connections")
-    def connections(user: Any = view) -> list[dict]:
-        return [{**c, "credentials": store.credentials(c["id"])} for c in store.connections()]
+    def connections(response: Response, user: Any = view) -> list[dict]:
+        response.headers["Cache-Control"] = "private, no-store"
+        return [
+            {**c, "credentials": store.credentials(c["id"], include_account=True)}
+            for c in store.connections()
+        ]
 
     @router.post("/connections")
     def create_connection(body: ConnectionInput, user: Any = manage_credentials) -> dict:
@@ -188,11 +193,20 @@ def create_ai_router(db: Any) -> APIRouter:
         return {"id": Vault(store).stage(connection_id, body.kind, body.secret, user.id)}
 
     @router.post("/connections/{connection_id}/credentials/{credential_id}/activate")
-    async def activate_credential(
+    def activate_credential(
         connection_id: str, credential_id: str, user: Any = manage_credentials
     ) -> dict:
-        async with store.session_lock(credential_id):
-            Vault(store).activate(connection_id, credential_id, user.id)
+        store.prefer_credential(connection_id, credential_id, user.id)
+        return {"ok": True}
+
+    @router.put("/connections/{connection_id}/credentials/{credential_id}/settings")
+    def session_settings(
+        connection_id: str,
+        credential_id: str,
+        body: SessionSettingsInput,
+        user: Any = manage_credentials,
+    ) -> dict:
+        store.save_session_settings(connection_id, credential_id, body.model_dump(), user.id)
         return {"ok": True}
 
     @router.delete("/connections/{connection_id}/credentials/{credential_id}", status_code=204)

@@ -357,10 +357,12 @@ def test_account_replacement_clears_provider_snapshot_without_losing_measured_hi
         },
     )
     vault = Vault(store)
+    store.save_session_settings(cid, cred, {"monthly_amount": "200", "currency": "USD"}, 1)
     _, revision = vault.read(cred)
     changed = {"auth": session("two", "member", "second"), "renewable": True}
     vault.update(cred, revision, changed)
     assert store.state(f"account-usage:{cred}") is None
+    assert store.state(f"session-settings:{cred}") is None
     assert store.credential_capacity(cred, "any")["remaining_percent"] is None
 
 

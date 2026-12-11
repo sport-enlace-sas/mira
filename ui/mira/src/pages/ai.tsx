@@ -13,6 +13,7 @@ import {
   Route,
   ShieldCheck,
   Sparkles,
+  Star,
   TerminalSquare,
   Trash2,
 } from "lucide-react"
@@ -31,13 +32,14 @@ import {
   type Login,
   type ModelCatalog,
   type Run,
+  type SessionAccount,
 } from "@/lib/api/ai"
 import { useAuth } from "@/lib/auth"
 import { useDocumentTitle } from "@/lib/hooks"
 
 import { connectionLabels, connectionState, effortNames, efforts, friendlyError, issueLabels, providerNames, selectClass, statusLabel } from "./ai-display"
 import { FlowEditor } from "./ai-flow-editor"
-import { SessionUsagePanel } from "./ai-session-usage"
+import { accountFromUsage, SessionUsagePanel } from "./ai-session-usage"
 
 function Label({
   children,
@@ -246,6 +248,7 @@ function SessionCard({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [modelCatalog, setModelCatalog] = useState<ModelCatalog | null>(null)
+  const [freshAccount, setFreshAccount] = useState<SessionAccount | null>(null)
   const models = modelCatalog?.models ?? []
   const [model, setModel] = useState(
     connection.provider === "codex-cli"
@@ -267,6 +270,32 @@ function SessionCard({
   const running = diagnostic?.status === "running"
   const disabled = busy || testing
   const canProbe = canTest && connection.enabled && !!model.trim() && !disabled
+  const account = freshAccount && (freshAccount.checked_at ?? 0) >= (session.account?.checked_at ?? 0)
+    ? freshAccount : session.account
+  const accountName = account?.name || account?.email
+  const secondaryEmail = account?.name && account.email !== account.name ? account.email : null
+  const plan = account?.plan?.replace(/[_.-]+/g, " ").replace(/\b\p{L}/gu, (char) => char.toUpperCase())
+  const apiBilled = account?.billing === "api_key" || session.kind === "api_key" || session.kind === "aws"
+  const price = session.settings?.monthly_amount
+
+  useEffect(() => {
+    const native = connection.provider === "codex-cli" || connection.provider === "claude-cli"
+    if (!native || !connection.enabled || session.status !== "ready" || session.account?.checked) return
+    let stale = false
+    let retry: number | undefined
+    async function read(retryIfBusy: boolean) {
+      try {
+        const result = await aiApi.sessionUsage(connection.id, session.id)
+        if (stale) return
+        if (result.status !== "busy") setFreshAccount(accountFromUsage(result))
+        else if (retryIfBusy) retry = window.setTimeout(() => void read(false), 30_000)
+      } catch {
+        // The card still shows the saved profile if the provider is unavailable.
+      }
+    }
+    void read(true)
+    return () => { stale = true; window.clearTimeout(retry) }
+  }, [connection.id, connection.enabled, connection.provider, session.id, session.status, session.account?.checked])
 
   useEffect(() => {
     if (!expanded || busy) return
@@ -316,12 +345,12 @@ function SessionCard({
         className="group/session"
         onToggle={(event) => setExpanded(event.currentTarget.open)}
       >
-        <summary className="flex min-h-20 cursor-pointer list-none items-center gap-3 p-3 pr-16 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring sm:p-4 sm:pr-17 [&::-webkit-details-marker]:hidden">
+        <summary className={`flex min-h-20 cursor-pointer list-none items-center gap-3 p-3 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-ring sm:p-4 [&::-webkit-details-marker]:hidden ${canManage ? "pr-24 sm:pr-27" : ""}`}>
           <ChevronDown className="size-4 shrink-0 text-muted-foreground transition-transform group-open/session:rotate-180 motion-reduce:transition-none" />
           <div className="min-w-0 flex-1 space-y-1">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="font-medium">
-                {providerName} · {label}
+              <span className="font-medium wrap-anywhere">
+                {accountName ?? `${providerName} · ${label}`}
               </span>
               <span className="rounded border bg-muted/40 px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
                 {reference}
@@ -331,10 +360,17 @@ function SessionCard({
                   variant="outline"
                   className={connection.enabled ? successTone : ""}
                 >
-                  Selected credential
+                  Preferred
                 </Badge>
               )}
             </div>
+            {(accountName || plan || price || apiBilled) && (
+              <p className="flex flex-wrap gap-x-2 gap-y-1 text-xs text-muted-foreground wrap-anywhere">
+                {secondaryEmail && <span>{secondaryEmail}</span>}
+                <span>{apiBilled ? "Usage-based billing" : (plan || "Plan not reported")}</span>
+                {price != null && <span title="Monthly price entered in MIRA">{session.settings?.currency} {price} / month</span>}
+              </p>
+            )}
             <p className="text-xs text-muted-foreground">
               {session.renewable
                 ? "Automatic renewal"
@@ -360,7 +396,39 @@ function SessionCard({
         </summary>
         <div className="space-y-4 border-t bg-background/40 p-4 sm:p-5">
           {expanded && (
-            <SessionUsagePanel connectionId={connection.id} credentialId={session.id} />
+            <SessionUsagePanel connectionId={connection.id} credentialId={session.id} onAccount={setFreshAccount} />
+          )}
+          {canManage && (
+            <form key={`${session.settings?.currency}:${price}`} className="space-y-3 rounded-lg border bg-background p-3 sm:p-4"
+              onSubmit={(event) => {
+                event.preventDefault()
+                const form = new FormData(event.currentTarget)
+                void action(async () => {
+                  await aiApi.saveSessionSettings(connection.id, session.id, {
+                    monthly_amount: String(form.get("amount") ?? "").trim() || null,
+                    currency: String(form.get("currency") ?? "USD").trim().toUpperCase(),
+                  })
+                  await reload()
+                })
+              }}>
+              <div>
+                <h4 className="text-sm font-semibold">Monthly plan price</h4>
+                <p className="mt-1 text-xs text-muted-foreground">Record the amount on your bill. Leave it blank to clear the price.</p>
+              </div>
+              <div className="flex flex-wrap items-end gap-2">
+                <div className="min-w-28 flex-1 space-y-1">
+                  <Label htmlFor={`plan-amount-${session.id}`}>Amount</Label>
+                  <Input id={`plan-amount-${session.id}`} name="amount" inputMode="decimal" autoComplete="off"
+                    pattern="[0-9]{1,7}([.][0-9]{1,2})?" placeholder="200.00" defaultValue={price ?? ""} disabled={busy} />
+                </div>
+                <div className="w-24 space-y-1">
+                  <Label htmlFor={`plan-currency-${session.id}`}>Currency</Label>
+                  <Input id={`plan-currency-${session.id}`} name="currency" autoComplete="off" required
+                    pattern="[A-Za-z]{3}" maxLength={3} defaultValue={session.settings?.currency ?? "USD"} disabled={busy} />
+                </div>
+                <Button type="submit" variant="outline" disabled={busy}>Save price</Button>
+              </div>
+            </form>
           )}
           <dl className="grid grid-cols-2 gap-3 rounded-lg border bg-muted/20 p-3 text-xs sm:grid-cols-3">
             <div>
@@ -432,7 +500,7 @@ function SessionCard({
                 )}
                 Test model
               </Button>
-              {!active && canManage && (
+              {!active && canManage && session.status !== "ready" && (
                 <Button
                   disabled={!canProbe}
                   onClick={() => void action(() => probe("rotation"))}
@@ -599,6 +667,18 @@ function SessionCard({
         </div>
       </details>
       {canManage && (
+        <div className="absolute top-3 right-3 flex items-center gap-1.5 sm:top-4">
+        <Button type="button" size="icon" variant="outline" aria-pressed={active}
+          aria-label={active ? `Preferred session ${reference}` : `Make session ${reference} preferred`}
+          title={active ? "Preferred session" : "Make preferred"}
+          disabled={busy || active || session.status !== "ready" || (expired && !session.renewable)}
+          className={`size-9 ${active ? "text-amber-600 disabled:opacity-100 dark:text-amber-400" : "text-muted-foreground"}`}
+          onClick={() => void action(async () => {
+            await aiApi.activateCredential(connection.id, session.id)
+            await reload()
+          })}>
+          <Star aria-hidden="true" className={`size-4 ${active ? "fill-current" : ""}`} />
+        </Button>
         <Button
           type="button"
           size="icon"
@@ -606,7 +686,7 @@ function SessionCard({
           aria-label={`Delete ${providerName} ${label} ${reference}`}
           title="Delete session"
           disabled={busy || running}
-          className="absolute top-4 right-3 size-10 text-destructive hover:text-destructive"
+          className="size-9 text-destructive hover:text-destructive"
           onClick={() => {
             setError("")
             setConfirm(true)
@@ -614,6 +694,7 @@ function SessionCard({
         >
           <Trash2 className="size-4" />
         </Button>
+        </div>
       )}
       {error && (
         <p
@@ -1337,7 +1418,7 @@ export function AIPage() {
                 <h2 className="text-lg font-semibold">Saved connections</h2>
                 <Badge variant="outline">{activeConnections.length} of {connections.length} ready</Badge>
               </div>
-              <p className="mt-1 text-sm text-muted-foreground">Open a session to see its models, check access, or renew its credential.</p>
+              <p className="mt-1 text-sm text-muted-foreground">Star a session to give it priority in adaptive flows. Open it to check access or edit its plan price.</p>
             </div>
             <Button
               className="h-9 px-3"

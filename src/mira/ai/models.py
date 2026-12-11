@@ -50,6 +50,12 @@ class CredentialInput(BaseModel):
     secret: dict | str = Field(repr=False)
 
 
+class SessionSettingsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    monthly_amount: str | None = Field(default=None, pattern=r"^[0-9]{1,7}(?:\.[0-9]{1,2})?$")
+    currency: str = Field(default="USD", pattern=r"^[A-Z]{3}$")
+
+
 class FlowNode(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str = Field(min_length=1, max_length=100)

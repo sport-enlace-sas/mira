@@ -351,10 +351,11 @@ class AIStore(FindingThreadOutbox):
                 self.sql("DELETE FROM ai_session_aliases WHERE credential_id=?"), (credential_id,)
             )
             cur.execute(
-                self.sql("DELETE FROM ai_state WHERE id IN (?,?) OR id LIKE ? OR id LIKE ?"),
+                self.sql("DELETE FROM ai_state WHERE id IN (?,?,?) OR id LIKE ? OR id LIKE ?"),
                 (
                     f"catalog:{credential_id}",
                     f"account-usage:{credential_id}",
+                    f"session-settings:{credential_id}",
                     f"access:{credential_id}:%",
                     f"quota:{credential_id}:%",
                 ),
@@ -406,8 +407,29 @@ class AIStore(FindingThreadOutbox):
                 (new_id(), time.time(), actor, "connection.deleted", connection_id),
             )
 
-    def credentials(self, connection_id: str) -> list[dict]:
+    def credentials(self, connection_id: str, *, include_account: bool = False) -> list[dict]:
         # Explicit projection excludes ciphertext.
+        if include_account:
+            from mira.ai.session_usage import account_summary
+
+            rows = self.rows(
+                "SELECT c.id,c.revision,c.data,usage.data,settings.data "
+                "FROM ai_credentials c "
+                "LEFT JOIN ai_state usage ON usage.id='account-usage:' || c.id "
+                "LEFT JOIN ai_state settings ON settings.id='session-settings:' || c.id "
+                "WHERE c.connection_id=? ORDER BY c.id",
+                (connection_id,),
+            )
+            return [
+                {
+                    "id": identifier,
+                    "revision": revision,
+                    **json.loads(data),
+                    "account": account_summary(json.loads(usage or "{}")),
+                    "settings": json.loads(settings) if settings else None,
+                }
+                for identifier, revision, data, usage, settings in rows
+            ]
         return [
             {"id": r[0], "revision": r[1], **json.loads(r[2])}
             for r in self.rows(
@@ -415,6 +437,53 @@ class AIStore(FindingThreadOutbox):
                 (connection_id,),
             )
         ]
+
+    def prefer_credential(self, connection_id: str, credential_id: str, actor: int) -> None:
+        """Change only the connection pointer, including back to older verified sessions."""
+        with self.transaction(write=True) as cur:
+            _, current = self._lock_connection(cur, connection_id)
+            statement = "SELECT data FROM ai_credentials WHERE id=? AND connection_id=?"
+            if self.db._backend != "sqlite":
+                statement += " FOR UPDATE"
+            cur.execute(self.sql(statement), (credential_id, connection_id))
+            row = cur.fetchone()
+            metadata = json.loads(row[0]) if row else {}
+            if metadata.get("status") != "ready" or metadata.get("paused"):
+                raise ValueError("Verify this session before selecting it as preferred")
+            expires = metadata.get("expires_at")
+            if expires is not None and expires <= time.time() and not metadata.get("renewable"):
+                raise ValueError("Reconnect this expired session before selecting it as preferred")
+            if current != credential_id:
+                cur.execute(
+                    self.sql("UPDATE ai_connections SET active_credential=? WHERE id=?"),
+                    (credential_id, connection_id),
+                )
+                cur.execute(
+                    self.sql("INSERT INTO ai_audit VALUES(?,?,?,?,?)"),
+                    (new_id(), time.time(), actor, "credential.preferred", credential_id),
+                )
+
+    def save_session_settings(
+        self, connection_id: str, credential_id: str, settings: dict, actor: int
+    ) -> None:
+        with self.transaction(write=True) as cur:
+            self._lock_connection(cur, connection_id)
+            cur.execute(
+                self.sql("SELECT 1 FROM ai_credentials WHERE id=? AND connection_id=?"),
+                (credential_id, connection_id),
+            )
+            if not cur.fetchone():
+                raise ValueError("This session does not belong to this connection")
+            cur.execute(
+                self.sql(
+                    "INSERT INTO ai_state VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data"
+                ),
+                (f"session-settings:{credential_id}", json.dumps(settings)),
+            )
+            cur.execute(
+                self.sql("INSERT INTO ai_audit VALUES(?,?,?,?,?)"),
+                (new_id(), time.time(), actor, "credential.settings_updated", credential_id),
+            )
 
     def credential_metadata(self, credential_id: str) -> dict:
         rows = self.rows(
@@ -1346,17 +1415,17 @@ class Vault:
                     "Another operation refreshed the credential. The stale update was discarded"
                 )
             self._register_session(cur, alias, credential_id)
-            # An actual change of billing identity invalidates provider facts
-            # for this credential; separately metered MIRA attempts stay intact.
+            # A different billing identity invalidates account data and its recorded price.
             cur.execute(
                 self.store.sql(
-                    "DELETE FROM ai_state WHERE (id IN (?,?) OR id LIKE ? OR id LIKE ?) AND EXISTS "
+                    "DELETE FROM ai_state WHERE (id IN (?,?,?) OR id LIKE ? OR id LIKE ?) AND EXISTS "
                     "(SELECT 1 FROM ai_credential_routing WHERE credential_id=? AND "
                     "(auth_mode<>? OR (?<>credential_id AND account_key<>?)))"
                 ),
                 (
                     f"account-usage:{credential_id}",
                     f"catalog:{credential_id}",
+                    f"session-settings:{credential_id}",
                     f"access:{credential_id}:%",
                     f"quota:{credential_id}:%",
                     credential_id,
