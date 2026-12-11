@@ -88,13 +88,16 @@ class GitHub:
                     values = self.issues if "/issues/" in path else self.comments
             else:
                 assert path.endswith("/pulls/7")
+                repo = {"full_name": "/".join(path.split("/")[2:4]), "id": 4, "fork": False}
                 return httpx.Response(
                     200,
                     json={
                         "node_id": "PR_7",
                         "state": "open" if self.open else "closed",
-                        "base": {"sha": self.base},
-                        "head": {"sha": self.head},
+                        "draft": False,
+                        "merged": False,
+                        "base": {"sha": self.base, "repo": repo},
+                        "head": {"sha": self.head, "repo": repo},
                     },
                 )
             page = int(request.url.params.get("page", "1"))

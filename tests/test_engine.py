@@ -58,6 +58,94 @@ def _empty_filediff(path: str) -> FileDiff:
     )
 
 
+@pytest.mark.parametrize("delivery_state", ["historical", "became_current", "github_unavailable"])
+async def test_unassigned_corporate_history_persists_its_manifest_without_moving_the_live_cursor(
+    mock_provider, mock_llm, tmp_path, monkeypatch, delivery_state
+):
+    from pathlib import Path
+
+    import yaml
+
+    from mira.ai.api import get_store
+    from mira.core.review_snapshot import ChangedPath, ReviewSnapshot
+    from mira.dashboard import api
+    from mira.dashboard.db import AppDatabase
+
+    policy_path = Path(__file__).resolve().parents[1] / "deploy/inlaze-advisory.yaml"
+    config = MiraConfig.model_validate(yaml.safe_load(policy_path.read_text()))
+    assert not config.review.adaptive_audit
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path / "index"))
+    db = AppDatabase(str(tmp_path / "review.db"))
+    monkeypatch.setattr(api, "_app_db", db)
+    store = get_store(db)
+    old = mock_provider.get_pr_info.return_value
+    live = "f" * 40
+    db.set_last_reviewed_sha(old.owner, old.repo, old.number, live, platform="github")
+    # Simulate an optional index outage as well: the live cursor must stay fenced on every path.
+    monkeypatch.setattr(
+        engine_mod.IndexStore, "open", MagicMock(side_effect=OSError("index offline"))
+    )
+    mock_provider.get_review_snapshot.return_value = ReviewSnapshot(
+        "", (ChangedPath("build.bin"),), (("build.bin", "Generated"),), "c" * 40, route_files=()
+    )
+    trace = ReviewTrace(SimpleNamespace(store=store, submit=MagicMock()), 741, 1, 4)
+    engine = ReviewEngine(
+        config=config,
+        llm=mock_llm,
+        provider=mock_provider,
+        trace=trace,
+        installation_id=20,
+        can_publish=lambda: False,
+        historical_delivery_guard=lambda: True,
+        private_delivery_guard=lambda: True,
+    )
+    original = engine._review_pr
+
+    async def after_technical_delivery(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        # A concurrent reopen or failed live read arrives after the last
+        # opportunity to create the GitHub check and comment.
+        engine._can_publish = lambda: delivery_state == "became_current"
+        engine._historical_delivery_allowed = lambda: delivery_state == "historical"
+        return result
+
+    monkeypatch.setattr(engine, "_review_pr", after_technical_delivery)
+    result = await engine.review_pr(old.url, pr_info=old)
+    manifest = store.review_coverage(result.coverage_manifest["id"])
+    assert (manifest["job_id"], manifest["base_sha"], manifest["head_sha"]) == (
+        741,
+        old.base_sha,
+        old.head_sha,
+    )
+    assert manifest["counts"]["ignored"] == 1
+    assert result.needs_publication_on_return
+    assert db.get_last_reviewed_sha(old.owner, old.repo, old.number, platform="github") == live
+    mock_provider.post_comment.assert_not_awaited()
+    mock_provider.post_review.assert_not_awaited()
+    trace.finish("completed")
+    monkeypatch.setattr(engine, "_review_pr", original)
+    mock_provider.start_check_run.return_value = 57
+    mock_provider.find_bot_comment.side_effect = [None, 78]
+    engine.restore_private_report = True
+    engine._can_publish = lambda: True
+    engine._historical_delivery_allowed = lambda: False
+    engine.trace = ReviewTrace(SimpleNamespace(store=store, submit=MagicMock()), 741, 2, 1)
+    monkeypatch.setattr(engine_mod, "_load_review_lineage", lambda *_a, **_kw: (live, True))
+    restored = await engine.review_pr(old.url, pr_info=old)
+    assert not restored.needs_publication_on_return
+    mock_provider.start_check_run.assert_awaited_once()
+    mock_provider.post_comment.assert_awaited()
+    assert (restored.coverage_manifest["base_sha"], restored.coverage_manifest["head_sha"]) == (
+        old.base_sha,
+        old.head_sha,
+    )
+    assert store.review_coverage(manifest["id"])["job_id"] == 741
+    engine.trace.finish("completed")
+    mock_provider.get_review_snapshot = None
+    with pytest.raises(RuntimeError, match="immutable GitHub snapshot"):
+        await engine.review_pr(old.url, pr_info=old)
+
+
 def test_product_preview_examples_cover_distinct_reviewed_flows():
     from mira.core.engine import _initial_behavior_summary
 
@@ -4129,5 +4217,7 @@ async def test_queue_is_bound_to_original_report_and_check_through_the_review_en
     )
     assert result.coverage_manifest["id"] in mock_provider.update_comment.await_args.args[2]
     assert trace.result["coverage_manifest_id"] == result.coverage_manifest["id"]
-    assert mock_provider.finish_check_run.await_args.args[2] == "neutral"
+    # The registered candidate queue owns the final conclusion for this check.
+    mock_provider.finish_check_run.assert_not_awaited()
+    assert "Verifying findings" in mock_provider.update_comment.await_args.args[2]
     mock_provider.post_review.assert_not_awaited()

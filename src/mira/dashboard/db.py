@@ -537,6 +537,7 @@ class ReviewJob:
     snapshot_data: str = ""
     historical: bool = False
     base_sha: str = ""
+    publish_on_return: bool = False
 
 
 @dataclass
@@ -770,6 +771,8 @@ class AppDatabase:
             ("base_sha", "TEXT NOT NULL DEFAULT ''"),
             ("snapshot_data", "TEXT NOT NULL DEFAULT ''"),
             ("historical", "INTEGER NOT NULL DEFAULT 0"),
+            ("publish_on_return", "INTEGER NOT NULL DEFAULT 0"),
+            ("deferred_full_reaudit", "INTEGER NOT NULL DEFAULT 0"),
             ("version_time", "DOUBLE PRECISION NOT NULL DEFAULT 0"),
         ):
             if name not in review_job_cols:
@@ -943,6 +946,12 @@ class AppDatabase:
                 )
                 cur.execute(
                     "ALTER TABLE mira_review_jobs ADD COLUMN IF NOT EXISTS historical INTEGER NOT NULL DEFAULT 0"
+                )
+                cur.execute(
+                    "ALTER TABLE mira_review_jobs ADD COLUMN IF NOT EXISTS publish_on_return INTEGER NOT NULL DEFAULT 0"
+                )
+                cur.execute(
+                    "ALTER TABLE mira_review_jobs ADD COLUMN IF NOT EXISTS deferred_full_reaudit INTEGER NOT NULL DEFAULT 0"
                 )
                 cur.execute(
                     "ALTER TABLE mira_review_jobs ADD COLUMN IF NOT EXISTS version_time DOUBLE PRECISION NOT NULL DEFAULT 0"
@@ -1806,6 +1815,25 @@ class AppDatabase:
                                 not version_time and not previous[2] and previous_sha == previous[0]
                             )
                         )
+            legacy_manual = False
+            if snapshot_data and not historical:
+                # A rolling deployment may still have an active head-only explicit audit.
+                execute(
+                    "SELECT 1 FROM mira_review_jobs WHERE platform=? AND owner=? AND repo=? "
+                    "AND pr_number=? AND head_sha=? AND snapshot_data='' AND force_full_review "
+                    "AND status IN ('pending','running')",
+                    (*key, head_sha),
+                )
+                legacy_manual = cur.fetchone() is not None
+                if legacy_manual:
+                    # Transfer the accepted request before fencing its head-only worker.
+                    # A running exact worker already holds its original claim.
+                    execute(
+                        "UPDATE mira_review_jobs SET deferred_full_reaudit=1 WHERE platform=? "
+                        "AND owner=? AND repo=? AND pr_number=? AND head_sha=? AND base_sha=? "
+                        "AND snapshot_data<>'' AND historical=0 AND status='running'",
+                        (*key, head_sha, base_sha),
+                    )
             execute(
                 "INSERT INTO mira_review_jobs (platform, owner, repo, pr_number, head_sha,base_sha, pr_url, "
                 "pr_title, installation_id, is_private, force_full_review, status, "
@@ -1824,7 +1852,9 @@ class AppDatabase:
                 "(? AND mira_review_jobs.status IN ('cancelled','cancelling') "
                 "AND mira_review_jobs.error IN ('pr_draft','pr_closed') AND excluded.historical=0) "
                 "OR (? AND mira_review_jobs.status='superseded' AND excluded.historical=0) "
-                "OR (? AND mira_review_jobs.status IN ('completed','failed','cancelled'))",
+                "OR (? AND mira_review_jobs.status IN ('completed','failed','cancelled')) "
+                "OR (? AND (mira_review_jobs.status IN ('completed','failed') OR "
+                "(mira_review_jobs.status='pending' AND NOT mira_review_jobs.force_full_review)))",
                 (
                     *key,
                     head_sha,
@@ -1833,7 +1863,7 @@ class AppDatabase:
                     pr_title,
                     installation_id,
                     int(is_private) if sqlite else is_private,
-                    manual_since is not None and not resume,
+                    legacy_manual or (manual_since is not None and not resume),
                     now + defer_seconds,
                     now,
                     now,
@@ -1843,10 +1873,24 @@ class AppDatabase:
                     allow_reopen,
                     authoritative,
                     reaudit and manual_since is not None,
+                    legacy_manual,
                 ),
             )
-            if not cur.rowcount:
-                return False  # A duplicate or old delivery must not supersede the current SHA.
+            admitted = bool(cur.rowcount)
+            if snapshot_data and not historical:
+                # Fence an old worker on the same head, including a duplicate admission.
+                # A delayed redelivery of a displaced pair must not touch the current job.
+                execute(
+                    "UPDATE mira_review_jobs SET status='superseded',updated_at=? WHERE "
+                    "platform=? AND owner=? AND repo=? AND pr_number=? AND head_sha=? "
+                    "AND snapshot_data='' AND status IN ('pending','running','failed') "
+                    "AND EXISTS(SELECT 1 FROM mira_review_jobs frozen WHERE frozen.platform=? "
+                    "AND frozen.owner=? AND frozen.repo=? AND frozen.pr_number=? "
+                    "AND frozen.head_sha=? AND frozen.base_sha=? AND frozen.historical=0)",
+                    (now, *key, head_sha, *key, head_sha, base_sha),
+                )
+            if not admitted:
+                return False
             if trial_assignment:
                 execute(
                     "INSERT INTO mira_live_trial_jobs(job_id,trial_id,arm,event_base,event_head,received_at,app_revision,deployment_id) "
@@ -1914,46 +1958,42 @@ class AppDatabase:
         now = time.time()
         priority = "historical DESC" if prefer_history else "historical ASC"
         scope = "AND historical=0 " if current_only else ""
+        claim = (
+            "status='running', attempts=CASE WHEN deferred_full_reaudit=1 THEN 1 ELSE attempts+1 END, "
+            "force_full_review=CASE WHEN deferred_full_reaudit=1 THEN TRUE ELSE force_full_review END, "
+            "publish_on_return=CASE WHEN deferred_full_reaudit=1 THEN 0 ELSE publish_on_return END, "
+            "deferred_full_reaudit=0, error='', provider_used='', fallback_used=FALSE, models_attempted=''"
+        )
+        fields = (
+            "platform,owner,repo,pr_number,head_sha,pr_url,pr_title,installation_id,is_private,"
+            "attempts,force_full_review,snapshot_data,historical,base_sha,publish_on_return"
+        )
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
             row = self._sqlite_conn.execute(
-                "SELECT id, platform, owner, repo, pr_number, head_sha, pr_url, pr_title, installation_id, "
-                "is_private, attempts, force_full_review, snapshot_data, historical,base_sha FROM mira_review_jobs "
+                f"UPDATE mira_review_jobs SET {claim}, updated_at=? "
+                "WHERE id=(SELECT id FROM mira_review_jobs "
                 "WHERE status='pending' AND next_attempt_at<=? "
-                f"{scope}ORDER BY {priority}, next_attempt_at, created_at,id LIMIT 1",
-                (now,),
-            ).fetchone()
-            if row is None:
-                return None
-            cur = self._sqlite_conn.execute(
-                "UPDATE mira_review_jobs SET status='running', attempts=attempts+1, error='', "
-                "provider_used='', fallback_used=0, models_attempted='', updated_at=? "
-                f"WHERE id=? AND status='pending' AND next_attempt_at<=? {scope}",
-                (now, row[0], now),
-            )
-            self._sqlite_conn.commit()
-            if cur.rowcount == 0:
-                return None
-            return ReviewJob(
-                *row[:10], int(row[10]) + 1, bool(row[11]), row[12], bool(row[13]), row[14]
-            )
-        with self._pg_cursor() as cur:
-            cur.execute(
-                "WITH next_job AS (SELECT id FROM mira_review_jobs "
-                "WHERE status='pending' AND next_attempt_at<=%s "
-                f"{scope}ORDER BY {priority}, next_attempt_at, created_at,id FOR UPDATE SKIP LOCKED LIMIT 1) "
-                "UPDATE mira_review_jobs j SET status='running', attempts=j.attempts+1, error='', "
-                "provider_used='', fallback_used=FALSE, models_attempted='', updated_at=%s "
-                "FROM next_job WHERE j.id=next_job.id "
-                "RETURNING j.id,j.platform,j.owner,j.repo,j.pr_number,j.head_sha,j.pr_url,j.pr_title,"
-                "j.installation_id,j.is_private,j.attempts,j.force_full_review,j.snapshot_data,j.historical,j.base_sha",
+                f"{scope}ORDER BY {priority}, next_attempt_at, created_at,id LIMIT 1) "
+                f"RETURNING id,{fields}",
                 (now, now),
-            )
-            row = cur.fetchone()
-        self._pg_commit()
+            ).fetchone()
+            self._sqlite_conn.commit()
+        else:
+            with self._pg_cursor() as cur:
+                cur.execute(
+                    "WITH next_job AS (SELECT id FROM mira_review_jobs "
+                    "WHERE status='pending' AND next_attempt_at<=%s "
+                    f"{scope}ORDER BY {priority}, next_attempt_at, created_at,id FOR UPDATE SKIP LOCKED LIMIT 1) "
+                    f"UPDATE mira_review_jobs j SET {claim}, updated_at=%s "
+                    f"FROM next_job WHERE j.id=next_job.id RETURNING j.id,{fields}",
+                    (now, now),
+                )
+                row = cur.fetchone()
+            self._pg_commit()
         if row is None:
             return None
-        return ReviewJob(*row)
+        return ReviewJob(*row[:11], bool(row[11]), row[12], bool(row[13]), row[14], bool(row[15]))
 
     def has_claimable_review_jobs(self, *, current_only: bool = False) -> bool:
         scope = "AND historical=0 " if current_only else ""
@@ -2035,6 +2075,14 @@ class AppDatabase:
             )
             if not cur.rowcount:
                 return False
+            if eligible:
+                execute(
+                    "UPDATE mira_review_jobs SET status='pending',next_attempt_at=?,updated_at=? "
+                    "WHERE platform=? AND owner=? AND repo=? AND pr_number=? AND head_sha=? AND base_sha=? "
+                    "AND snapshot_data<>'' AND historical=1 AND publish_on_return=1 "
+                    "AND (status='completed' OR (status='failed' AND error='github_delivery_pending'))",
+                    (time.time(), time.time(), *key, head, base),
+                )
             execute(
                 "UPDATE mira_review_jobs SET historical=CASE WHEN ?=1 AND head_sha=? AND base_sha=? THEN 0 ELSE 1 END "
                 "WHERE platform=? AND owner=? AND repo=? AND pr_number=? AND snapshot_data<>'' "
@@ -2105,6 +2153,20 @@ class AppDatabase:
             ),
         )
 
+    def finish_private_review_job(self, job_id: int) -> None:
+        """Archive private work or retry its current GitHub delivery with bounded backoff."""
+        now = time.time()
+        self._update_review_jobs(
+            "UPDATE mira_review_jobs SET status=CASE WHEN deferred_full_reaudit=1 THEN 'pending' "
+            "WHEN historical=1 THEN 'completed' "
+            "WHEN attempts<3 THEN 'pending' ELSE 'failed' END, publish_on_return=1, "
+            "error=CASE WHEN deferred_full_reaudit=1 OR historical=1 THEN '' ELSE 'github_delivery_pending' END, "
+            "next_attempt_at=? + CASE WHEN deferred_full_reaudit=1 THEN 0 WHEN historical=0 AND attempts=1 THEN 10 "
+            "WHEN historical=0 AND attempts=2 THEN 20 ELSE 0 END,updated_at=? WHERE id=? "
+            "AND snapshot_data<>'' AND status='running'",
+            (now, now, job_id),
+        )
+
     def finish_review_job(self, job_id: int, *, error: str = "", retry: bool = False) -> None:
         """Complete a job, or schedule a bounded exponential retry.
 
@@ -2115,6 +2177,13 @@ class AppDatabase:
         now = time.time()
         status = "pending" if retry else ("failed" if error else "completed")
         safe_error = error[:1000]
+        finish = (
+            "UPDATE mira_review_jobs SET status=CASE WHEN deferred_full_reaudit=1 THEN 'pending' ELSE ? END, "
+            "error=CASE WHEN deferred_full_reaudit=1 THEN '' ELSE ? END, "
+            "next_attempt_at=CASE WHEN deferred_full_reaudit=1 THEN ? ELSE ? END, updated_at=?, "
+            "publish_on_return=CASE WHEN ?='completed' THEN 0 ELSE publish_on_return END "
+            "WHERE id=? AND status='running'"
+        )
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
             row = self._sqlite_conn.execute(
@@ -2124,9 +2193,7 @@ class AppDatabase:
                 return
             delay = min(300, 10 * (2 ** max(0, int(row[0]) - 1))) if retry else 0
             self._sqlite_conn.execute(
-                "UPDATE mira_review_jobs SET status=?, error=?, next_attempt_at=?, updated_at=? "
-                "WHERE id=? AND status='running'",
-                (status, safe_error, now + delay, now, job_id),
+                finish, (status, safe_error, now, now + delay, now, status, job_id)
             )
             self._sqlite_conn.commit()
         else:
@@ -2140,9 +2207,8 @@ class AppDatabase:
                     return
                 delay = min(300, 10 * (2 ** max(0, int(row[0]) - 1))) if retry else 0
                 cur.execute(
-                    "UPDATE mira_review_jobs SET status=%s, error=%s, next_attempt_at=%s, updated_at=%s "
-                    "WHERE id=%s AND status='running'",
-                    (status, safe_error, now + delay, now, job_id),
+                    finish.replace("?", "%s"),
+                    (status, safe_error, now, now + delay, now, status, job_id),
                 )
             self._pg_commit()
 
@@ -2348,7 +2414,7 @@ class AppDatabase:
         return bool(
             self._update_review_jobs(
                 "UPDATE mira_review_jobs SET status=CASE WHEN status='running' "
-                "THEN 'cancelling' ELSE 'cancelled' END, error=?, updated_at=? "
+                "THEN 'cancelling' ELSE 'cancelled' END, deferred_full_reaudit=0, error=?, updated_at=? "
                 "WHERE id=? AND status IN ('pending','running')",
                 (reason, time.time(), job_id),
             )
@@ -2407,7 +2473,7 @@ class AppDatabase:
     def get_review_job_request(self, job_id: int) -> ReviewJob | None:
         sql = (
             "SELECT id,platform,owner,repo,pr_number,head_sha,pr_url,pr_title,"
-            "installation_id,is_private,attempts,force_full_review,snapshot_data,historical,base_sha "
+            "installation_id,is_private,attempts,force_full_review,snapshot_data,historical,base_sha,publish_on_return "
             "FROM mira_review_jobs WHERE id=?"
         )
         if self._backend == "sqlite":
@@ -2779,6 +2845,52 @@ class AppDatabase:
         return [f"{r.title}: {r.content}" for r in rules if r.enabled][:20]
 
     # ── PR review progress ──
+
+    def save_current_review_progress(
+        self,
+        job_id: int,
+        base: str,
+        head: str,
+        progress: PRReviewProgress,
+        platform: str = "github",
+    ) -> bool:
+        """Write paths and cursor together while the immutable job still owns the live pair."""
+        key = (platform, progress.owner, progress.repo, progress.pr_number)
+        sqlite = self._backend == "sqlite"
+        with self._review_job_transaction(key) as cur:
+            scope = (
+                "SELECT 1 FROM mira_review_jobs WHERE id=? AND platform=? AND owner=? AND repo=? "
+                "AND pr_number=? AND head_sha=? AND base_sha=? AND snapshot_data<>'' "
+                "AND status='running' AND historical=0"
+            )
+            cur.execute(
+                scope if sqlite else scope.replace("?", "%s") + " FOR UPDATE",
+                (job_id, *key, head, base),
+            )
+            if not cur.fetchone():
+                return False
+            stamp = "?" if sqlite else "NOW()"
+            query = (
+                "INSERT INTO pr_review_progress(platform,owner,repo,pr_number,total_paths,reviewed_paths,"
+                f"skipped_paths,chunk_index,last_reviewed_sha,updated_at) VALUES(?,?,?,?,?,?,?,?,?,{stamp}) "
+                "ON CONFLICT(platform,owner,repo,pr_number) DO UPDATE SET "
+                "total_paths=excluded.total_paths,reviewed_paths=excluded.reviewed_paths,"
+                "skipped_paths=excluded.skipped_paths,chunk_index=excluded.chunk_index,"
+                "last_reviewed_sha=excluded.last_reviewed_sha,updated_at=excluded.updated_at"
+            )
+            args = (
+                *key,
+                json.dumps(progress.total_paths),
+                json.dumps(progress.reviewed_paths),
+                json.dumps(progress.skipped_paths),
+                progress.chunk_index,
+                head,
+            )
+            cur.execute(
+                query if sqlite else query.replace("?", "%s"),
+                (*args, time.time()) if sqlite else args,
+            )
+            return True
 
     def upsert_pr_review_progress(
         self, progress: PRReviewProgress, platform: str = "github"

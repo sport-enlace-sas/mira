@@ -6,6 +6,7 @@ import asyncio
 import html
 import logging
 import re
+from collections import defaultdict
 from dataclasses import replace
 from functools import partial
 from urllib.parse import quote
@@ -85,8 +86,14 @@ def _finding_title(candidate, verdict, restricted):
         return "Review the restricted finding"
     title = candidate.title.strip()
     if not title or title.casefold() in {"bug", "issue", "finding", "incomplete test coverage"}:
-        reason = str(verdict.get("reason") or "").strip()
-        title = re.split(r"(?<=[.!?])\s+", reason)[0] or "Inspect the cited behavior"
+        detail = (
+            candidate.body
+            if verdict.get("disposition") == "inconclusive"
+            else verdict.get("reason")
+        )
+        title = (
+            re.split(r"(?<=[.!?])\s+", str(detail or "").strip())[0] or "Inspect the cited behavior"
+        )
     return _prose(title, 240)
 
 
@@ -203,11 +210,18 @@ def finding_thread_body(
             )
             if allow_suggestion:
                 patch = _verified_suggestion(pr, candidate, verdict)
+        body = f"**Confirmed finding** — {body}"
     else:
-        title = "Human verification needed"
+        concern = _finding_title(candidate, verdict, restricted)
+        title = "Possible finding" if restricted else f"Possible finding · {concern}"
         reason, question = _question_text(verdict, restricted)
-        body = "\n\n".join(filter(None, [reason, question]))
-        prompt = "Inspect the cited behavior and identify a source, test or contract that answers the open question."
+        impact = "" if restricted else _prose(candidate.body, 1600)
+        parts = []
+        if impact and impact not in (reason, question, concern):
+            parts.append(f"**Possible impact** — {impact}")
+        parts.extend(filter(None, [reason, question]))
+        body = "\n\n".join(parts)
+        prompt = "Inspect the cited code and reply with the source, test or contract a human reviewer can use to confirm or rule out the reported risk."
     body += "\n\n" + _audit_evidence(pr, candidate, verdict, restricted)
     comment = replace(
         candidate,
@@ -257,7 +271,7 @@ def _previous_thread_links(pr, threads):
         if "#pullrequestreview-" in url.casefold():
             label = "Review summary"
         else:
-            label = {"confirmed": "Confirmed finding", "inconclusive": "Open question"}.get(
+            label = {"confirmed": "Confirmed finding", "inconclusive": "Possible finding"}.get(
                 thread.get("status"), "Discussion"
             )
         links.append(f"- [{label}]({url})")
@@ -290,7 +304,7 @@ def finding_review_summary(
     """Summarize the decisions accompanying this review; only confirmed issues enter its table."""
     issues = []
     unlocated = []
-    questions = []
+    possible = []
     for entry in entries:
         candidate, verdict = entry["candidate"], entry["verdict"]
         restricted = _restricted(pr, verdict, entry.get("external_context", True))
@@ -307,13 +321,15 @@ def finding_review_summary(
             else:
                 unlocated.append(f"- {issue}")
         elif entry["status"] == "inconclusive":
+            title = _finding_title(candidate, verdict, restricted)
             _, question = _question_text(verdict, restricted)
-            questions.append(f"- {question}" + (f" (`{path}:{line}`)" if location else ""))
-    confirmed, unresolved = len(issues) + len(unlocated), len(questions)
+            where = f" (`{path}:{line}`)" if location else ""
+            possible.append(f"- **{title}**{where} · {question}")
+    confirmed, unresolved = len(issues) + len(unlocated), len(possible)
     parts = [
         "**Mira Review Summary**",
         f"{confirmed} confirmed finding{'s' if confirmed != 1 else ''} and "
-        f"{unresolved} open question{'s' if unresolved != 1 else ''}.",
+        f"{unresolved} possible finding{'s' if unresolved != 1 else ''}.",
     ]
     origin = _dashboard_origin()
     if (
@@ -330,8 +346,8 @@ def finding_review_summary(
         if not issues:
             parts.append("### Key Issues")
         parts.append(_bounded_rows(unlocated, 2000))
-    if questions:
-        parts += ["### Open Questions", _bounded_rows(questions, 24000)]
+    if possible:
+        parts += ["### Possible Findings", _bounded_rows(possible, 24000)]
     previous = _previous_thread_links(pr, previous_threads)
     if previous:
         parts += ["### Previously Published Discussions", _bounded_rows(previous, 8000)]
@@ -439,6 +455,8 @@ async def _process_finding_delivery(store, app_auth, claim, *, grouped):
         async def current():
             return await asyncio.to_thread(allowed)
 
+        if grouped:
+            heartbeat = asyncio.create_task(_keep_review_lease(store, manifest_id, token, stop))
         async with store.session_lock(lock):
             if not await current():
                 superseded = {"status": "superseded"}
@@ -447,8 +465,6 @@ async def _process_finding_delivery(store, app_auth, claim, *, grouped):
                     {r["candidate_key"]: superseded for r in rows} if grouped else superseded,
                 )
                 return
-            if grouped:
-                heartbeat = asyncio.create_task(_keep_review_lease(store, manifest_id, token, stop))
             manifest = await asyncio.to_thread(store.review_coverage, manifest_id)
             if (
                 not manifest
@@ -487,6 +503,10 @@ async def _process_finding_delivery(store, app_auth, claim, *, grouped):
                 if grouped:
                     from mira.providers.github_finding_threads import deliver_finding_review
 
+                    # A preceding batch may have posted while this sender waited for the PR lock.
+                    previous = await asyncio.to_thread(
+                        store.previous_finding_threads, claim["repository"], pr.number, pr.head_sha
+                    )
                     receipts = await deliver_finding_review(
                         client,
                         pr,
@@ -498,7 +518,7 @@ async def _process_finding_delivery(store, app_auth, claim, *, grouped):
                             pr,
                             entries,
                             bot_name=author,
-                            previous_threads=claim["previous_threads"],
+                            previous_threads=previous,
                             manifest_id=manifest["id"],
                             manifest_url=manifest.get("url"),
                         ),
@@ -529,17 +549,18 @@ async def _process_finding_delivery(store, app_auth, claim, *, grouped):
                             receipt["thread_id"] = thread
                     await asyncio.to_thread(finish, receipt)
                     return
-            need_thread = {
-                receipt["comment_node_id"]: receipt
-                for receipt in receipts.values()
-                if receipt.get("surface") in {"inline", "file"}
-                and receipt.get("comment_node_id")
-                and not receipt.get("thread_id")
-            }
+            need_thread = defaultdict(list)
+            for receipt in receipts.values():
+                if (
+                    receipt.get("surface") in {"inline", "file"}
+                    and receipt.get("comment_node_id")
+                    and not receipt.get("thread_id")
+                ):
+                    need_thread[receipt["comment_node_id"]].append(receipt)
             if need_thread:
                 for thread in await provider.get_all_bot_threads(pr, author):
-                    if thread.root_comment_node_id in need_thread:
-                        need_thread.pop(thread.root_comment_node_id)["thread_id"] = thread.thread_id
+                    for receipt in need_thread.pop(thread.root_comment_node_id, ()):
+                        receipt["thread_id"] = thread.thread_id
                 if need_thread:
                     raise ValueError("GitHub review threads are not visible yet.")
             for receipt in receipts.values():

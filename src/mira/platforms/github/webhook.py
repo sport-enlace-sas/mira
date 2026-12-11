@@ -462,9 +462,13 @@ async def dispatch_github_event(
     number = (payload.get("pull_request") or {}).get("number", 0)
     eligible_trial = trial and repository in trial.repositories and number > 0
     prior_arm = assigned_pr(_get_app_db(), trial, repository, number) if eligible_trial else ""
-    adaptive = prior_arm in {"v2", "v3"} if prior_arm else cfg.review.adaptive_audit
-    freeze = adaptive and cfg.review.exact_coverage
-    retargeted = freeze and action == "edited" and bool((payload.get("changes") or {}).get("base"))
+    freeze = cfg.review.retains_review_versions(prior_arm)
+    retargeted = (
+        freeze
+        and cfg.review.review_on_synchronize
+        and action == "edited"
+        and bool((payload.get("changes") or {}).get("base"))
+    )
 
     # Track PR review lifecycle for every pull_request event (open/close/
     # ready/review_requested/...), independent of the review-trigger logic
@@ -575,7 +579,7 @@ async def dispatch_github_event(
                 raise ValueError("Missing immutable GitHub live trial revision")
             assignment = admit_pr(_get_app_db(), trial, repository, number, received_at=received_at)
             if assignment:
-                freeze = assignment.arm in {"v2", "v3"} and cfg.review.exact_coverage
+                freeze = cfg.review.retains_review_versions(assignment.arm)
         if freeze or assignment:
             # Admission must survive a crash immediately after GitHub receives its ACK.
             snapshot = await handle_pull_request(
@@ -638,7 +642,7 @@ async def dispatch_github_event(
             if has_mention(rc_body, names):
                 background_tasks.add_task(handle_thread_reject, payload, app_auth, bot_name)
             # Match the supervisor's activation, including pre-pilot PRs.
-            if adaptive or trial is not None:
+            if cfg.review.adaptive_audit or trial is not None:
                 enqueue_github_thread_feedback(payload, _get_app_db())
             else:
                 background_tasks.add_task(
@@ -870,10 +874,9 @@ async def handle_comment(
             return
         trial = configured_trial()
         command = classify_command(comment_body, names)
-        if (
-            trial
-            and f"{owner}/{repo}".casefold() in trial.repositories
-            and command in {"review", "review_rest"}
+        corporate_history = load_config().review.exact_push_history
+        if command in {"review", "review_rest"} and (
+            (trial and f"{owner}/{repo}".casefold() in trial.repositories) or corporate_history
         ):
             from fastapi import HTTPException
 
@@ -912,9 +915,17 @@ async def handle_comment(
                         and not progress.skipped_paths
                     ):
                         return
-                    enqueue_resolved_review(target, received_at, reaudit=True, resume=True)
+                    enqueue_resolved_review(
+                        target,
+                        received_at,
+                        reaudit=True,
+                        resume=True,
+                        allow_paused=corporate_history,
+                    )
                 else:
-                    enqueue_resolved_review(target, received_at, reaudit=True)
+                    enqueue_resolved_review(
+                        target, received_at, reaudit=True, allow_paused=corporate_history
+                    )
             except HTTPException as exc:
                 if exc.status_code != 409:
                     raise

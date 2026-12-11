@@ -14,6 +14,7 @@ from mira.core.review_reports import (
     assess_technical_review,
     finding_check_lines,
     finding_counts_text,
+    finding_progress_text,
     recover_finding_audit,
     replace_finding_verification,
 )
@@ -93,6 +94,7 @@ def project_finding_verification(
             stage="durable_verification",
             disposition={"confirmed": "accepted", "rejected": "discarded"}.get(status, "pending"),
             queue_status=status,
+            observation=candidate.get("body") or "",
             candidate_key=item["candidate_key"],
             attempt=item["attempt"],
             reason=decision.get("reason") or row.get("reason") or "Waiting for verification.",
@@ -100,6 +102,7 @@ def project_finding_verification(
         )
         for key in (
             "lookup_status",
+            "evidence_policy",
             "basis",
             "evidence",
             "inspected_sources",
@@ -178,16 +181,15 @@ def project_finding_verification(
                 for k in ("status", "surface", "attempt", "next_attempt_at", "error")
                 if k in receipt
             }
-            if (
-                receipt.get("status") in {"posted", "existing"}
-                and type(receipt.get("comment_id")) is int
-                and receipt["comment_id"] > 0
-            ):
-                anchor_type = (
-                    "issuecomment-" if receipt.get("surface") == "issue_comment" else "discussion_r"
-                )
+            surface = receipt.get("surface")
+            ident = receipt.get("review_id" if surface == "review_summary" else "comment_id")
+            if receipt.get("status") in {"posted", "existing"} and type(ident) is int and ident > 0:
+                anchor_type = {
+                    "review_summary": "pullrequestreview-",
+                    "issue_comment": "issuecomment-",
+                }.get(surface, "discussion_r")
                 thread["url"] = (
-                    f"https://github.com/{manifest['repository']}/pull/{manifest['pr_number']}#{anchor_type}{receipt['comment_id']}"
+                    f"https://github.com/{manifest['repository']}/pull/{manifest['pr_number']}#{anchor_type}{ident}"
                 )
             if thread["status"] in {"queued", "running"}:
                 threads_pending += 1
@@ -309,13 +311,18 @@ def finding_check(manifest: dict, verdict: TechnicalVerdict, baseline: dict) -> 
         conclusion, title = "failure", "Code Review Failed"
     elif (
         not manifest["complete"]
-        or manifest["verification_pending"]
         or baseline.get("failed_chunks")
         or baseline.get("security_failed")
         or baseline.get("dependency_failed")
         or baseline.get("failure_notice")
         or not manifest["counts"].get("reviewed")
     ):
+        conclusion, title = "neutral", "Code Review Incomplete"
+    elif counts.get("queued") or counts.get("running"):
+        conclusion, title = None, "Verifying findings"
+    elif counts.get("inconclusive"):
+        conclusion, title = "neutral", "Possible findings to review"
+    elif manifest["verification_pending"]:
         conclusion, title = "neutral", "Code Review Incomplete"
     elif any(verdict.groups[key] for key in ("new", "prior", "pending")):
         conclusion, title = "neutral", "Code Review Completed with Findings"
@@ -324,7 +331,7 @@ def finding_check(manifest: dict, verdict: TechnicalVerdict, baseline: dict) -> 
     return {
         "conclusion": conclusion,
         "title": title,
-        "summary": f"Advisory review for `{manifest['head_sha']}`. {finding_counts_text(counts)}.",
+        "summary": f"Advisory review for `{manifest['head_sha']}`. {finding_progress_text(counts)} · {finding_counts_text(counts)}.",
         "details": "\n".join(finding_check_lines(manifest, verdict, byte_budget=40000)),
     }
 
@@ -425,11 +432,12 @@ async def publish_finding_verification(
                     )
 
                 try:
-                    if not await provider.edit_audit_comment(
-                        pr, comment_id, rewrite, expected_author=expected_app
-                    ):
+                    edited = await provider.edit_audit_comment(
+                        pr, comment_id, rewrite, expected_author=expected_app, can_publish=allowed
+                    )
+                    if edited is False:
                         errors.append("audit_comment_mismatch")
-                    else:
+                    elif edited:
                         from mira.core.finding_work import rebind_narrative
 
                         await asyncio.to_thread(
@@ -437,17 +445,23 @@ async def publish_finding_verification(
                         )
                 except Exception as exc:
                     errors.append(type(exc).__name__)
-            if current.get("check_run_id"):
+            if current.get("check_run_id") and not current.get("check_cancelled"):
                 if not await asyncio.to_thread(allowed):
                     raise ValueError("audit_cancelled_or_replaced")
+                output = finding_check(projected, verdict, baseline)
                 if not await provider.update_audit_check(
                     pr,
                     current["check_run_id"],
                     expected_app=expected_app,
                     can_publish=allowed,
-                    **finding_check(projected, verdict, baseline),
+                    finding_progress=True,
+                    **output,
                 ):
                     errors.append("audit_check_mismatch")
+                elif output["conclusion"] is not None:
+                    await asyncio.to_thread(
+                        store.settle_finding_check, manifest_id, current["check_run_id"]
+                    )
             if not await asyncio.to_thread(
                 store.is_finding_publication_current, manifest_id, generation
             ):
@@ -477,10 +491,54 @@ async def publish_finding_verification(
         )
 
 
+async def _close_abandoned_finding_check(store, app_auth, check):
+    manifest, run, ctx, reason = check
+    pr = PRInfo(**ctx["pr"])
+    lock = f"finding-publication:{ctx['job_id']}:{pr.base_sha}:{pr.head_sha}"
+    async with store.session_lock(lock):
+
+        def abandoned():
+            return bool(store.abandoned_finding_checks((manifest, run)))
+
+        if not await asyncio.to_thread(abandoned):
+            return
+        try:
+            provider = GitHubProvider(
+                partial(app_auth.get_installation_token, ctx["installation_id"])
+            )
+            updated = await provider.update_audit_check(
+                pr,
+                run,
+                expected_app=await app_auth.get_bot_identity()
+                or await app_auth.get_app_slug()
+                or "",
+                conclusion="neutral",
+                title=f"Code Review {reason.capitalize()}",
+                summary="The original audit was cancelled."
+                if reason == "cancelled"
+                else "A newer audit now reports the findings for this revision.",
+                details="",
+                can_publish=abandoned,
+                only_if_open=True,
+            )
+        except Exception as exc:
+            logger.warning("Could not close finding check %s (%s)", run, type(exc).__name__)
+            updated = False
+        await asyncio.to_thread(
+            store.settle_finding_check,
+            manifest,
+            run,
+            retry=not updated,
+            cancelled=reason == "cancelled",
+        )
+
+
 async def supervise_finding_publication(store, app_auth) -> None:
     while True:
         try:
             await asyncio.to_thread(store.recover_finding_delivery_targets, limit=10)
+            for check in await asyncio.to_thread(store.abandoned_finding_checks):
+                await _close_abandoned_finding_check(store, app_auth, check)
             pending = await asyncio.to_thread(store.pending_finding_publications, limit=1)
             for detail in pending:
                 ctx = detail["context"]

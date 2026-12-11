@@ -11,7 +11,7 @@ import sqlite3
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from jinja2 import Environment, FileSystemLoader
 
@@ -125,7 +125,8 @@ async def run_pr_review(
     private_delivery_guard: Callable[[], bool] | None = None,
     adaptive_override: bool | None = None,
     trial_arm: str = "",
-) -> bool:
+    restore_private_report: bool = False,
+) -> bool | Literal["completed_privately"]:
     """Platform-neutral review core: review a PR/MR and post the result.
 
     Shared by the GitHub and GitLab webhook handlers — everything here goes
@@ -152,7 +153,7 @@ async def run_pr_review(
         llm.shared["fair_turns"] = bool(trial_arm)
         if adaptive_override is not None:
             llm.shared["live_trial"] = trial_arm or ("v2" if adaptive_override else "v1")
-        if config.review.adaptive_audit and publish_guard:
+        if (config.review.adaptive_audit or private_delivery_guard is not None) and publish_guard:
             llm.shared["is_historical"] = lambda: not publish_guard()
         indexing_llm = llm.for_scenario("indexing")
         security_llm = llm.for_scenario("security")
@@ -176,6 +177,8 @@ async def run_pr_review(
         private_delivery_guard=private_delivery_guard,
     )
     engine.trial_arm = trial_arm
+    engine.restore_private_report = restore_private_report
+    engine.review_job_id = job_id if private_delivery_guard else 0
 
     from mira.dashboard.api import _app_db
 
@@ -192,7 +195,7 @@ async def run_pr_review(
     # Different immutable versions can run concurrently while Advisory Jobs keeps their individual traces.
     track_id = (
         f"{repo_full}@{pr_info.base_sha}..{pr_info.head_sha}"
-        if config.review.adaptive_audit and pr_info
+        if (config.review.adaptive_audit or private_delivery_guard is not None) and pr_info
         else repo_full
     )
     if not review_tracker.try_start(track_id, number, pr_title, pr_url):
@@ -310,6 +313,8 @@ async def run_pr_review(
 
     # A synchronize event may have superseded this SHA while its LLM calls
     # were running. Suppress outbound notifications for superseded jobs.
+    if private_delivery_guard and result.needs_publication_on_return is True:
+        return "completed_privately"
     if publish_guard is not None and not publish_guard():
         logger.info("Review became stale before publication: %s", pr_url)
         return True

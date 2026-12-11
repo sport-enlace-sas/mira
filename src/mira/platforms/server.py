@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
@@ -116,8 +116,9 @@ async def _run_cancellable_review(
     worker: int | None = None,
     trace: ReviewTrace | None = None,
     trial_assignment: Assignment | None = None,
-) -> bool:
-    from mira.platforms.handlers import run_pr_review
+    bot_identity: str | None = None,
+) -> bool | Literal["completed_privately"]:
+    from mira.platforms.handlers import PAUSE_LABEL, run_pr_review
 
     policy = policy or ReviewConfig()
     frozen = getattr(job, "snapshot_data", "")
@@ -136,19 +137,18 @@ async def _run_cancellable_review(
     publication_verified = False
     live_read_verified = False
 
-    def reconcile_frozen(current: PRInfo, checked_at: float) -> None:
+    def reconcile_version(current: PRInfo, checked_at: float) -> bool:
         nonlocal publication_verified, live_read_verified
         live_read_verified = True
-        assert captured is not None
+        pair = current.head_sha, current.base_sha
         eligible = (
-            not current.merged
-            and current.state == "open"
+            current.state == "open"
+            and not current.merged
             and not current.draft
             and not current.from_fork
-            and all(
-                re.fullmatch(r"[a-f0-9]{40}", sha) for sha in (current.head_sha, current.base_sha)
-            )
         )
+        if eligible and not all(re.fullmatch(r"[a-f0-9]{40}", sha) for sha in pair):
+            raise RuntimeError("GitHub did not return the complete review revision")
         accepted = db.observe_review_version(
             job.owner,
             job.repo,
@@ -157,24 +157,36 @@ async def _run_cancellable_review(
             base=current.base_sha,
             eligible=eligible,
             checked_at=checked_at,
+            legacy_cancel_reason=(
+                "pr_merged"
+                if current.merged
+                else "pr_closed"
+                if current.state != "open"
+                else "pr_draft"
+                if current.draft
+                else ""
+            ),
         )
         publication_verified = bool(
-            accepted
-            and eligible
-            and (current.head_sha, current.base_sha) == (captured.head_sha, captured.base_sha)
+            accepted and eligible and captured and pair == (captured.head_sha, captured.base_sha)
+        )
+        same_legacy_head = captured is None and current.head_sha == job.head_sha
+        automatic = PAUSE_LABEL not in current.labels and not any(
+            re.search(rf"@{re.escape(name)}[ \t]+ignore\b", current.description, re.I)
+            for name in (bot_name, bot_identity)
+            if name
         )
         if (
             accepted
             and eligible
-            and policy.adaptive_audit
-            and policy.exact_coverage
-            and policy.review_on_synchronize
-            and current.head_sha == captured.head_sha
-            and current.base_sha != captured.base_sha
+            and policy.retains_review_versions()
+            and (policy.review_on_synchronize or same_legacy_head)
+            and (not captured or pair != (captured.head_sha, captured.base_sha))
+            and (automatic or (same_legacy_head and job.force_full_review))
             and db.is_review_job_current(job.id)
         ):
-            # A target branch can move without a head/synchronize webhook.
-            # Retain the previously admitted pair and give the live comparison its own job.
+            # A missed push, target branch move or pre-upgrade head-only job
+            # can reveal a ready pair before its immutable webhook admission.
             db.enqueue_review_job(
                 owner=job.owner,
                 repo=job.repo,
@@ -194,6 +206,7 @@ async def _run_cancellable_review(
                     else {}
                 ),
             )
+        return accepted
 
     async def read_live() -> PRInfo | None:
         nonlocal publication_verified, live_read_verified
@@ -215,12 +228,24 @@ async def _run_cancellable_review(
     info = await trace.track("ingestion", probe) if trace else await probe
     if captured:
         if info is not None:
-            reconcile_frozen(info, checked_at)
+            reconcile_version(info, checked_at)
+        elif job.publish_on_return:
+            # The manifest is already durable. Wait for live GitHub before
+            # attempting its publication or repeating any inference.
+            return "completed_privately"
         # A push, draft or base move can change lanes during the GitHub read.
         # Yield before paying for a batch. Never interrupt an in-flight inference.
         if _current_only(policy, worker) and db.review_historical_delivery_allowed(job.id):
             return False
         info = captured
+    elif policy.retains_review_versions() and info is not None:
+        # A legacy row has no trustworthy event base. Transfer only the pair
+        # GitHub actually returned to the immutable queue before retiring it.
+        if not reconcile_version(info, checked_at):
+            return False
+        db.complete_review_job_cancellation(job.id)
+        db.supersede_review_job(job.id)
+        return True
     elif info is None or not _review_job_can_continue(db, job, info, policy, trial_assignment):
         db.complete_review_job_cancellation(job.id)
         return True
@@ -229,7 +254,7 @@ async def _run_cancellable_review(
 
     def matches_snapshot(current: Any, checked_at: float) -> bool:
         if captured:
-            reconcile_frozen(current, checked_at)
+            reconcile_version(current, checked_at)
             return db.is_review_job_current(job.id)
         if not _review_job_can_continue(db, job, current, policy, trial_assignment):
             return False
@@ -287,6 +312,7 @@ async def _run_cancellable_review(
                 else db.is_review_job_current(job.id)
             ),
             job_id=job.id,
+            restore_private_report=bool(getattr(job, "publish_on_return", False)),
             pr_info=info,
             worker=worker,
             trace=trace,
@@ -343,7 +369,7 @@ async def _run_review_worker(app_auth: GitHubAppAuth, bot_name: str) -> None:
 
     async with get_store(_app_db).session_lock("github-review-queue-supervisor"):
         config = load_config()
-        if config.review.adaptive_audit and config.review.exact_coverage:
+        if config.review.retains_review_versions():
             _app_db._enable_review_version_keys()
         recovered = _app_db.recover_interrupted_review_jobs()
         if recovered:
@@ -401,7 +427,10 @@ async def _consume_review_jobs(
         prefer_history = (
             worker == 4
             if config.review.queue_workers == 4
-            else bool(config.review.adaptive_audit or trial) and (claimed + 1) % 5 == 0
+            else bool(
+                config.review.retains_review_versions() or config.review.adaptive_audit or trial
+            )
+            and (claimed + 1) % 5 == 0
         )
         job = _app_db.claim_next_review_job(
             prefer_history=prefer_history, current_only=current_only
@@ -422,7 +451,12 @@ async def _consume_review_jobs(
             )
             logger.info("Review worker %s claimed job %s", worker, job.id)
             frozen = getattr(job, "snapshot_data", "")
-            lookup = trial or config.review.adaptive_audit or (isinstance(frozen, str) and frozen)
+            lookup = (
+                trial
+                or config.review.adaptive_audit
+                or config.review.exact_push_history
+                or (isinstance(frozen, str) and frozen)
+            )
             assignment = assigned_job(_app_db, job.id) if lookup else None
             policy = config.review
             trial_args = {}
@@ -431,6 +465,10 @@ async def _consume_review_jobs(
                     update={"adaptive_audit": assignment.arm in {"v2", "v3"}}
                 )
                 trial_args["trial_assignment"] = assignment
+            if policy.retains_review_versions() and callable(
+                getattr(app_auth, "get_bot_identity", None)
+            ):
+                trial_args["bot_identity"] = await app_auth.get_bot_identity()
             reviewed = await _run_cancellable_review(
                 _app_db,
                 job,
@@ -475,7 +513,10 @@ async def _consume_review_jobs(
             )
         else:
             outcome = "completed" if _app_db.is_review_job_current(job.id) else "cancelled"
-            _app_db.finish_review_job(job.id)
+            if reviewed == "completed_privately":
+                _app_db.finish_private_review_job(job.id)
+            else:
+                _app_db.finish_review_job(job.id)
         finally:
             if trace is not None:
                 trace.finish(outcome)
@@ -524,9 +565,8 @@ def create_app(
             logger.info(
                 "Live review trial %s enrollment timestamps %.0f to %.0f UTC", trial.id, start, end
             )
-        deliver_adaptive = app_auth is not None and (
-            load_config().review.adaptive_audit or trial is not None
-        )
+        policy = load_config().review
+        deliver_adaptive = app_auth is not None and (policy.adaptive_audit or trial is not None)
 
         # Backfill is a GitHub-installation concept; skip it on GitLab-only.
         backfill_task = (
@@ -554,7 +594,7 @@ def create_app(
 
         report_delivery_task = (
             asyncio.create_task(supervise_report_delivery(get_store(_app_db), app_auth))
-            if deliver_adaptive
+            if deliver_adaptive or (app_auth is not None and policy.retains_review_versions())
             else None
         )
 

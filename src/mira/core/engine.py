@@ -722,6 +722,8 @@ class ReviewEngine:
         self._version_delivery_guarded = private_delivery_guard is not None
         self._defer_narrative = False
         self.trial_arm = ""
+        self.restore_private_report = False
+        self.review_job_id = 0
         self._prior_threads: list[BotThreadRecord] = []
         self._deferred_walkthrough: Callable[[], list[dict[str, str]]] | None = None
         self._initial_product_summary = ""
@@ -759,15 +761,23 @@ class ReviewEngine:
             else f"{marker}\n## Mira PR Walkthrough\n\n*🔍 Reviewing this PR…*\n"
         )
         existing_id = await self.provider.find_bot_comment(pr_info, marker)
-        if existing_id is not None:
-            if not preserve_existing:
-                await self.provider.update_comment(pr_info, existing_id, placeholder)
-            return existing_id
         if preserve_existing:
             # A completed event for this SHA is authoritative.  If its comment
             # was removed manually, a retry must not replace it with a new
             # placeholder that will intentionally never be finalized.
+            return existing_id
+        if self._version_delivery_guarded:
+            from mira.providers.github import GitHubProvider
+
+            if isinstance(self.provider, GitHubProvider):
+                return await self.provider.write_audit_placeholder(
+                    pr_info, existing_id, placeholder, can_publish=self._can_publish
+                )
+        if not self._can_publish():
             return None
+        if existing_id is not None:
+            await self.provider.update_comment(pr_info, existing_id, placeholder)
+            return existing_id
         await self.provider.post_comment(pr_info, placeholder)
         return await self.provider.find_bot_comment(pr_info, marker)
 
@@ -943,11 +953,18 @@ class ReviewEngine:
         if self.dry_run or self.provider is None or not pr_info.head_sha or not self._can_publish():
             return None
         try:
+            from mira.providers.github import GitHubProvider
+
             return await self.provider.start_check_run(
                 pr_info,
                 title="Code Review In Progress",
                 summary="Mira is analyzing your code changes…",
                 details_url=pr_info.url,
+                **(
+                    {"can_publish": self._can_publish}
+                    if self._version_delivery_guarded and isinstance(self.provider, GitHubProvider)
+                    else {}
+                ),
             )
         except Exception as exc:
             logger.warning("Failed to start check run for %s: %s", pr_info.url, exc)
@@ -988,7 +1005,27 @@ class ReviewEngine:
     ) -> None:
         """Publish the final check best-effort and record the audit's outcome."""
         check_finished = False
-        if run_id is not None:
+        # The queue owns the final update of its registered GitHub check. A
+        # genuine coverage or audit failure must still be reported immediately.
+        queue_will_finish = bool(
+            status_key == "incomplete"
+            and pr_info.platform == "github"
+            and self.trace
+            and result
+            and result.verification_candidates
+            and result.coverage_manifest
+            and result.coverage_manifest.get("finding_queue")
+            and result.coverage_manifest.get("complete")
+            and not (result.failed_chunks or result.security_failures or result.dependency_failures)
+        )
+        if run_id is not None and queue_will_finish:
+            import asyncio
+
+            assert self.trace and result and result.coverage_manifest
+            await asyncio.to_thread(
+                self.trace.writer.store.defer_finding_check, result.coverage_manifest["id"], run_id
+            )
+        elif run_id is not None:
             conclusion, title, summary = self._CHECK_CONCLUSIONS[status_key]
             summary = summary.format(mention=self._mention())
             if pr_info.platform == "github":
@@ -1176,6 +1213,7 @@ class ReviewEngine:
             pr_info = await self.provider.get_pr_info(pr_url)
         self._pr_info = pr_info
         self._published_walkthrough_id = None
+        self._has_public_review = False
         self._review_snapshot = None
         self._agentic_repo_tree = []
         self._agentic_source_fetcher = None
@@ -1201,6 +1239,12 @@ class ReviewEngine:
         run_id = await self._start_check(pr_info)
         try:
             result = await self._review_pr(pr_info, run_id=run_id)
+            if (
+                self._version_delivery_guarded
+                and self.config.review.exact_push_history
+                and not (result.coverage_manifest or {}).get("id")
+            ):
+                raise RuntimeError("The exact review finished without a durable coverage manifest")
         except (asyncio.CancelledError, ReviewSnapshotChanged):
             if self.trace and self._progress_comment:
                 # The review tracker still owns the PR while this attempt closes
@@ -1215,6 +1259,12 @@ class ReviewEngine:
                 )
             if not self._technical_check_recorded:
                 await self._finish_check(pr_info, run_id, "cancelled", None)
+            elif self.trace and run_id is not None:
+                await asyncio.to_thread(
+                    self.trace.writer.store.remember_finding_check_cancellation,
+                    f"{pr_info.owner}/{pr_info.repo}",
+                    run_id,
+                )
             raise
         except Exception as exc:
             await self.cancel_background_tasks()
@@ -1229,6 +1279,13 @@ class ReviewEngine:
         if not self._technical_check_recorded:
             status = self._check_status_key(pr_info, result) if self._can_publish() else "cancelled"
             await self._finish_check(pr_info, run_id, status, result)
+        result.needs_publication_on_return = bool(
+            self._version_delivery_guarded
+            and result.coverage_manifest
+            and run_id is None
+            and self._published_walkthrough_id is None
+            and not self._has_public_review
+        )
         return result
 
     async def _review_pr(self, pr_info: PRInfo, *, run_id: int | None = None) -> ReviewResult:
@@ -1278,6 +1335,13 @@ class ReviewEngine:
                 and prior.get("head_sha") == pr_info.head_sha
             )
             current_sha_already_recorded |= prior_delivery_exists
+            self._has_public_review = bool(
+                prior_delivery_exists and prior.get("publication") == "github"
+            )
+        if self.restore_private_report:
+            # The private report is already durable. Give its exact, current pair
+            # a GitHub destination while keeping its existing narrative.
+            current_sha_already_recorded = False
 
         placeholder_id: int | None = None
         if not self.dry_run:
@@ -1372,6 +1436,8 @@ class ReviewEngine:
                 )
                 self._review_snapshot = await fetch(pr_info, fallback_exclusions=defaults, **kwargs)
                 return self._review_snapshot.diff
+            if self._version_delivery_guarded and self.config.review.exact_push_history:
+                raise RuntimeError("An immutable GitHub snapshot is required for exact coverage")
             return await self.provider.get_pr_diff(pr_info)
 
         diff_work = self._track_stage("ingestion", _fetch_review_diff())
@@ -1757,7 +1823,9 @@ class ReviewEngine:
             from mira.core.coverage_report import build_coverage_manifest, save_coverage_manifest
 
             manifest = build_coverage_manifest(
-                pr_info, result.coverage_manifest, job_id=self.trace.job_id if self.trace else None
+                pr_info,
+                result.coverage_manifest,
+                job_id=self.trace.job_id if self.trace else self.review_job_id or None,
             )
             prior_findings = [
                 *thread_decisions,
@@ -1898,6 +1966,10 @@ class ReviewEngine:
                     await self.provider.post_review(pr_info, public_result, bot_name=self.bot_name)
                     or []
                 )
+                if any(
+                    type(comment_id) is int and comment_id > 0 for comment_id in posted_comment_ids
+                ):
+                    self._has_public_review = True
         elif result.failed_chunks:
             logger.warning(
                 "Review incomplete for PR %s: %d of %d chunk(s) failed; "
@@ -2281,6 +2353,33 @@ class ReviewEngine:
                                 expected_author=self.bot_name or "miracodeai",
                             )
 
+        pinned_progress = (
+            self._version_delivery_guarded
+            and self.review_job_id
+            and self.config.review.exact_push_history
+        )
+        if pinned_progress and self._can_publish():
+            from mira.dashboard.api import _app_db
+            from mira.dashboard.db import PRReviewProgress
+
+            failed = set(result.failed_paths)
+            reviewed = set(result.reviewed_paths) - failed
+            skipped = (set(result.skipped_paths) | failed) - reviewed
+            _app_db.save_current_review_progress(
+                self.review_job_id,
+                pr_info.base_sha,
+                pr_info.head_sha,
+                PRReviewProgress(
+                    pr_info.owner,
+                    pr_info.repo,
+                    pr_info.number,
+                    result.total_paths or sorted(reviewed | skipped),
+                    sorted(reviewed),
+                    sorted(skipped),
+                    1,
+                ),
+                platform=pr_info.platform,
+            )
         try:
             import json as _json
 
@@ -2346,7 +2445,7 @@ class ReviewEngine:
                 logger.debug("Feedback synthesis failed: %s", synth_err)
             store.close()
 
-            if self.config.review.adaptive_audit and not self._can_publish():
+            if pinned_progress or not self._can_publish():
                 return (
                     result  # Historical findings belong to their own SHA, never the live PR cursor.
                 )
@@ -2392,7 +2491,7 @@ class ReviewEngine:
 
         # Anchor the SHA even on zero-finding rounds; without it round 2 has
         # nothing to compare against and falls back to a full review.
-        if pr_info.head_sha:
+        if pr_info.head_sha and not pinned_progress and self._can_publish():
             try:
                 from mira.dashboard.api import _app_db
 

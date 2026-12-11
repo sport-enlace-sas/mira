@@ -80,6 +80,19 @@ def _normalize_login(login: str) -> str:
     return login.removesuffix("[bot]").lower()
 
 
+async def audit_write_is_current(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    pr: PRInfo,
+    can_publish: Callable[[], bool],
+) -> bool:
+    """Confirm GitHub's ready base/head and the local queue lease just before writing."""
+    response = await client.get(url, headers=headers)
+    response.raise_for_status()
+    return finding_pull_is_current(pr, response.json()) and await asyncio.to_thread(can_publish)
+
+
 _AUDIT_MARKER = re.compile(r"<!-- mira-report:walkthrough:[a-z0-9._-]+ -->")
 _AUDIT_COMMENTS_QUERY = """
 query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
@@ -239,6 +252,27 @@ def _normalized_title(title: str) -> str:
     return " ".join(title.casefold().split())
 
 
+def finding_pull_is_current(pr: PRInfo, data: dict) -> bool:
+    """Require an open, ready PR whose two pinned branches still belong to this repository."""
+    if (
+        data.get("state") != "open"
+        or data.get("draft") is not False
+        or data.get("merged") is not False
+    ):
+        return False
+    repository = f"{pr.owner}/{pr.repo}".casefold()
+    for field, sha in (("head", pr.head_sha), ("base", pr.base_sha)):
+        branch = data.get(field) or {}
+        origin = branch.get("repo") or {}
+        if (
+            branch.get("sha") != sha
+            or (origin.get("full_name") or "").casefold() != repository
+            or origin.get("fork") is not False
+        ):
+            return False
+    return True
+
+
 def _finding_id(pr: PRInfo, comment: ReviewComment) -> str:
     identity = [
         pr.owner,
@@ -296,6 +330,7 @@ class GitHubProvider(BaseProvider):
                 draft=bool(pr.draft),
                 from_fork=isinstance(head_repository, str)
                 and head_repository.casefold() != f"{owner}/{repo}".casefold(),
+                labels=tuple(label.name for label in (getattr(pr, "labels", None) or ())),
             )
 
         try:
@@ -747,6 +782,35 @@ class GitHubProvider(BaseProvider):
             "Accept": "application/vnd.github+json",
         }
 
+    async def write_audit_placeholder(
+        self,
+        pr_info: PRInfo,
+        comment_id: int | None,
+        body: str,
+        *,
+        can_publish: Callable[[], bool],
+    ) -> int | None:
+        """Write the placeholder identified by the bot's exact revision marker."""
+        headers = self._check_run_headers(await self._resolve_token())
+        repo_url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}"
+        async with httpx.AsyncClient(timeout=10) as client:
+            if not await audit_write_is_current(
+                client, f"{repo_url}/pulls/{pr_info.number}", headers, pr_info, can_publish
+            ):
+                return None
+            if comment_id is None:
+                response = await client.post(
+                    f"{repo_url}/issues/{pr_info.number}/comments",
+                    headers=headers,
+                    json={"body": body},
+                )
+            else:
+                response = await client.patch(
+                    f"{repo_url}/issues/comments/{comment_id}", headers=headers, json={"body": body}
+                )
+            response.raise_for_status()
+            return int(response.json()["id"])
+
     async def start_check_run(
         self,
         pr_info: PRInfo,
@@ -754,6 +818,7 @@ class GitHubProvider(BaseProvider):
         title: str = "",
         summary: str = "",
         details_url: str = "",
+        can_publish: Callable[[], bool] | None = None,
     ) -> int | None:
         """Create an in-progress check run for the PR head commit.
 
@@ -765,7 +830,9 @@ class GitHubProvider(BaseProvider):
         if not pr_info.head_sha:
             return None
         token = await self._resolve_token()
-        url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}/check-runs"
+        repo_url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}"
+        url = f"{repo_url}/check-runs"
+        headers = self._check_run_headers(token)
         payload: dict[str, Any] = {
             "name": _GITHUB_CHECK_RUN_NAME,
             "head_sha": pr_info.head_sha,
@@ -781,10 +848,14 @@ class GitHubProvider(BaseProvider):
             payload["details_url"] = details_url
         try:
             async with httpx.AsyncClient(timeout=10) as client:
+                if can_publish is not None and not await audit_write_is_current(
+                    client, f"{repo_url}/pulls/{pr_info.number}", headers, pr_info, can_publish
+                ):
+                    return None
                 resp = await client.post(
                     url,
                     json=payload,
-                    headers=self._check_run_headers(token),
+                    headers=headers,
                 )
         except (ConnectionError, TimeoutError, httpx.TransportError) as e:
             raise ProviderError(f"GitHub POST {url} failed: {e}") from e
@@ -850,11 +921,13 @@ class GitHubProvider(BaseProvider):
         run_id: int,
         *,
         expected_app: str,
-        conclusion: CheckConclusion,
+        conclusion: CheckConclusion | None,
         title: str,
         summary: str,
         details: str,
         can_publish: Callable[[], bool] | None = None,
+        only_if_open: bool = False,
+        finding_progress: bool = False,
     ) -> bool:
         """Patch an existing check only after proving its head and owning GitHub App."""
         url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}/check-runs/{run_id}"
@@ -873,14 +946,31 @@ class GitHubProvider(BaseProvider):
                 != expected_app.casefold().removesuffix("[bot]")
             ):
                 return False
+            if only_if_open and (check.get("status") == "completed" or check.get("conclusion")):
+                return True
+            if finding_progress:
+                pull_url = (
+                    f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}/pulls/{pr_info.number}"
+                )
+                response = await client.get(pull_url, headers=headers)
+                response.raise_for_status()
+                if not finding_pull_is_current(pr_info, response.json()):
+                    if check.get("status") == "completed" or check.get("conclusion"):
+                        return True
+                    conclusion = "neutral"
+                    title = "Historical code review"
+                    summary = f"The audit of `{pr_info.head_sha}` is available in MIRA."
+                    details = ""
             output = {"title": title, "summary": summary, "text": details}
-            if check.get("conclusion") == conclusion and all(
+            if (conclusion is None or check.get("conclusion") == conclusion) and all(
                 (check.get("output") or {}).get(k) == value for k, value in output.items()
             ):
                 return True
-            patch = {"status": "completed", "conclusion": conclusion, "output": output}
-            if check.get("completed_at"):
-                patch["completed_at"] = check["completed_at"]
+            patch: dict[str, Any] = {"output": output}
+            if conclusion is not None:
+                patch.update(status="completed", conclusion=conclusion)
+                if check.get("completed_at"):
+                    patch["completed_at"] = check["completed_at"]
             if can_publish is not None and not await asyncio.to_thread(can_publish):
                 return False
             response = await client.patch(url, json=patch, headers=headers)
@@ -961,13 +1051,14 @@ class GitHubProvider(BaseProvider):
         rewrite: Callable[[str], str | None],
         *,
         expected_author: str = "",
-    ) -> bool:
+        can_publish: Callable[[], bool] | None = None,
+    ) -> bool | None:
         """Replace a section in an exact issue comment, when its marker matches."""
         token = await self._resolve_token()
         gh = self._make_client(token)
 
         @_retry_transient
-        def edit() -> bool:
+        def edit() -> bool | None:
             repo = gh.get_repo(f"{pr_info.owner}/{pr_info.repo}")
             issue = repo.get_issue(pr_info.number)
             comment = issue.get_comment(comment_id)
@@ -991,6 +1082,11 @@ class GitHubProvider(BaseProvider):
             if updated is None:
                 return False
             if updated != body:
+                if can_publish is not None:
+                    if not finding_pull_is_current(pr_info, repo.get_pull(pr_info.number).raw_data):
+                        return None
+                    if not can_publish():
+                        return False
                 comment.edit(updated)
             return True
 

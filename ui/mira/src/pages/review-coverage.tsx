@@ -64,13 +64,14 @@ interface RelatedReference {
   repository: string
   sha: string
   path: string
-  kind?: "pending" | "consumer" | "test"
+  kind?: string
   symbol?: string
   line?: number
 }
 
 interface FindingVerdict {
   stage: string
+  observation?: string
   disposition?: "accepted" | "pending" | "discarded"
   title?: string
   publication_status?: string
@@ -83,6 +84,7 @@ interface FindingVerdict {
   candidate_label?: string
   anchor?: RelatedReference
   historical_sources?: RelatedReference[]
+  inspected_sources?: InspectedSource[]
   thread_delivery?: { status: string; url?: string; error?: string }
   queue_status?: FindingQueueStatus
   attempt?: number
@@ -113,6 +115,33 @@ function relatedSourceUrl(reference: RelatedReference) {
       segments.some((segment) => !segment || segment === "." || segment === "..")) return null
   const encodedPath = segments.map(encodeURIComponent).join("/")
   return `https://github.com/${repository}/blob/${sha}/${encodedPath}${line ? "#L" + line : ""}`
+}
+
+interface InspectedSource extends RelatedReference {
+  end_line?: number
+  complete?: boolean
+  read_ranges?: [number, number][]
+}
+
+export function InspectedUnits({ sources, platform }: { sources?: InspectedSource[]; platform?: string }) {
+  const units = sources?.filter(ref => typeof ref.complete === "boolean" && ref.line && ref.end_line)
+  if (!units?.length) return null
+  return (
+    <details className="text-xs">
+      <summary className="cursor-pointer">Inspected tests and functions ({units.length})</summary>
+      <ul className="mt-1 space-y-1">
+        {units.map(ref => {
+          const url = platform === "github" ? relatedSourceUrl(ref) : null
+          const location = `${ref.path}:${ref.line}–${ref.end_line}`
+          const ranges = ref.read_ranges?.map(([start, end]) => start === end ? start : `${start}–${end}`).join(", ")
+          return <li key={`${ref.repository}@${ref.sha}:${location}`} className="break-words">
+            {url ? <a className="underline" href={`${url}-L${ref.end_line}`} target="_blank" rel="noreferrer">{location}</a> : location}
+            {" · "}{ref.kind}{" · "}{ref.complete ? "Read in full" : `Partial read${ranges ? " · Lines read " + ranges : ""}`}
+          </li>
+        })}
+      </ul>
+    </details>
+  )
 }
 
 function EvidenceLinks({ sources, platform }: { sources?: RelatedReference[]; platform?: string }) {
@@ -355,7 +384,7 @@ export function ReviewCoveragePage() {
                 {manifest.finding_verification.verdicts.map((item, index) => {
                   const disposition = item.disposition ?? (item.stage === "self_critique_verified" ? "accepted" : "pending")
                   const queueLabels = { queued: item.attempt && item.next_attempt_at ? "Retry scheduled" : "Queued", running: "In progress",
-                    confirmed: "Confirmed", rejected: "Dismissed", inconclusive: "Needs human review" }
+                    confirmed: "Confirmed finding", rejected: "Dismissed", inconclusive: "Possible finding" }
                   const label = item.queue_status ? queueLabels[item.queue_status] : item.publication_status === "unanchorable"
                     ? "Verified · inline publication pending"
                     : { accepted: "Verified", pending: "Pending", discarded: "Dismissed" }[disposition]
@@ -370,6 +399,7 @@ export function ReviewCoveragePage() {
                                target="_blank" rel="noreferrer">{location.sha === manifest.base_sha && location.sha !== manifest.head_sha ? "Historical base · " : ""}{location.path}:{location.line}</a>
                           : <>{item.path}:{item.line}</>}
                       </code>
+                      {item.observation && item.queue_status !== "rejected" && <p>{item.observation}</p>}
                       <p>{item.reason}</p>
                       {item.question && <p className="font-medium">{item.question}</p>}
                       {item.thread_delivery?.url
@@ -400,6 +430,7 @@ export function ReviewCoveragePage() {
                       </details>}
                       {item.publication_reason && <p>{item.publication_reason}</p>}
                       <EvidenceLinks sources={item.sources} platform={manifest.platform} />
+                      <InspectedUnits sources={item.inspected_sources} platform={manifest.platform} />
                       {!!item.historical_sources?.length && <details className="text-xs">
                         <summary className="cursor-pointer">Historical base evidence</summary>
                         <EvidenceLinks sources={item.historical_sources} platform={manifest.platform} />

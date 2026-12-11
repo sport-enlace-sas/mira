@@ -72,15 +72,20 @@ async def queue_manual_review(body: ReviewRequest, request: Request) -> dict:
 
 
 def enqueue_resolved_review(
-    target: PullTarget, received_at: float, *, reaudit: bool, resume: bool = False
+    target: PullTarget,
+    received_at: float,
+    *,
+    reaudit: bool,
+    resume: bool = False,
+    allow_paused: bool = False,
 ) -> dict:
     config = load_config()
-    freeze = config.review.adaptive_audit and config.review.exact_coverage
+    freeze = config.review.retains_review_versions()
     if target.closed or (target.draft and (config.review.skip_draft_prs or freeze)):
         raise HTTPException(409, "The PR must be open and ready for review")
     names = mention_names(dashboard._app_db.get_setting("bot_name") or "miracodeai", None)
     if (
-        PAUSE_LABEL in target.labels
+        (not allow_paused and PAUSE_LABEL in target.labels)
         or author_is_filtered(
             target.author, config.filter.allowed_authors, config.filter.blocked_authors
         )
@@ -101,7 +106,7 @@ def enqueue_resolved_review(
             received_at=received_at,
         )
         if assignment:
-            freeze = assignment.arm in {"v2", "v3"} and config.review.exact_coverage
+            freeze = config.review.retains_review_versions(assignment.arm)
             snapshot.update(trial_assignment=assignment, trial_base=target.base)
     if freeze:
         info = PRInfo(

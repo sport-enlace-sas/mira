@@ -393,6 +393,15 @@ class ReviewConfig(BaseModel):
     ocr_timeout_seconds: int = Field(default=90, ge=5, le=600)
     ocr_max_rule_groups: int = Field(default=32, ge=1, le=128)
 
+    @property
+    def exact_push_history(self) -> bool:
+        """Full exact revalidation requires each ready GitHub base/head pair."""
+        return self.exact_coverage and self.full_revalidation_on_synchronize
+
+    def retains_review_versions(self, trial_arm: str = "") -> bool:
+        adaptive = trial_arm in {"v2", "v3"} if trial_arm else self.adaptive_audit
+        return self.exact_push_history or (self.exact_coverage and adaptive)
+
     @field_validator("web_base_urls")
     @classmethod
     def _validate_web_base_urls(cls, value: dict[str, str]) -> dict[str, str]:

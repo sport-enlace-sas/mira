@@ -31,6 +31,19 @@ CREATE TABLE IF NOT EXISTS ai_finding_groups (
 CREATE UNIQUE INDEX IF NOT EXISTS ai_finding_comment_owner ON ai_finding_groups(repository,comment_id) WHERE attached=1;
 CREATE UNIQUE INDEX IF NOT EXISTS ai_finding_check_owner ON ai_finding_groups(repository,check_run_id) WHERE attached=1;
 CREATE INDEX IF NOT EXISTS ai_finding_group_publications ON ai_finding_groups(attached,publication_due,publication_lease_until);
+CREATE TABLE IF NOT EXISTS ai_finding_deferred_checks (
+ repository TEXT NOT NULL, check_run_id BIGINT NOT NULL, manifest_id TEXT NOT NULL REFERENCES ai_finding_groups(manifest_id),
+ settled INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0, available_at DOUBLE PRECISION NOT NULL DEFAULT 0,
+ PRIMARY KEY(repository,check_run_id)
+);
+CREATE INDEX IF NOT EXISTS ai_finding_deferred_checks_due ON ai_finding_deferred_checks(available_at) WHERE settled=0;
+CREATE INDEX IF NOT EXISTS ai_finding_unfinished_pr ON ai_finding_groups(repository,pr_number)
+ WHERE finished_count<candidate_count;
+CREATE TABLE IF NOT EXISTS ai_finding_pr_turns (
+ repository TEXT NOT NULL, pr_number INTEGER NOT NULL, last_turn BIGINT NOT NULL,
+ turn_in_cycle INTEGER NOT NULL, PRIMARY KEY(repository,pr_number)
+);
+CREATE INDEX IF NOT EXISTS ai_finding_last_pr_turn ON ai_finding_pr_turns(last_turn);
 CREATE TABLE IF NOT EXISTS ai_finding_candidates (
  manifest_id TEXT NOT NULL REFERENCES ai_finding_groups(manifest_id), candidate_key TEXT NOT NULL,
  position INTEGER NOT NULL, candidate_data TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
@@ -61,6 +74,10 @@ _DISPOSITIONS = {
 _IDENTITY_FIELDS = ("job_id", "repository", "pr_number", "base_sha", "head_sha")
 _PUBLICATION_INTERVAL = 30
 _PUBLICATION_LEASE = 300
+_HISTORY_TURN_INTERVAL = 5
+_FINDING_DUE = (
+    "((c.status='queued' AND c.available_at<=?) OR (c.status='running' AND c.lease_until<=?))"
+)
 _PARENT_SCOPE = (
     "j.id=g.job_id AND j.platform='github' AND j.owner || '/' || j.repo=g.repository "
     "AND j.pr_number=g.pr_number AND j.base_sha=g.base_sha AND j.head_sha=g.head_sha"
@@ -69,11 +86,8 @@ _RECOVER_PARENT = (
     _PARENT_SCOPE
     + " AND j.status IN ('completed','failed') AND j.historical=0 AND j.error<>'cancelled_by_user'"
 )
-_NOT_CANCELLED = (
-    "NOT EXISTS (SELECT 1 FROM mira_review_jobs j WHERE "
-    + _PARENT_SCOPE
-    + " AND j.error='cancelled_by_user')"
-)
+_CANCELLED_PARENT = f"EXISTS (SELECT 1 FROM mira_review_jobs j WHERE {_PARENT_SCOPE} AND j.error='cancelled_by_user')"
+_NOT_CANCELLED = "NOT " + _CANCELLED_PARENT
 _CANDIDATE_ACTIVE = (
     " AND EXISTS (SELECT 1 FROM ai_finding_groups g WHERE g.manifest_id=ai_finding_candidates.manifest_id AND "
     + _NOT_CANCELLED
@@ -124,6 +138,7 @@ class FindingVerificationQueue:
     if TYPE_CHECKING:
         db: Any
         sql: Callable[[str], str]
+        execute: Callable[..., int]
         transaction: Callable[..., AbstractContextManager[Any]]
         rows: Callable[..., list]
         _enqueue_finding_threads: Callable[..., None]
@@ -180,6 +195,15 @@ class FindingVerificationQueue:
                         (*initial, manifest_id),
                     )
                 return  # Keep the original inventory, evidence and completed decisions on replay.
+            # A newly admitted PR joins the rotation behind PRs already waiting for a turn.
+            cur.execute(
+                self.sql(
+                    "INSERT INTO ai_finding_pr_turns(repository,pr_number,last_turn,turn_in_cycle) "
+                    "VALUES(?,?,(SELECT COALESCE(MAX(last_turn),0) FROM ai_finding_pr_turns),0) "
+                    "ON CONFLICT(repository,pr_number) DO NOTHING"
+                ),
+                (manifest["repository"], manifest["pr_number"]),
+            )
             cur.executemany(
                 self.sql(
                     "INSERT INTO ai_finding_candidates(manifest_id,candidate_key,position,candidate_data,available_at) "
@@ -195,6 +219,98 @@ class FindingVerificationQueue:
         self, manifest_id: str, *, comment_id: int | None = None, check_run_id: int | None = None
     ) -> None:
         self._bind_finding_delivery(manifest_id, comment_id, check_run_id, recovery=False)
+
+    def defer_finding_check(self, manifest_id: str, run_id: int) -> None:
+        """Keep responsibility for this native run until its terminal state is acknowledged."""
+        with self.transaction(write=True) as cur:
+            cur.execute(
+                self.sql(
+                    "SELECT repository FROM ai_finding_groups WHERE manifest_id=?"
+                    + self._finding_lock()
+                ),
+                (manifest_id,),
+            )
+            (repository,) = cur.fetchone()
+            cur.execute(
+                self.sql(
+                    "INSERT INTO ai_finding_deferred_checks(repository,check_run_id,manifest_id) VALUES(?,?,?) "
+                    "ON CONFLICT(repository,check_run_id) DO NOTHING"
+                ),
+                (repository, run_id, manifest_id),
+            )
+            if cur.rowcount:
+                # An identical re-audit reuses the evidence and owns a newly opened check.
+                # Keep the old run in the outbox. A replay of an already recorded run cannot take it back.
+                cur.execute(
+                    self.sql(
+                        "UPDATE ai_finding_groups SET initial_check_run_id=?,"
+                        "check_run_id=CASE WHEN attached=1 THEN ? ELSE check_run_id END,"
+                        "generation=generation+attached,publication_due=0 "
+                        "WHERE manifest_id=? AND superseded_by='' AND "
+                        "COALESCE(check_run_id,initial_check_run_id,0)<>?"
+                    ),
+                    (run_id, run_id, manifest_id, run_id),
+                )
+
+    def remember_finding_check_cancellation(self, repository: str, run_id: int) -> None:
+        # The parent job may be resumed before the publication worker next polls.
+        self.execute(
+            "UPDATE ai_finding_deferred_checks SET cancelled=1 WHERE repository=? AND check_run_id=? AND settled=0 "
+            "AND EXISTS (SELECT 1 FROM ai_finding_groups g WHERE g.manifest_id=ai_finding_deferred_checks.manifest_id "
+            f"AND {_CANCELLED_PARENT})",
+            (repository, run_id),
+        )
+
+    def abandoned_finding_checks(self, target: tuple[str, int] | None = None) -> list:
+        """Only retire exact registered runs fenced from ordinary publication."""
+        replaced = (
+            "(g.superseded_by<>'' OR g.target_recovery_error<>'' OR "
+            "COALESCE(g.check_run_id,g.initial_check_run_id,d.check_run_id)<>d.check_run_id)"
+        )
+        query = (
+            f"SELECT g.manifest_id,d.check_run_id,g.context_data,CASE WHEN {replaced} THEN 'superseded' ELSE 'cancelled' END "
+            "FROM ai_finding_deferred_checks d JOIN ai_finding_groups g ON g.manifest_id=d.manifest_id "
+            f"WHERE d.settled=0 AND d.available_at<=? AND ({replaced} OR d.cancelled=1 OR {_CANCELLED_PARENT}) "
+            "AND NOT EXISTS (SELECT 1 FROM ai_finding_groups owner WHERE owner.repository=d.repository "
+            "AND owner.check_run_id=d.check_run_id AND owner.attached=1 AND owner.manifest_id<>g.manifest_id)"
+        )
+        if target:
+            query += " AND g.manifest_id=? AND d.check_run_id=?"
+        rows = self.rows(
+            query + " ORDER BY d.available_at,g.created_at,d.check_run_id LIMIT 1",
+            (time.time(), *(target or ())),
+        )
+        return [(manifest, run, json.loads(ctx), reason) for manifest, run, ctx, reason in rows]
+
+    def settle_finding_check(
+        self, manifest_id: str, run_id: int, *, retry: bool = False, cancelled: bool = False
+    ) -> None:
+        self.execute(
+            "UPDATE ai_finding_deferred_checks SET settled=?,available_at=?,cancelled=CASE WHEN ?=1 THEN 1 ELSE cancelled END "
+            "WHERE manifest_id=? AND check_run_id=? AND settled=0",
+            (int(not retry), time.time() + 30 if retry else 0, int(cancelled), manifest_id, run_id),
+        )
+
+    def _legacy_comment_transfer_allowed(self, cur, old_job, job, repository, number, base, head):
+        # The legacy job has no base column value. Its attached coverage group
+        # supplies the original base; the new immutable job must independently match it.
+        cur.execute(
+            self.sql(
+                "SELECT 1 FROM mira_review_jobs old JOIN mira_review_jobs frozen "
+                "ON frozen.platform=old.platform AND frozen.owner=old.owner AND frozen.repo=old.repo "
+                "AND frozen.pr_number=old.pr_number AND frozen.head_sha=old.head_sha "
+                "AND frozen.installation_id=old.installation_id "
+                "WHERE old.id=? AND frozen.id=? AND old.platform='github' "
+                "AND old.owner || '/' || old.repo=? AND old.pr_number=? AND old.head_sha=? "
+                "AND old.installation_id>0 AND old.base_sha='' AND old.snapshot_data='' "
+                "AND old.status IN ('completed','failed') AND old.error<>'cancelled_by_user' "
+                "AND frozen.base_sha=? AND frozen.snapshot_data<>'' AND frozen.historical=0 "
+                "AND frozen.status IN ('running','completed','failed') AND frozen.error<>'cancelled_by_user'"
+                + (" FOR SHARE OF old,frozen" if self.db._backend != "sqlite" else "")
+            ),
+            (old_job, job, repository, number, head, base),
+        )
+        return cur.fetchone() is not None
 
     def _bind_finding_delivery(
         self, manifest_id: str, comment_id: int | None, check_run_id: int | None, *, recovery: bool
@@ -249,16 +365,30 @@ class FindingVerificationQueue:
                     return False
                 cur.execute(
                     self.sql(
-                        "SELECT manifest_id,job_id,pr_number,base_sha,head_sha,created_at FROM ai_finding_groups "
-                        "WHERE attached=1 AND repository=? AND manifest_id<>? AND "
-                        "((job_id=? AND pr_number=? AND base_sha=? AND head_sha=?) OR comment_id=? OR check_run_id=?)"
-                        + self._finding_lock()
+                        "SELECT manifest_id,job_id,pr_number,base_sha,head_sha,created_at,comment_id,check_run_id "
+                        "FROM ai_finding_groups WHERE repository=? AND manifest_id<>? AND "
+                        "((attached=1 AND ((job_id=? AND pr_number=? AND base_sha=? AND head_sha=?) "
+                        "OR comment_id=? OR check_run_id=?)) OR "
+                        "(superseded_by<>'' AND job_id<>? AND check_run_id=? AND EXISTS "
+                        "(SELECT 1 FROM mira_review_jobs old WHERE old.id=ai_finding_groups.job_id "
+                        "AND old.base_sha='' AND old.snapshot_data='')))" + self._finding_lock()
                     ),
-                    (repository, manifest_id, job, number, base, head, *targets),
+                    (repository, manifest_id, job, number, base, head, *targets, job, targets[1]),
                 )
                 owners = cur.fetchall()
-                if any(owner[1:5] != (job, number, base, head) for owner in owners):
-                    raise ValueError("Another review owns the finding publication target")
+                for owner in owners:
+                    if owner[1:5] == (job, number, base, head):
+                        continue
+                    if not (
+                        owner[2:5] == (number, base, head)
+                        and targets[0] is not None
+                        and owner[6] == targets[0]
+                        and (targets[1] is None or owner[7] != targets[1])
+                        and self._legacy_comment_transfer_allowed(
+                            cur, owner[1], job, repository, number, base, head
+                        )
+                    ):
+                        raise ValueError("Another review owns the finding publication target")
                 latest = max(
                     ((owner[5], owner[0]) for owner in owners), default=(created, manifest_id)
                 )
@@ -286,6 +416,15 @@ class FindingVerificationQueue:
                     (*targets, manifest_id),
                 )
                 self._enqueue_finding_threads(cur, manifest_id)
+                if targets[1] is not None:
+                    # A replacement may adopt the very same check along with its comment.
+                    cur.execute(
+                        self.sql(
+                            "UPDATE ai_finding_deferred_checks SET manifest_id=?,cancelled=0,available_at=0 "
+                            "WHERE repository=? AND check_run_id=? AND manifest_id<>?"
+                        ),
+                        (manifest_id, repository, targets[1], manifest_id),
+                    )
                 return True
         except Exception as exc:
             if isinstance(exc, sqlite3.IntegrityError) or getattr(exc, "sqlstate", "") == "23505":
@@ -322,23 +461,85 @@ class FindingVerificationQueue:
                     )
         return count
 
+    def _claim_finding_turn(self, cur: Any, now: float) -> tuple | None:
+        # A backlog of snapshots belongs to one PR. Old installations can have
+        # groups without a turn row until their first claim after the upgrade.
+        cur.execute(
+            self.sql(
+                "SELECT g.repository,g.pr_number,COALESCE(t.turn_in_cycle,0) "
+                "FROM ai_finding_groups g LEFT JOIN ai_finding_pr_turns t "
+                "ON t.repository=g.repository AND t.pr_number=g.pr_number "
+                "WHERE g.finished_count<g.candidate_count AND "
+                + _NOT_CANCELLED
+                + " AND EXISTS (SELECT 1 FROM ai_finding_candidates c WHERE c.manifest_id=g.manifest_id AND "
+                + _FINDING_DUE
+                + ") ORDER BY COALESCE(t.last_turn,0),g.created_at,g.manifest_id LIMIT 1"
+            ),
+            (now, now),
+        )
+        turn = cur.fetchone()
+        if turn is None:
+            return None
+        repository, number, turn_in_cycle = turn
+        owner, repo = repository.split("/")
+        scope = (owner, repo, number)
+        # A force push or new base can restore an older job. Compare GitHub's
+        # observation with the event time of newer native admissions.
+        cur.execute(
+            self.sql(
+                "SELECT head_sha,base_sha,eligible FROM ("
+                "SELECT head_sha,base_sha,eligible,checked_at AS version_time,1 AS observed,0 AS job_id "
+                "FROM mira_review_pr_observations WHERE platform='github' AND owner=? AND repo=? AND pr_number=? "
+                "UNION ALL SELECT head_sha,base_sha,CASE WHEN status IN ('pending','running','completed','failed') "
+                "AND error<>'cancelled_by_user' THEN 1 ELSE 0 END,version_time,0,id "
+                "FROM mira_review_jobs WHERE platform='github' AND owner=? AND repo=? AND pr_number=? "
+                "AND historical=0 AND status<>'superseded') versions "
+                "ORDER BY version_time DESC,observed DESC,job_id DESC LIMIT 1"
+            ),
+            (*scope, *scope),
+        )
+        version = cur.fetchone()
+        head, base = version[:2] if version and version[2] else ("", "")
+        next_turn = (turn_in_cycle + 1) % _HISTORY_TURN_INTERVAL
+        current_rank = 1 if next_turn == 0 else -1
+        cur.execute(
+            self.sql(
+                "SELECT c.manifest_id,g.job_id,g.context_data,c.candidate_key,c.candidate_data,c.attempt,c.status "
+                "FROM ai_finding_candidates c JOIN ai_finding_groups g ON g.manifest_id=c.manifest_id "
+                "WHERE g.repository=? AND g.pr_number=? AND g.finished_count<g.candidate_count AND "
+                + _FINDING_DUE
+                + " AND "
+                + _NOT_CANCELLED
+                + " ORDER BY CASE WHEN g.head_sha=? AND (g.base_sha=? OR ?='') THEN ? ELSE 0 END,"
+                "COALESCE(NULLIF(g.last_claimed_at,0),g.created_at),g.created_at,g.manifest_id,c.available_at,c.position "
+                "LIMIT 1" + self._finding_lock(" OF c SKIP LOCKED")
+            ),
+            (repository, number, now, now, head, base, base, current_rank),
+        )
+        row = cur.fetchone()
+        if row is not None:
+            cur.execute(
+                self.sql(
+                    "INSERT INTO ai_finding_pr_turns(repository,pr_number,last_turn,turn_in_cycle) "
+                    "VALUES(?,?,(SELECT COALESCE(MAX(last_turn),0)+1 FROM ai_finding_pr_turns),?) "
+                    "ON CONFLICT(repository,pr_number) DO UPDATE SET last_turn=excluded.last_turn,"
+                    "turn_in_cycle=excluded.turn_in_cycle"
+                ),
+                (repository, number, next_turn),
+            )
+        return row
+
     def claim_finding_verification(self, *, lease_seconds: float = 120) -> dict | None:
         duration = _seconds(lease_seconds, positive=True)
         with self.transaction(write=True) as cur:
+            if self.db._backend != "sqlite":
+                # Serialize only the choice and recording of a turn across replicas.
+                # SQLite already holds BEGIN IMMEDIATE. Verification runs outside this transaction.
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('finding-verification-turn',0))"
+                )
             now = time.time()
-            cur.execute(
-                self.sql(
-                    "SELECT c.manifest_id,g.job_id,g.context_data,c.candidate_key,c.candidate_data,c.attempt,c.status "
-                    "FROM ai_finding_candidates c JOIN ai_finding_groups g ON g.manifest_id=c.manifest_id "
-                    "WHERE ((c.status='queued' AND c.available_at<=?) OR (c.status='running' AND c.lease_until<=?)) "
-                    "AND "
-                    + _NOT_CANCELLED
-                    + " ORDER BY g.last_claimed_at,g.created_at,g.manifest_id,c.available_at,c.position "
-                    "LIMIT 1" + self._finding_lock(" OF c SKIP LOCKED")
-                ),
-                (now, now),
-            )
-            row = cur.fetchone()
+            row = self._claim_finding_turn(cur, now)
             if row is None:
                 return None
             manifest_id, job_id, context, key, candidate, attempt, status = row
@@ -512,12 +713,15 @@ class FindingVerificationQueue:
             "created_at",
             "superseded_by",
             "target_recovery_error",
+            "check_cancelled",
         )
         cur.execute(
             self.sql(
                 "SELECT job_id,repository,pr_number,base_sha,head_sha,context_data,comment_id,check_run_id,"
-                "generation,published_generation,publication_error,created_at,superseded_by,target_recovery_error FROM ai_finding_groups WHERE manifest_id=?"
-                + (" FOR SHARE" if self.db._backend != "sqlite" else "")
+                "generation,published_generation,publication_error,created_at,superseded_by,target_recovery_error,"
+                "EXISTS (SELECT 1 FROM ai_finding_deferred_checks d WHERE d.repository=g.repository "
+                "AND d.check_run_id=g.check_run_id AND d.cancelled=1) FROM ai_finding_groups g WHERE manifest_id=?"
+                + (" FOR SHARE OF g" if self.db._backend != "sqlite" else "")
             ),
             (manifest_id,),
         )
@@ -702,11 +906,13 @@ class FindingVerificationQueue:
         )
 
     def finding_predecessor_manifest_ids(self, manifest_id: str, *, comment_id: int) -> list[str]:
+        # Only the binding transaction records this succession. A transferred legacy
+        # comment crosses job IDs while retaining its repository, PR and pinned pair.
         rows = self.rows(
-            "WITH RECURSIVE owners AS (SELECT manifest_id,job_id,repository,pr_number,base_sha,head_sha,comment_id,created_at "
+            "WITH RECURSIVE owners AS (SELECT manifest_id,repository,pr_number,base_sha,head_sha,comment_id,created_at "
             "FROM ai_finding_groups WHERE manifest_id=? AND comment_id=? AND attached=1 UNION "
-            "SELECT p.manifest_id,p.job_id,p.repository,p.pr_number,p.base_sha,p.head_sha,p.comment_id,p.created_at "
-            "FROM ai_finding_groups p JOIN owners n ON p.superseded_by=n.manifest_id AND p.job_id=n.job_id "
+            "SELECT p.manifest_id,p.repository,p.pr_number,p.base_sha,p.head_sha,p.comment_id,p.created_at "
+            "FROM ai_finding_groups p JOIN owners n ON p.superseded_by=n.manifest_id "
             "AND p.repository=n.repository AND p.pr_number=n.pr_number AND p.base_sha=n.base_sha AND p.head_sha=n.head_sha "
             "AND p.comment_id=n.comment_id WHERE p.attached=0) "
             "SELECT manifest_id FROM owners WHERE manifest_id<>? ORDER BY created_at DESC,manifest_id DESC",

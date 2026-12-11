@@ -301,16 +301,17 @@ async def _consume_finding(store, app_auth, claim):
                 audit_trace=meter,
                 pr_key=f"{pr.owner}/{pr.repo}#{pr.number}",
             )
-        async with asyncio.timeout(18 * 60):
-            result = await verify_saved_finding(
-                provider,
-                pr,
-                finding_from_record(claim["candidate"]),
-                llm=llm,
-                indexing_llm=indexing,
-                scope=scope,
-                reason=claim["candidate"].get("evidence_request", ""),
-            )
+        # One claim can span many source pages and fair inference turns. The
+        # verifier bounds individual operations while process_claim renews ownership.
+        result = await verify_saved_finding(
+            provider,
+            pr,
+            finding_from_record(claim["candidate"]),
+            llm=llm,
+            indexing_llm=indexing,
+            scope=scope,
+            reason=claim["candidate"].get("evidence_request", ""),
+        )
         if scope.get("missing_consumer_evidence") and result.get("basis") in {
             "caller",
             "public_contract",

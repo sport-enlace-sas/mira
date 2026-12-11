@@ -185,7 +185,7 @@ def test_clean_candidate_check_requires_completed_coverage_and_no_human_work():
         ("rejected", False, "success"),
         ("confirmed", False, "neutral"),
         ("inconclusive", False, "neutral"),
-        ("running", False, "neutral"),
+        ("running", False, None),
         ("rejected", True, "neutral"),
     ):
         manifest, detail, _ = sample([status])
@@ -194,6 +194,120 @@ def test_clean_candidate_check_requires_completed_coverage_and_no_human_work():
         output = finding_check(projected, verdict, detail["context"]["baseline"])
         assert output["conclusion"] == expected
         assert HEAD in output["summary"]
+
+
+@pytest.mark.parametrize(
+    ("statuses", "checked", "heading", "conclusion"),
+    [
+        (["queued", "running", "inconclusive", "rejected"], "2 of 4", "Verifying findings", None),
+        (["inconclusive", "rejected"], "2 of 2", "Possible findings to review", "neutral"),
+    ],
+)
+def test_candidate_progress_distinguishes_automatic_work_from_human_questions(
+    statuses, checked, heading, conclusion
+):
+    from mira.core.finding_delivery import finding_check, project_finding_verification
+    from mira.core.review_reports import replace_finding_verification
+
+    manifest, detail, body = sample(statuses, new_format=True)
+    projected, verdict = project_finding_verification(manifest, detail)
+    updated = replace_finding_verification(body, projected, verdict, base_sha=BASE, baseline={})
+    assert updated
+    cover = updated.partition("<summary>🔎 Findings and evidence</summary>")[0]
+    check = finding_check(projected, verdict, {})
+    assert heading in cover and checked in cover
+    assert heading in check["title"] and checked in check["summary"]
+    assert check["conclusion"] == conclusion
+    assert "1 needs human review" in cover and "3 candidates need evidence" not in updated
+    assert verdict.score == 3
+
+
+def test_first_verification_turn_already_shows_a_candidate_risk_and_code():
+    from mira.core.finding_delivery import project_finding_verification
+    from mira.core.review_reports import replace_finding_verification
+
+    manifest, detail, body = sample(["queued", "running"], new_format=True)
+    detail["items"][1]["candidate"].update(
+        severity="blocker", body="A receipt may be lost after the retry."
+    )
+    projected, verdict = project_finding_verification(manifest, detail)
+    updated = replace_finding_verification(body, projected, verdict, base_sha=BASE, baseline={})
+    cover = updated.partition("<summary>🔎 Findings and evidence</summary>")[0]
+    assert "**Under verification**" in cover
+    assert "A receipt may be lost after the retry." in cover
+    assert f"[View code](https://github.com/acme/service/blob/{HEAD}/guards.py#L2)" in cover
+    assert "0 of 2 checked" in cover and "**Confirmed finding**" not in cover
+
+
+def test_possible_finding_shows_observation_and_pinned_code_before_all_candidates_finish():
+    from mira.core.finding_delivery import finding_check, project_finding_verification
+    from mira.core.review_reports import replace_finding_verification
+
+    manifest, detail, body = sample(["queued", "inconclusive", "inconclusive"], new_format=True)
+    public, private = detail["items"][1:]
+    public["candidate"]["body"] = "A retry may charge the reservation twice."
+    private["candidate"]["body"] = "Private merchant integration details."
+    private["verdict"]["inspected_sources"] = [
+        {"repository": "private/merchant", "sha": HEAD, "path": "handler.py", "line": 1}
+    ]
+    projected, verdict = project_finding_verification(manifest, detail)
+    updated = replace_finding_verification(body, projected, verdict, base_sha=BASE, baseline={})
+    cover = updated.partition("<summary>🔎 Findings and evidence</summary>")[0]
+    assert "**Possible finding**" in cover and public["candidate"]["body"] in cover
+    assert f"[View code](https://github.com/acme/service/blob/{HEAD}/guards.py#L2)" in cover
+    assert public["candidate"]["body"] in finding_check(projected, verdict, {})["details"]
+    assert private["candidate"]["body"] not in updated
+    assert "0 new findings · 2 possible findings" in updated
+    assert (
+        replace_finding_verification(updated, projected, verdict, base_sha=BASE, baseline={})
+        == updated
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previously_completed", [False, True])
+async def test_live_check_progress_preserves_the_lifecycle_of_the_registered_run(
+    monkeypatch, previously_completed
+):
+    import json
+
+    import httpx
+
+    from mira.providers.github import GitHubProvider
+
+    patches = []
+    check = {
+        "id": 19,
+        "name": "Inlaze Advisory Reviewer",
+        "head_sha": HEAD,
+        "app": {"slug": "mira"},
+        "status": "completed" if previously_completed else "in_progress",
+        "conclusion": "neutral" if previously_completed else None,
+    }
+
+    def respond(req):
+        if req.method == "GET":
+            return httpx.Response(200, json=check)
+        patches.append(json.loads(req.content))
+        return httpx.Response(200, json={})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(respond), **kw)
+    )
+    provider = GitHubProvider("fake-token")
+    assert await provider.update_audit_check(
+        PR,
+        19,
+        expected_app="mira",
+        conclusion=None,
+        title="Verifying findings",
+        summary="2 of 4 checked",
+        details="2 queued",
+    )
+    assert len(patches) == 1 and patches[0]["output"]["summary"] == "2 of 4 checked"
+    assert "conclusion" not in patches[0] and "completed_at" not in patches[0]
+    assert patches[0].get("status", check["status"]) == check["status"]
 
 
 @pytest.mark.asyncio
@@ -453,7 +567,7 @@ def test_same_anchor_and_title_keep_distinct_candidate_receipts_and_outcomes():
         "discarded": 0,
     }
     public = finding_check(projected, verdict, {})["details"]
-    assert "**Confirmed**" in public and "**Needs human review**" in public
+    assert "**Confirmed**" in public and "**Possible finding**" in public
 
 
 @pytest.mark.asyncio
@@ -603,8 +717,9 @@ async def test_crash_recovery_materializes_only_the_original_bot_placeholder_wit
     monkeypatch.setattr(store, "review_report_delivery_allowed", lambda *_: True)
     monkeypatch.setattr(store, "review_coverage", lambda _: manifest)
 
-    async def edit(pr, comment_id, rewrite, *, expected_author):
+    async def edit(pr, comment_id, rewrite, *, expected_author, can_publish):
         assert pr.head_sha == HEAD and comment_id == 60 and expected_author == "mira"
+        assert can_publish()
         results.extend(rewrite(body) for body in bodies)
         return results[0] is not None
 
@@ -652,6 +767,58 @@ def test_coverage_links_each_candidate_to_its_own_replyable_conversation(monkeyp
     receipts["0"]["url"] = "https://example.com/redirect"
     first = review_coverage(manifest["id"], Response())["finding_verification"]["verdicts"][0]
     assert first["thread_delivery"].get("url") in {None, url}
+
+
+def test_review_summary_links_to_the_registered_review_on_its_own_pull_request():
+    from mira.core.finding_delivery import finding_check, project_finding_verification
+
+    manifest, detail, _ = sample(["inconclusive"])
+    receipt = {
+        "status": "existing",
+        "surface": "review_summary",
+        "review_id": 714,
+        "url": "https://example.org/untrusted",
+        "comment_id": 98,
+    }
+    projected, verdict = project_finding_verification(manifest, detail, threads={"0": receipt})
+    link = projected["finding_verification"]["verdicts"][0]["thread_delivery"]["url"]
+    assert link == PR.url + "#pullrequestreview-714"
+    assert link in finding_check(projected, verdict, {})["details"]
+
+
+@pytest.mark.parametrize("grouped", [True, False], ids=["grouped", "single"])
+def test_late_thread_receipt_republishes_the_audit_after_the_last_verdict(tmp_path, grouped):
+    from mira.ai.store import AIStore
+    from mira.dashboard.db import AppDatabase
+
+    db = AppDatabase(str(tmp_path / "review.db"), admin_password="test-password")
+    store = AIStore(db)
+    manifest, detail, _ = sample(["confirmed"])
+    manifest_id = manifest["id"]
+    store.enqueue_finding_verifications(
+        manifest,
+        dict(detail["context"], job_id=manifest["job_id"]),
+        {"0": detail["items"][0]["candidate"]},
+    )
+    store.attach_finding_delivery(manifest_id, check_run_id=19)
+    claim = store.claim_finding_verification()
+    assert store.finish_finding_verification(
+        manifest_id, "0", claim["claim_token"], {"status": "confirmed"}
+    )
+    [first] = store.pending_finding_publications()
+    assert store.mark_finding_publication(manifest_id, first["generation"])
+    receipt = {"status": "posted", "surface": "inline", "comment_id": 451}
+    if grouped:
+        delivery = store.claim_finding_review()
+        assert store.finish_finding_review(manifest_id, delivery["claim_token"], {"0": receipt})
+    else:
+        delivery = store.claim_finding_thread()
+        assert store.finish_finding_thread(manifest_id, "0", delivery["claim_token"], receipt)
+    [with_link] = store.pending_finding_publications()
+    assert with_link["generation"] > first["generation"]
+    assert store.mark_finding_publication(manifest_id, with_link["generation"])
+    assert store.pending_finding_publications() == []
+    db.close()
 
 
 @pytest.mark.asyncio
@@ -743,3 +910,342 @@ def test_manifest_identity_requires_a_canonical_inventory_link_not_a_mentioned_u
     assert replace_narrative_section(
         body, HEAD, ["Correct."], base_sha=BASE, manifest_id=manifest["id"]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event", "expect_cancelled"),
+    [
+        ("cancel_before_attach", True),
+        ("cancel_after_attach", True),
+        ("cancel_then_resume", True),
+        ("cancel_lost_response", True),
+        ("replacement", True),
+        ("identical_reaudit", True),
+        ("adopted", False),
+        ("already_completed", False),
+    ],
+)
+async def test_abandoned_check_closes_after_restart_without_touching_adopted_or_completed_runs(
+    event, expect_cancelled, tmp_path, monkeypatch
+):
+    import asyncio
+    import json
+    import time
+    from unittest.mock import Mock
+
+    import httpx
+
+    from mira.ai.audit import ReviewTrace
+    from mira.ai.store import AIStore
+    from mira.config import MiraConfig
+    from mira.core.engine import ReviewEngine
+    from mira.core.finding_delivery import supervise_finding_publication
+    from mira.core.finding_work import finding_from_record
+    from mira.dashboard.db import AppDatabase
+    from mira.models import ReviewResult
+    from mira.providers.github import GitHubProvider
+
+    database = str(tmp_path / "audit.db")
+    db = AppDatabase(database, admin_password="test-password")
+    store = AIStore(db)
+    db.enqueue_review_job(
+        owner=PR.owner,
+        repo=PR.repo,
+        pr_number=PR.number,
+        pr_url=PR.url,
+        pr_title=PR.title,
+        head_sha=HEAD,
+        base_sha=BASE,
+        installation_id=14,
+        is_private=True,
+        snapshot_data=json.dumps({"head_sha": HEAD, "base_sha": BASE}),
+    )
+    job = db.claim_next_review_job()
+    provider = GitHubProvider("test-token")
+    engine = ReviewEngine(
+        MiraConfig(),
+        SimpleNamespace(),
+        provider=provider,
+        trace=ReviewTrace(SimpleNamespace(store=store, submit=Mock()), job.id, 1, 1),
+    )
+
+    async def open_check(manifest, run):
+        _, detail, _ = sample(["queued"])
+        manifest["job_id"] = job.id
+        candidate = detail["items"][0]["candidate"]
+        ctx = dict(detail["context"], job_id=job.id, initial_check_run_id=run)
+        store.enqueue_finding_verifications(manifest, ctx, {"0": candidate})
+        result = ReviewResult(
+            coverage_manifest=manifest, verification_candidates=[finding_from_record(candidate)]
+        )
+        await engine._finish_check(PR, run, "incomplete", result)
+
+    original, _, _ = sample(["queued"], new_format=True)
+    await open_check(original, 19)
+    if event != "cancel_before_attach":
+        store.attach_finding_delivery(original["id"], check_run_id=19)
+    if event == "cancel_then_resume":
+
+        async def cancel_after_recording(pr_info, *, run_id):
+            engine._technical_check_recorded = True
+            assert db.cancel_review_job(job.id)
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(engine, "_start_check", AsyncMock(return_value=19))
+        monkeypatch.setattr(engine, "_review_pr", cancel_after_recording)
+        with pytest.raises(asyncio.CancelledError):
+            await engine.review_pr(PR.url, pr_info=PR)
+        db.complete_review_job_cancellation(job.id)
+        assert db.resume_review_job(job.id)
+    elif event.startswith("cancel") or event == "already_completed":
+        assert db.cancel_review_job(job.id)
+    else:
+        second = (
+            original if event == "identical_reaudit" else sample(["queued"], new_format=True)[0]
+        )
+        run = 19 if event == "adopted" else 20
+        await open_check(second, run)
+        store.attach_finding_delivery(second["id"], check_run_id=run)
+        # The active destination was already updated. Only abandoned checks should need any I/O.
+        for active in store.pending_finding_publications():
+            assert store.mark_finding_publication(active["manifest_id"], active["generation"])
+    db.close()
+    db = AppDatabase(database, admin_password="test-password")
+    store = AIStore(db)
+    state = {
+        "id": 19,
+        "name": "Inlaze Advisory Reviewer",
+        "head_sha": HEAD,
+        "app": {"slug": "mira"},
+        "status": "completed" if event == "already_completed" else "in_progress",
+        "conclusion": "success" if event == "already_completed" else None,
+    }
+    calls = []
+
+    def github(request):
+        assert request.url.path == "/repos/acme/service/check-runs/19"
+        calls.append(request.method)
+        if request.method == "PATCH":
+            state.update(json.loads(request.content))
+            if event == "cancel_lost_response":
+                raise httpx.ReadTimeout("Response lost after GitHub updated the check")
+        return httpx.Response(200, json=state)
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(github), **kw)
+    )
+    auth = SimpleNamespace(
+        get_installation_token=AsyncMock(return_value="test-token"),
+        get_bot_identity=AsyncMock(return_value="mira"),
+    )
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError()))
+    now = time.time()
+    for _ in range(2):
+        with pytest.raises(asyncio.CancelledError):
+            await supervise_finding_publication(store, auth)
+        monkeypatch.setattr(time, "time", lambda: now + 31)
+    if expect_cancelled:
+        assert (state["status"], state["conclusion"]) == ("completed", "neutral")
+        assert calls == (
+            ["GET", "PATCH", "GET"] if event == "cancel_lost_response" else ["GET", "PATCH"]
+        )
+    elif event == "adopted":
+        assert state["status"] == "in_progress" and calls == []
+    else:
+        assert state["conclusion"] == "success" and calls == ["GET"]
+    db.close()
+
+
+@pytest.mark.parametrize("mode", ["individual", "grouped"])
+@pytest.mark.parametrize("transition", ["draft", "merged", "fork"])
+async def test_native_finding_delivery_rechecks_pull_before_every_write(mode, transition):
+    import httpx
+
+    from tests import test_finding_threads as individual
+    from tests import test_github_finding_review as grouped
+
+    remote = grouped.GitHub()
+    pr = grouped.PR if mode == "grouped" else individual.PR
+    moved = False
+    writes_after_transition = []
+
+    def github(request):
+        nonlocal moved
+        path = request.url.path
+        if request.method == "GET" and path.endswith("/pulls/7"):
+            repo = {"full_name": f"{pr.owner}/{pr.repo}", "id": 4, "fork": False}
+            source = (
+                {"full_name": "contributor/fork", "id": 6, "fork": True}
+                if moved and transition == "fork"
+                else repo
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "state": "open",
+                    "draft": moved and transition == "draft",
+                    "merged": moved and transition == "merged",
+                    "head": {"sha": HEAD, "repo": source},
+                    "base": {"sha": BASE, "repo": repo},
+                },
+            )
+        if request.method == "GET":
+            # The grouped sender already checked the PR. It changes while fetching diff anchors.
+            if path.endswith("/files"):
+                moved = True
+            return remote(request)
+        if mode == "individual" and not moved:
+            # GitHub rejected the first anchor. The PR changes before the file-level fallback.
+            moved = True
+            return httpx.Response(422, json={"errors": [{"field": "line"}]})
+        writes_after_transition.append(path)
+        return remote(request) if mode == "grouped" else httpx.Response(201, json={"id": 98})
+
+    if mode == "individual":
+        receipt = await individual.deliver(github)
+    else:
+        receipt = (await grouped.deliver(github, [grouped.entry("guard")]))["guard"]
+
+    assert moved
+    assert writes_after_transition == []
+    assert receipt["status"] == "superseded"
+
+
+async def test_retarget_reconciles_lost_native_receipts_on_the_same_head():
+    from dataclasses import replace
+
+    import httpx
+
+    from mira.providers.github_finding_threads import deliver_finding_review
+    from tests import test_github_finding_review as grouped
+
+    remote = grouped.GitHub()
+    entries = [grouped.entry("inline"), grouped.entry("summary", line=100)]
+    before = await grouped.deliver(remote, entries)
+    # The response was lost before the receipts were saved. The same candidate keys
+    # are subsequently confirmed by the new base, which now owns the delivery.
+    remote.base = "c" * 40
+    pr = replace(grouped.PR, base_sha=remote.base)
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(remote)
+    ) as client:
+        after = await deliver_finding_review(
+            client,
+            pr,
+            entries,
+            expected_app="reviewer",
+            can_publish=AsyncMock(return_value=True),
+            review_marker="<!-- mira-finding-review:" + "e" * 64 + " -->",
+            summary="New base",
+        )
+    assert len(remote.posts) == 1
+    assert after["inline"]["comment_id"] == before["inline"]["comment_id"]
+    assert after["summary"]["review_id"] == before["summary"]["review_id"]
+    assert all(receipt["status"] == "existing" for receipt in after.values())
+
+
+@pytest.mark.parametrize("transition", ["ready", "draft", "merged", "fork", "retarget"])
+@pytest.mark.parametrize("completed", [False, True], ids=["open-check", "settled-check"])
+async def test_finding_progress_and_owned_check_follow_the_live_pull(
+    tmp_path, monkeypatch, transition, completed
+):
+    import json
+    from unittest.mock import Mock
+
+    import httpx
+
+    from mira.ai.store import AIStore
+    from mira.core.finding_delivery import publish_finding_verification
+    from mira.dashboard.db import AppDatabase
+    from mira.providers.github import GitHubProvider
+
+    manifest, detail, body = sample(["running"], new_format=True)
+    db = AppDatabase(str(tmp_path / "review.db"), admin_password="test-password")
+    store = AIStore(db)
+    monkeypatch.setattr(store, "finding_verification_detail", lambda _: detail)
+    monkeypatch.setattr(store, "review_coverage", lambda _: manifest)
+    monkeypatch.setattr(store, "is_finding_publication_current", lambda *_: True)
+    monkeypatch.setattr(store, "review_report_delivery_allowed", lambda *_: True)
+    comments, patches = [], []
+    comment = SimpleNamespace(
+        id=60,
+        issue_url=PR.url,
+        user=SimpleNamespace(type="Bot", login="mira[bot]"),
+        body=body,
+        edit=comments.append,
+    )
+    moved = False
+
+    def read_comment(comment_id):
+        nonlocal moved
+        assert comment_id == 60
+        moved = True
+        return comment
+
+    def pull():
+        repo = {"full_name": "acme/service", "fork": False, "id": 4}
+        source = (
+            {"full_name": "contributor/fork", "fork": True, "id": 6}
+            if moved and transition == "fork"
+            else repo
+        )
+        return {
+            "state": "open",
+            "draft": moved and transition == "draft",
+            "merged": moved and transition == "merged",
+            "head": {"sha": HEAD, "repo": source},
+            "base": {"sha": "c" * 40 if moved and transition == "retarget" else BASE, "repo": repo},
+        }
+
+    check = {
+        "id": 19,
+        "name": "Inlaze Advisory Reviewer",
+        "head_sha": HEAD,
+        "app": {"slug": "mira"},
+        "status": "completed" if completed else "in_progress",
+        "conclusion": "success" if completed else None,
+    }
+
+    def github(request):
+        if request.url.path.endswith("/pulls/14"):
+            return httpx.Response(200, json=pull())
+        assert request.url.path == "/repos/acme/service/check-runs/19"
+        if request.method == "PATCH":
+            patches.append(json.loads(request.content))
+            check.update(patches[-1])
+        return httpx.Response(200, json=check)
+
+    provider = GitHubProvider("fixture")
+    issue = SimpleNamespace(number=14, url=PR.url, get_comment=read_comment)
+    repo_api = SimpleNamespace(
+        get_issue=lambda _: issue, get_pull=lambda _: SimpleNamespace(raw_data=pull())
+    )
+    monkeypatch.setattr(
+        provider, "_make_client", Mock(return_value=SimpleNamespace(get_repo=lambda _: repo_api))
+    )
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(github), **kw)
+    )
+    try:
+        await publish_finding_verification(store, detail, provider, "mira")
+        assert moved
+        if transition == "ready":
+            assert len(comments) == 1 and comments[0] != body
+            assert len(patches) == 1 and check["output"]["title"] == "Verifying findings"
+            assert check["conclusion"] == ("success" if completed else None)
+        elif completed:
+            assert comments == []
+            assert patches == [] and check["conclusion"] == "success"
+        else:
+            assert comments == []
+            assert len(patches) == 1 and (check["status"], check["conclusion"]) == (
+                "completed",
+                "neutral",
+            )
+            assert "historical" in check["output"]["title"].lower()
+            assert not check["output"]["text"]
+    finally:
+        db.close()

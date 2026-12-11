@@ -556,6 +556,7 @@ class ReviewResult:
     skipped_paths: list[str] = field(default_factory=list)
     total_paths: list[str] = field(default_factory=list)
     coverage_manifest: dict | None = None
+    needs_publication_on_return: bool = False
     # Chunks that produced no usable structured review. Kept separate from
     # size-skipped paths so the walkthrough can say "incomplete" rather than
     # "large PR"; both are retryable through review-rest.
@@ -607,6 +608,7 @@ class PRInfo:
     merged: bool = False
     draft: bool = False
     from_fork: bool = False
+    labels: tuple[str, ...] = ()
 
 
 @dataclass

@@ -8,7 +8,7 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from mira.ai.finding_queue import _NOT_CANCELLED, FindingVerificationQueue, _seconds
+from mira.ai.finding_queue import _NOT_CANCELLED, _PARENT_SCOPE, FindingVerificationQueue, _seconds
 
 FINDING_THREAD_SCHEMA = """
 CREATE TABLE IF NOT EXISTS ai_finding_threads (
@@ -27,11 +27,22 @@ CREATE TABLE IF NOT EXISTS ai_finding_thread_refs (
  candidate_key TEXT NOT NULL, FOREIGN KEY(repository,pr_number,head_sha,candidate_key)
  REFERENCES ai_finding_threads(repository,pr_number,head_sha,candidate_key)
 );
+CREATE TABLE IF NOT EXISTS ai_finding_review_members (
+ manifest_id TEXT NOT NULL, candidate_key TEXT NOT NULL, review_marker TEXT NOT NULL,
+ PRIMARY KEY(manifest_id,candidate_key),
+ FOREIGN KEY(manifest_id,candidate_key) REFERENCES ai_finding_candidates(manifest_id,candidate_key)
+);
 """
 
+_THREAD_READY = (
+    "c.status IN ('confirmed','inconclusive') AND "
+    "((t.status='queued' AND t.available_at<=?) OR (t.status='running' AND t.lease_until<=?))"
+)
+_REVIEW_MEMBERS = " LEFT JOIN ai_finding_review_members b ON b.manifest_id=t.manifest_id AND b.candidate_key=t.candidate_key "
 
-def _review_marker(repo: str, number: int, head: str, manifest: str) -> str:
-    identity = json.dumps((repo.casefold(), number, head, manifest), separators=(",", ":"))
+
+def _review_marker(repo: str, number: int, head: str, manifest: str, keys=()) -> str:
+    identity = json.dumps((repo.casefold(), number, head, manifest, *keys), separators=(",", ":"))
     return f"<!-- mira-finding-review:{hashlib.sha256(identity.encode()).hexdigest()} -->"
 
 
@@ -49,10 +60,47 @@ class FindingThreadOutbox(FindingVerificationQueue):
                 "manifest_id=excluded.manifest_id,source_created_at=excluded.source_created_at,status='queued',"
                 "claim_token='',lease_until=0,available_at=0,finished_at=NULL,error='',delivery=NULL "
                 "WHERE ai_finding_threads.status NOT IN ('posted','existing') AND "
-                "(excluded.source_created_at>ai_finding_threads.source_created_at OR "
+                "NOT EXISTS (SELECT 1 FROM ai_finding_groups g JOIN mira_review_jobs j ON "
+                + _PARENT_SCOPE
+                + " WHERE g.manifest_id=excluded.manifest_id AND j.historical=1) AND "
+                "(EXISTS (SELECT 1 FROM ai_finding_groups g JOIN mira_review_jobs j ON "
+                + _PARENT_SCOPE
+                + " WHERE g.manifest_id=ai_finding_threads.manifest_id AND j.historical=1) OR "
+                "excluded.source_created_at>ai_finding_threads.source_created_at OR "
                 "(excluded.source_created_at=ai_finding_threads.source_created_at AND excluded.manifest_id>ai_finding_threads.manifest_id))"
             ),
             (manifest_id, key) if key is not None else (manifest_id,),
+        )
+
+    def _restore_current_finding_threads(self, cur, now: float) -> None:
+        """A retarget can make an already verified, unsent candidate current again."""
+        cur.execute(
+            self.sql(
+                "WITH ready AS (SELECT g.manifest_id,g.created_at,t.manifest_id AS previous,"
+                "t.repository,t.pr_number,t.head_sha,t.candidate_key,ROW_NUMBER() OVER (PARTITION BY "
+                "t.repository,t.pr_number,t.head_sha,t.candidate_key "
+                "ORDER BY g.created_at DESC,g.manifest_id DESC) AS precedence "
+                "FROM mira_review_pr_observations o JOIN ai_finding_groups g ON "
+                "g.repository=o.owner || '/' || o.repo AND g.pr_number=o.pr_number "
+                "AND g.base_sha=o.base_sha AND g.head_sha=o.head_sha "
+                "JOIN ai_finding_candidates c ON c.manifest_id=g.manifest_id "
+                "JOIN ai_finding_threads t ON t.repository=LOWER(g.repository) AND t.pr_number=g.pr_number "
+                "AND t.head_sha=g.head_sha AND t.candidate_key=c.candidate_key "
+                "JOIN ai_finding_groups owner ON owner.manifest_id=t.manifest_id "
+                "WHERE o.platform='github' AND o.eligible=1 AND g.attached=1 AND g.superseded_by='' "
+                "AND NOT EXISTS (SELECT 1 FROM mira_review_jobs j WHERE "
+                + _PARENT_SCOPE
+                + " AND (j.historical=1 OR j.error='cancelled_by_user')) "
+                "AND c.status IN ('confirmed','inconclusive') "
+                "AND (t.status IN ('queued','superseded') OR (t.status='running' AND t.lease_until<=?)) "
+                "AND (owner.base_sha<>o.base_sha OR (t.status='superseded' AND t.started_at<o.checked_at))) "
+                "UPDATE ai_finding_threads AS t SET manifest_id=r.manifest_id,source_created_at=r.created_at,"
+                "status='queued',claim_token='',lease_until=0,available_at=0,finished_at=NULL,error='',delivery=NULL "
+                "FROM ready r WHERE r.precedence=1 AND t.repository=r.repository AND t.pr_number=r.pr_number "
+                "AND t.head_sha=r.head_sha AND t.candidate_key=r.candidate_key AND t.manifest_id=r.previous "
+                "AND (t.status IN ('queued','superseded') OR (t.status='running' AND t.lease_until<=?))"
+            ),
+            (now, now),
         )
 
     def _seed_finding_threads(self, cur: Any) -> None:
@@ -103,6 +151,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
         duration = _seconds(lease_seconds, positive=True)
         with self.transaction(write=True) as cur:
             now = time.time()
+            self._restore_current_finding_threads(cur, now)
             cur.execute(
                 self.sql(
                     "SELECT g.manifest_id,g.job_id,g.repository,g.pr_number,g.base_sha,g.head_sha,g.context_data,g.comment_id,"
@@ -111,7 +160,10 @@ class FindingThreadOutbox(FindingVerificationQueue):
                     "JOIN ai_finding_candidates c ON c.manifest_id=t.manifest_id AND c.candidate_key=t.candidate_key "
                     "WHERE g.attached=1 AND "
                     + _NOT_CANCELLED
-                    + " AND ((t.status='queued' AND t.available_at<=?) OR (t.status='running' AND t.lease_until<=?)) "
+                    + " AND NOT EXISTS (SELECT 1 FROM ai_finding_review_members b WHERE "
+                    "b.manifest_id=t.manifest_id AND b.candidate_key=t.candidate_key) AND "
+                    + _THREAD_READY
+                    + " "
                     "ORDER BY g.last_thread_claimed_at,g.created_at,g.manifest_id,t.available_at,c.position LIMIT 1"
                     + self._finding_lock(" OF g,t SKIP LOCKED")
                 ),
@@ -173,21 +225,23 @@ class FindingThreadOutbox(FindingVerificationQueue):
             }
 
     def claim_finding_review(self, *, lease_seconds: float = 300) -> dict | None:
-        """Lease every outstanding conversation of one fully adjudicated manifest together."""
+        """Lease ready conversations together; a retry resumes its original native review."""
         duration = _seconds(lease_seconds, positive=True)
         with self.transaction(write=True) as cur:
             now = time.time()
+            self._restore_current_finding_threads(cur, now)
             cur.execute(
                 self.sql(
-                    "SELECT g.manifest_id,g.job_id,g.repository,g.pr_number,g.base_sha,g.head_sha,g.context_data "
-                    "FROM ai_finding_groups g WHERE g.attached=1 AND g.superseded_by='' "
-                    "AND g.finished_count=g.candidate_count AND "
+                    "SELECT g.manifest_id,g.job_id,g.repository,g.pr_number,g.base_sha,g.head_sha,g.context_data,b.review_marker,t.attempt "
+                    "FROM ai_finding_groups g JOIN ai_finding_threads t ON t.manifest_id=g.manifest_id "
+                    "JOIN ai_finding_candidates c ON c.manifest_id=t.manifest_id AND c.candidate_key=t.candidate_key "
+                    + _REVIEW_MEMBERS
+                    + "WHERE g.attached=1 AND g.superseded_by='' AND "
                     + _NOT_CANCELLED
-                    + " AND EXISTS (SELECT 1 FROM ai_finding_threads t WHERE t.manifest_id=g.manifest_id "
-                    "AND t.status IN ('queued','running')) "
-                    "AND NOT EXISTS (SELECT 1 FROM ai_finding_threads t WHERE t.manifest_id=g.manifest_id "
-                    "AND ((t.status='queued' AND t.available_at>?) OR (t.status='running' AND t.lease_until>?))) "
-                    "ORDER BY g.last_thread_claimed_at,g.created_at,g.manifest_id LIMIT 1"
+                    + " AND "
+                    + _THREAD_READY
+                    + " ORDER BY g.last_thread_claimed_at,g.created_at,g.manifest_id,"
+                    "CASE WHEN b.review_marker IS NULL THEN 1 ELSE 0 END,t.available_at,t.candidate_key LIMIT 1"
                     + self._finding_lock(" OF g SKIP LOCKED")
                 ),
                 (now, now),
@@ -195,26 +249,87 @@ class FindingThreadOutbox(FindingVerificationQueue):
             group = cur.fetchone()
             if group is None:
                 return None
-            manifest, job, repo, number, base, head, context = group
+            manifest, job, repo, number, base, head, context, marker, prior_attempts = group
+            batch_scope = "b.review_marker=?"
+            if marker is None:
+                batch_scope = "b.review_marker IS NULL AND " + (
+                    "t.attempt>0" if prior_attempts else "t.attempt=0"
+                )
             cur.execute(
                 self.sql(
                     "SELECT t.candidate_key,c.candidate_data,c.status,c.verdict,t.attempt "
                     "FROM ai_finding_threads t JOIN ai_finding_candidates c "
                     "ON c.manifest_id=t.manifest_id AND c.candidate_key=t.candidate_key "
-                    "WHERE t.manifest_id=? AND c.status IN ('confirmed','inconclusive') "
-                    "AND ((t.status='queued' AND t.available_at<=?) OR (t.status='running' AND t.lease_until<=?)) "
-                    "ORDER BY c.position" + self._finding_lock(" OF t")
+                    + _REVIEW_MEMBERS
+                    + "WHERE t.manifest_id=? AND "
+                    + _THREAD_READY
+                    + " AND "
+                    + batch_scope
+                    + " ORDER BY c.position"
+                    + self._finding_lock(" OF t")
                 ),
-                (manifest, now, now),
+                (manifest, now, now) if marker is None else (manifest, now, now, marker),
             )
             rows = cur.fetchall()
             if not rows:
                 return None
+            keys = [row[0] for row in rows]
+            if marker is None:
+                marker = _review_marker(repo, number, head, manifest, keys)
+                if prior_attempts:
+                    # Only already attempted pre-upgrade rows can belong to the old single review.
+                    legacy = _review_marker(repo, number, head, manifest)
+                    cur.execute(
+                        self.sql(
+                            "SELECT 1 FROM ai_finding_review_members WHERE manifest_id=? AND review_marker=? LIMIT 1"
+                        ),
+                        (manifest, legacy),
+                    )
+                    if cur.fetchone() is None:
+                        marker = legacy
+                cur.executemany(
+                    self.sql(
+                        "INSERT INTO ai_finding_review_members(manifest_id,candidate_key,review_marker) VALUES(?,?,?)"
+                    ),
+                    [(manifest, key, marker) for key in keys],
+                )
+            else:
+                # A replay can reopen only part of an already attempted batch. Two
+                # different sets must never be submitted under one GitHub review marker.
+                cur.execute(
+                    self.sql(
+                        "SELECT b.candidate_key,c.status IN ('queued','running','rejected') AND "
+                        "(t.status='queued' OR (t.status='running' AND t.lease_until<=?)) "
+                        "FROM ai_finding_review_members b JOIN ai_finding_candidates c "
+                        "ON c.manifest_id=b.manifest_id AND c.candidate_key=b.candidate_key "
+                        "LEFT JOIN ai_finding_threads t "
+                        "ON t.manifest_id=b.manifest_id AND t.candidate_key=b.candidate_key "
+                        "WHERE b.manifest_id=? AND b.review_marker=? ORDER BY c.position"
+                    ),
+                    (now, manifest, marker),
+                )
+                selected = set(keys)
+                remaining = [
+                    (key, movable) for key, movable in cur.fetchall() if key not in selected
+                ]
+                if remaining:
+                    # Keep the old marker with the sender that can reconcile its
+                    # draft/receipt. Never move a published or in-flight sibling.
+                    move_remaining = all(movable for _, movable in remaining)
+                    moving = [key for key, _ in remaining] if move_remaining else keys
+                    replacement = _review_marker(repo, number, head, manifest, moving)
+                    cur.executemany(
+                        self.sql(
+                            "UPDATE ai_finding_review_members SET review_marker=? "
+                            "WHERE manifest_id=? AND candidate_key=? AND review_marker=?"
+                        ),
+                        [(replacement, manifest, key, marker) for key in moving],
+                    )
+                    if not move_remaining:
+                        marker = replacement
             token = uuid4().hex
             entries = []
-            references = self._register_finding_thread_refs(
-                cur, repo, number, head, [row[0] for row in rows]
-            )
+            references = self._register_finding_thread_refs(cur, repo, number, head, keys)
             for key, candidate, status, verdict, attempt in rows:
                 entries.append(
                     {
@@ -253,10 +368,14 @@ class FindingThreadOutbox(FindingVerificationQueue):
                 "context": json.loads(context),
                 "entries": entries,
                 "claim_token": token,
-                "review_marker": _review_marker(repo, number, head, manifest),
+                "review_marker": marker,
                 "attempt": max(entry["attempt"] for entry in entries),
                 "previous_threads": previous,
             }
+
+    def previous_finding_threads(self, repository: str, number: int, head: str) -> list[dict]:
+        with self.transaction() as cur:
+            return self._previous_finding_threads(cur, repository, number, head)
 
     def _previous_finding_threads(self, cur, repository: str, number: int, head: str) -> list[dict]:
         cur.execute(
@@ -340,6 +459,13 @@ class FindingThreadOutbox(FindingVerificationQueue):
                     for key, value in receipts.items()
                 ],
             )
+            if any(value["status"] in {"posted", "existing"} for value in receipts.values()):
+                cur.execute(
+                    self.sql(
+                        "UPDATE ai_finding_groups SET generation=generation+1 WHERE manifest_id=?"
+                    ),
+                    (manifest_id,),
+                )
             return True
 
     def retry_finding_review(
@@ -361,16 +487,17 @@ class FindingThreadOutbox(FindingVerificationQueue):
         self, repository: str, pr_number: int, installation: int, reference: str
     ) -> dict | None:
         rows = self.rows(
-            "SELECT t.delivery,g.context_data,g.base_sha,t.head_sha,c.candidate_data,t.manifest_id,c.verdict FROM ai_finding_thread_refs r "
+            "SELECT t.delivery,g.context_data,g.base_sha,t.head_sha,c.candidate_data,t.manifest_id,c.verdict,b.review_marker FROM ai_finding_thread_refs r "
             "JOIN ai_finding_threads t USING(repository,pr_number,head_sha,candidate_key) "
             "JOIN ai_finding_groups g ON g.manifest_id=t.manifest_id "
             "JOIN ai_finding_candidates c ON c.manifest_id=t.manifest_id AND c.candidate_key=t.candidate_key "
-            "WHERE r.reference=? AND t.repository=LOWER(?) AND t.pr_number=? AND t.status IN ('posted','existing')",
+            + _REVIEW_MEMBERS
+            + "WHERE r.reference=? AND t.repository=LOWER(?) AND t.pr_number=? AND t.status IN ('posted','existing')",
             (reference, repository, pr_number),
         )
         if not rows:
             return None
-        delivery, context, base, head, candidate, manifest, verdict = rows[0]
+        delivery, context, base, head, candidate, manifest, verdict, batch_marker = rows[0]
         receipt = json.loads(delivery)
         if json.loads(context).get("installation_id") != installation:
             return None
@@ -390,8 +517,10 @@ class FindingThreadOutbox(FindingVerificationQueue):
             "anchor_side": proof.get("anchor_side") or "RIGHT",
         }
         if surface == "review_summary":
-            result["review_marker"] = receipt.get("review_marker") or _review_marker(
-                repository, pr_number, head, manifest
+            result["review_marker"] = (
+                receipt.get("review_marker")
+                or batch_marker
+                or _review_marker(repository, pr_number, head, manifest)
             )
         return result
 
@@ -480,7 +609,16 @@ class FindingThreadOutbox(FindingVerificationQueue):
                     now,
                 ),
             )
-            return bool(cur.rowcount)
+            if not cur.rowcount:
+                return False
+            if status in {"posted", "existing"}:
+                cur.execute(
+                    self.sql(
+                        "UPDATE ai_finding_groups SET generation=generation+1 WHERE manifest_id=?"
+                    ),
+                    (manifest_id,),
+                )
+            return True
 
     def finding_thread_deliveries(self, manifest_id: str) -> dict[str, dict]:
         rows = self.rows(

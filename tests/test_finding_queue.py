@@ -1,5 +1,6 @@
 """Delivery and worker fencing for the durable per-finding queue."""
 
+import json
 import os
 import sqlite3
 import time
@@ -10,6 +11,10 @@ from uuid import uuid4
 import pytest
 
 from mira.ai.store import AIStore
+from mira.dashboard.db import _REVIEW_OBSERVATION_SCHEMA
+from tests import test_review_admission as admission_fixtures
+
+version_db = admission_fixtures.version_db
 
 
 @pytest.fixture(params=["sqlite", "postgres"])
@@ -17,8 +22,11 @@ def stores(request, tmp_path):
     def with_review_jobs(handles):
         handles[0].execute(
             "CREATE TABLE mira_review_jobs(id BIGINT PRIMARY KEY,platform TEXT,owner TEXT,repo TEXT,"
-            "pr_number INTEGER,head_sha TEXT,base_sha TEXT,status TEXT,historical INTEGER,error TEXT)"
+            "pr_number INTEGER,head_sha TEXT,base_sha TEXT,status TEXT,historical INTEGER,error TEXT,"
+            "version_time DOUBLE PRECISION NOT NULL DEFAULT 0,installation_id BIGINT NOT NULL DEFAULT 0,"
+            "snapshot_data TEXT NOT NULL DEFAULT '')"
         )
+        handles[0].execute(_REVIEW_OBSERVATION_SCHEMA)
         return handles
 
     if request.param == "sqlite":
@@ -54,28 +62,41 @@ def stores(request, tmp_path):
             admin.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
-def admission(group="one", *, base="b", candidates=("a", "b")):
+def admission(
+    group="one", *, repo="jobs", number=15, job=18, head="e", base="b", candidates=("a", "b")
+):
     manifest = {
         "id": group,
         "created_at": time.time(),
-        "job_id": 18,
-        "repository": "acme/jobs",
-        "pr_number": 15,
+        "job_id": job,
+        "repository": f"acme/{repo}",
+        "pr_number": number,
         "base_sha": base * 40,
-        "head_sha": "e" * 40,
+        "head_sha": head * 40,
     }
     context = {
-        "job_id": 18,
+        "job_id": job,
         "pr": {
             "owner": "acme",
-            "repo": "jobs",
-            "number": 15,
+            "repo": repo,
+            "number": number,
             "base_sha": base * 40,
-            "head_sha": "e" * 40,
+            "head_sha": head * 40,
         },
         "private_evidence": "excerpt for authorized inference",
     }
     return manifest, context, {key: {"title": key, "path": "worker.py"} for key in candidates}
+
+
+def completed_job(store, group, *, job, head, base="b", version=0, legacy=False, candidates=("a",)):
+    store.execute(
+        "INSERT INTO mira_review_jobs(id,platform,owner,repo,pr_number,head_sha,base_sha,status,"
+        "historical,error,version_time) VALUES(?,'github','acme','jobs',15,?,?,'completed',0,'',?)",
+        (job, head * 40, "" if legacy else base * 40, version),
+    )
+    store.enqueue_finding_verifications(
+        *admission(group, job=job, head=head, base=base, candidates=candidates)
+    )
 
 
 def test_admission_is_atomic_idempotent_and_locks_the_review_pair(stores):
@@ -123,6 +144,114 @@ def test_parallel_consumers_share_work_and_rotate_between_manifests(stores):
     assert sorted(c["candidate_key"] for c in claimed) == ["b", "c", "d"]
     assert len({c["claim_token"] for c in [first, second, *claimed]}) == 5
     assert not store.claim_finding_verification()
+
+
+def test_concurrent_consumers_give_each_repository_pr_one_turn_before_repeating(stores):
+    store = stores[0]
+    for job, head in enumerate("abcde", start=1):
+        store.enqueue_finding_verifications(*admission(f"backlog-{job}", job=job, head=head))
+    store.enqueue_finding_verifications(*admission("neighbor", job=6, number=16))
+    store.enqueue_finding_verifications(*admission("other-repo", job=7, repo="ledger"))
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        first = list(pool.map(lambda handle: handle.claim_finding_verification(), stores[:3]))
+    assert {(c["context"]["pr"]["repo"], c["context"]["pr"]["number"]) for c in first} == {
+        ("jobs", 15),
+        ("jobs", 16),
+        ("ledger", 15),
+    }
+
+    claims = first.copy()
+    while claim := store.claim_finding_verification():
+        claims.append(claim)
+    assert len(claims) == len({(c["manifest_id"], c["candidate_key"]) for c in claims}) == 14
+
+
+def test_observed_pair_gets_foreground_turns_and_each_historical_manifest_advances(stores):
+    store = stores[0]
+    # Completed jobs can all have historical=0. A retarget and force-push can make
+    # the current pair older than both the latest job id and the latest manifest.
+    completed_job(store, "old-base", job=51, head="e", base="a", candidates=("x", "y"))
+    completed_job(store, "foreground", job=32, head="e", candidates=tuple("abcdefghijkl"))
+    completed_job(store, "old-head", job=71, head="f", candidates=("x", "y"))
+    store.execute(
+        "INSERT INTO mira_review_pr_observations VALUES('github','acme','jobs',15,?,?,1,100)",
+        ("e" * 40, "b" * 40),
+    )
+
+    # Alternate independent handles so history reservations also survive worker handoffs.
+    claimed = [
+        stores[i % len(stores)].claim_finding_verification()["manifest_id"] for i in range(10)
+    ]
+    assert claimed[:4] == ["foreground"] * 4
+    assert claimed[4] == "old-base"
+    assert claimed[5:9] == ["foreground"] * 4
+    assert claimed[9] == "old-head"
+
+
+def test_a_new_historical_manifest_cannot_jump_an_older_waiting_candidate(stores, monkeypatch):
+    store = stores[0]
+    clock = [100.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    completed_job(store, "waiting", job=3, head="a", candidates=("first", "second"))
+    completed_job(store, "current", job=4, head="b", candidates=tuple("abcdefghijkl"))
+    store.execute(
+        "INSERT INTO mira_review_pr_observations VALUES('github','acme','jobs',15,?,?,1,200)",
+        ("b" * 40, "b" * 40),
+    )
+    for _ in range(5):
+        clock[0] += 1
+        before = store.claim_finding_verification()
+    assert (before["manifest_id"], before["candidate_key"]) == ("waiting", "first")
+
+    clock[0] += 1
+    completed_job(store, "new-backfill", job=5, head="c")
+    for _ in range(5):
+        clock[0] += 1
+        after = store.claim_finding_verification()
+    assert (after["manifest_id"], after["candidate_key"]) == ("waiting", "second")
+
+
+def test_preexisting_groups_share_turns_after_restart_with_an_ineligible_observation(stores):
+    store = stores[0]
+    completed_job(store, "first", job=41, head="c")
+    completed_job(store, "closed", job=42, head="d", version=110)
+    store.enqueue_finding_verifications(*admission("neighbor", number=16))
+    store.execute(
+        "INSERT INTO mira_review_pr_observations VALUES('github','acme','jobs',15,?,?,0,120)",
+        ("d" * 40, "b" * 40),
+    )
+    # Simulate the pre-scheduler durable layout and restart against the same database.
+    store.execute("DROP TABLE IF EXISTS ai_finding_pr_turns")
+    restarted = AIStore(store.db, store.root)
+    assert [restarted.claim_finding_verification()["manifest_id"] for _ in range(3)] == [
+        "first",
+        "neighbor",
+        "closed",
+    ]
+
+
+@pytest.mark.parametrize("stale_observation", [False, True])
+def test_newer_native_admission_is_prioritized_among_completed_jobs(stores, stale_observation):
+    store = stores[0]
+    completed_job(store, "legacy", job=85, head="a", legacy=True)
+    completed_job(store, "prior-pair", job=66, head="c", version=90)
+    completed_job(store, "latest-pair", job=62, head="d", version=110)
+    if stale_observation:
+        store.execute(
+            "INSERT INTO mira_review_pr_observations VALUES('github','acme','jobs',15,?,?,1,100)",
+            ("c" * 40, "b" * 40),
+        )
+    latest = store.claim_finding_verification()
+    assert latest["manifest_id"] == "latest-pair"
+    assert store.retry_finding_verification(
+        "latest-pair", "a", latest["claim_token"], "provider_busy", delay=600
+    )
+    assert {store.claim_finding_verification()["manifest_id"] for _ in range(2)} == {
+        "legacy",
+        "prior-pair",
+    }
+    assert store.claim_finding_verification() is None
 
 
 def test_expired_claim_recovers_one_item_and_fences_late_results(stores, monkeypatch):
@@ -244,6 +373,130 @@ def test_newer_run_takes_same_pair_delivery_and_old_sender_is_fenced(stores, mon
     assert not store.finding_predecessor_manifest_ids("next", comment_id=500)
     assert len(private["items"]) == 2
     assert not store.pending_finding_publications()
+
+
+@pytest.mark.parametrize(
+    "transition",
+    [
+        "attach",
+        "recover",
+        "comment-first",
+        "different-base",
+        "different-installation",
+        "reuse-old-check",
+        "unfinished-legacy",
+    ],
+)
+def test_frozen_job_can_take_only_its_terminal_legacy_pairs_comment(
+    version_db, tmp_path, transition
+):
+    db = version_db
+    store = AIStore(db, tmp_path / "private")
+    frozen_base = "c" if transition == "different-base" else "b"
+    frozen_install = 99 if transition == "different-installation" else 42
+    new_run = 18 if transition == "reuse-old-check" else 19
+
+    def start_job(base, installation, *, frozen):
+        snapshot = {
+            "owner": "acme",
+            "repo": "jobs",
+            "number": 15,
+            "head_sha": "e" * 40,
+            "base_sha": base * 40,
+            "base_branch": "main",
+            "head_branch": "feature",
+            "title": "Audit",
+            "description": "",
+            "url": "https://github.com/acme/jobs/pull/15",
+        }
+        assert db.enqueue_review_job(
+            owner="acme",
+            repo="jobs",
+            pr_number=15,
+            head_sha=snapshot["head_sha"],
+            base_sha=snapshot["base_sha"],
+            pr_url="https://github.com/acme/jobs/pull/15",
+            pr_title="Audit",
+            installation_id=installation,
+            is_private=True,
+            snapshot_data=json.dumps(snapshot) if frozen else "",
+            authoritative=True,
+            version_time=time.time(),
+        )
+        return db.claim_next_review_job()
+
+    def technical(mid, job, base, installation, run):
+        manifest, context, records = admission(mid, job=job.id, base=base, candidates=("guard",))
+        store.enqueue_finding_verifications(
+            manifest,
+            {
+                **context,
+                "installation_id": installation,
+                "initial_comment_id": 224,
+                "initial_check_run_id": run,
+            },
+            records,
+        )
+        store.defer_finding_check(mid, run)
+
+    old = start_job("b", 42, frozen=False)
+    assert old.base_sha == "" and old.snapshot_data == ""
+    technical("legacy", old, "b", 42, 18)
+    store.attach_finding_delivery("legacy", comment_id=224, check_run_id=18)
+    work = store.claim_finding_verification()
+    assert store.finish_finding_verification(
+        "legacy", "guard", work["claim_token"], {"status": "confirmed"}
+    )
+    sent = store.claim_finding_review()
+    assert store.finish_finding_review(
+        "legacy", sent["claim_token"], {"guard": {"status": "posted", "review_id": 30}}
+    )
+    if transition != "unfinished-legacy":
+        db.finish_review_job(old.id)
+    frozen = start_job(frozen_base, frozen_install, frozen=True)
+    assert frozen.id != old.id and frozen.base_sha == frozen_base * 40
+    technical("frozen", frozen, frozen_base, frozen_install, new_run)
+
+    if transition in {
+        "different-base",
+        "different-installation",
+        "reuse-old-check",
+        "unfinished-legacy",
+    }:
+        with pytest.raises(ValueError, match="owns the finding publication target"):
+            store.attach_finding_delivery("frozen", comment_id=224, check_run_id=new_run)
+        assert not store.finding_verification_detail("legacy")["superseded_by"]
+        assert not store.finding_predecessor_manifest_ids("frozen", comment_id=224)
+        return
+    if transition == "recover":
+        db.finish_review_job(frozen.id)
+        assert store.recover_finding_delivery_targets() == 1
+    elif transition == "comment-first":
+        store.attach_finding_delivery("frozen", comment_id=224)
+        with pytest.raises(ValueError, match="owns the finding publication target"):
+            store.attach_finding_delivery("frozen", check_run_id=18)
+        store.attach_finding_delivery("frozen", check_run_id=19)
+    else:
+        store.attach_finding_delivery("frozen", comment_id=224, check_run_id=new_run)
+    before, after = [store.finding_verification_detail(mid) for mid in ("legacy", "frozen")]
+    assert (before["comment_id"], before["check_run_id"], before["superseded_by"]) == (
+        224,
+        18,
+        "frozen",
+    )
+    assert (after["comment_id"], after["check_run_id"], after["superseded_by"]) == (224, 19, "")
+    assert before["items"][0]["status"] == "confirmed" and after["items"][0]["status"] == "queued"
+    assert store.finding_predecessor_manifest_ids("frozen", comment_id=224) == ["legacy"]
+    assert not store.finding_predecessor_manifest_ids("frozen", comment_id=225)
+    assert store.rows(
+        "SELECT check_run_id,manifest_id FROM ai_finding_deferred_checks ORDER BY check_run_id"
+    ) == [(18, "legacy"), (19, "frozen")]
+    work = store.claim_finding_verification()
+    assert store.finish_finding_verification(
+        "frozen", "guard", work["claim_token"], {"status": "confirmed"}
+    )
+    assert store.claim_finding_review() is None
+    assert store.finding_thread_deliveries("frozen")["guard"]["review_id"] == 30
 
 
 def test_partial_publications_throttle_updates_and_final_verdict_bypasses_throttle(
@@ -371,7 +624,8 @@ def test_stale_publication_releases_without_recording_an_external_success(stores
 def test_initial_destinations_recover_only_after_the_matching_parent_finishes(stores):
     store = stores[0]
     store.execute(
-        "INSERT INTO mira_review_jobs VALUES(18,'github','acme','jobs',15,?,?,'running',0,'')",
+        "INSERT INTO mira_review_jobs(id,platform,owner,repo,pr_number,head_sha,base_sha,status,"
+        "historical,error) VALUES(18,'github','acme','jobs',15,?,?,'running',0,'')",
         ("e" * 40, "b" * 40),
     )
     for manifest_id, base in [("right", "b"), ("wrong-base", "c")]:
@@ -397,7 +651,8 @@ def test_manual_cancellation_fences_the_exact_pair_but_history_remains_claimable
     store = stores[0]
     store.enqueue_finding_verifications(*admission())
     store.execute(
-        "INSERT INTO mira_review_jobs VALUES(18,'github','acme','jobs',15,?,?,'running',0,'')",
+        "INSERT INTO mira_review_jobs(id,platform,owner,repo,pr_number,head_sha,base_sha,status,"
+        "historical,error) VALUES(18,'github','acme','jobs',15,?,?,'running',0,'')",
         ("e" * 40, "b" * 40),
     )
     claim = store.claim_finding_verification()

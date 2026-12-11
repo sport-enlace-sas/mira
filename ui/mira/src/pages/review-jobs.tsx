@@ -272,7 +272,7 @@ function JobCard({
   const title = job.pr_title || "Pull request #" + job.pr_number
   const queue = job.finding_queue
   const conclusion = queue
-    ? queue.counts.queued || queue.counts.running ? "Verifying findings" : queue.counts.inconclusive ? "Human review needed" : "Findings verified"
+    ? queue.counts.queued || queue.counts.running ? "Verifying findings" : queue.counts.inconclusive ? "Possible findings to review" : "Findings verified"
     : result ? CONCLUSION[result.conclusion] : null
 
   return (
