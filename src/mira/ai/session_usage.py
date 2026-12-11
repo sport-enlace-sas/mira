@@ -319,17 +319,17 @@ def effective_capacity(snapshots: Iterable[dict], model: str, now: float) -> dic
         key=lambda w: (100 - w["used_percent"], -(w["resets_at"] or 0)),
         default={},
     )
+    exhausted = [(checked, w["resets_at"]) for checked, w in applicable if w["used_percent"] == 100]
+    blocked_until = max(
+        (reset or checked + CACHE_SECONDS for checked, reset in exhausted), default=None
+    )
+    # A missing reset supplies a local recheck deadline only. Restoring full
+    # access requires every exhausted window to reset.
+    reset_known = all(reset is not None for _, reset in exhausted)
     return {
         "remaining_percent": limiting.get("remaining_percent"),
-        "resets_at": limiting.get("resets_at"),
-        "blocked_until": max(
-            (
-                w["resets_at"] or checked + CACHE_SECONDS
-                for checked, w in applicable
-                if w["used_percent"] == 100
-            ),
-            default=None,
-        ),
+        "resets_at": limiting.get("resets_at") if reset_known else None,
+        "blocked_until": blocked_until,
     }
 
 

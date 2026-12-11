@@ -393,6 +393,23 @@ def test_exhaustion_without_reset_retries_when_the_observation_expires():
     assert usage.effective_capacity([report], "m", 5300.0)["blocked_until"] is None
 
 
+def test_effective_reset_covers_every_exhausted_window():
+    short = {"scope": "account", "window_minutes": 300, "used_percent": 100, "resets_at": 5030.0}
+    weekly = {"scope": "account", "window_minutes": 10080, "used_percent": 100, "resets_at": None}
+    report = {"status": "ready", "checked_at": 5000.0, "windows": [short, weekly]}
+    assert usage.effective_capacity([report], "m", 5005.0) == {
+        "remaining_percent": 0,
+        "resets_at": None,
+        "blocked_until": 5300.0,
+    }
+    weekly["resets_at"] = 5080.0
+    assert usage.effective_capacity([report], "m", 5005.0) == {
+        "remaining_percent": 0,
+        "resets_at": 5080.0,
+        "blocked_until": 5080.0,
+    }
+
+
 async def test_unreadable_metadata_preserves_local_metering_and_static_duplicates_share_account(
     store,
 ):
