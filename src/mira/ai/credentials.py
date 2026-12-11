@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from mira.ai.store import AIStore, Vault
+from mira.ai.store import AIStore, CredentialNotFound, Vault
 from mira.config import LLMConfig
 from mira.exceptions import LLMError, NonRetriableLLMError
 from mira.llm.claude_cli import ClaudeCLIProvider
@@ -242,6 +242,24 @@ class ManagedClaude(ClaudeCLIProvider):
                     self.total_completion_tokens += usage.get("output_tokens", 0)
                     self.usage_available = True
                 if process.returncode or (isinstance(payload, dict) and payload.get("is_error")):
+                    from mira.ai.account_routing import account_wide_limit
+
+                    if account_wide_limit(detail):
+                        raise LLMError(
+                            "claude_usage_limit", model=self.effective_model
+                        ) from ValueError("account-wide quota")
+                    if any(
+                        marker in detail
+                        for marker in (
+                            "model is not available",
+                            "model is not supported",
+                            "model access denied",
+                            "model_not_found",
+                        )
+                    ):
+                        denied = LLMError("ai_provider_failed")
+                        denied.status = 403
+                        raise denied
                     if any(
                         s in detail
                         for s in (
@@ -379,7 +397,11 @@ class CredentialBroker:
 
     async def health(self, credential_id: str, status: str) -> None:
         async with self.store.session_lock(credential_id):
-            secret, revision = self.vault.read(credential_id)
+            try:
+                secret, revision = self.vault.read(credential_id)
+            except CredentialNotFound:
+                # An operator may have removed a saved credential as this turn finished.
+                return
             self.vault.update(
                 credential_id,
                 revision,
