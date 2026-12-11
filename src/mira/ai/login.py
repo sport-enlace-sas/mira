@@ -11,7 +11,7 @@ import time
 from contextlib import suppress
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from mira.ai.store import AIStore, Vault, new_id
 from mira.llm.codex_cli import _SAFE_ENV_KEYS, CodexCLIProvider
@@ -26,10 +26,28 @@ _ALLOWED = {
     "platform.claude.com",
     "auth.claude.com",
 }
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
+_RAW_C1 = {0xDC00 + byte: byte for byte in range(0x80, 0xA0)}
+_OAUTH_SINGLETONS = {
+    "client_id",
+    "response_type",
+    "redirect_uri",
+    "scope",
+    "state",
+    "code_challenge",
+    "code_challenge_method",
+}
+# OSC 8 puts the actual link before its visible label. BEL or ST ends the header.
+_TERMINAL_LINK = re.compile(
+    r"(?:\x1b\]|\x9d)8;[^;\x00-\x1f\x7f-\x9f]*;"
+    r"(?P<target>[^\x00-\x1f\x7f-\x9f]*)(?:\x07|\x1b\\|\x9c)"
+    r"|(?P<plain>https://[^\s<>\x00-\x1f\x7f-\x9f]+)(?=[\s<>\x00-\x1f\x7f-\x9f])"
+)
 
 
 def _login_url(candidate: str, provider: str) -> str | None:
-    candidate = candidate.rstrip(".,)")
+    if any(char.isspace() for char in candidate) or _CONTROL.search(unquote(candidate)):
+        return None
     try:
         parsed = urlsplit(candidate)
         query = parse_qs(parsed.query, keep_blank_values=True)
@@ -41,6 +59,7 @@ def _login_url(candidate: str, provider: str) -> str | None:
         or parsed.username
         or parsed.password
         or parsed.fragment
+        or any(len(query[key]) > 1 for key in _OAUTH_SINGLETONS & query.keys())
     ):
         return None
     # Claude's native authorization URL uses code=true to request manual code
@@ -50,12 +69,28 @@ def _login_url(candidate: str, provider: str) -> str | None:
         and parsed.hostname in {"claude.com", "claude.ai", "console.anthropic.com"}
         and parsed.path in {"/cai/oauth/authorize", "/oauth/authorize"}
         and query.get("code") == ["true"]
-        and set(query.get("response_type", [])) == {"code"}
+        and query.get("response_type") == ["code"]
     ):
         query.pop("code")
     if set(query) & {"code", "access_token", "refresh_token", "id_token", "token"}:
         return None
     return candidate
+
+
+def _terminal_login_url(output: str, provider: str) -> str | None:
+    latest = None
+    in_label = False
+    for match in _TERMINAL_LINK.finditer(output):
+        target = match["target"]
+        if target is not None:
+            in_label = bool(target)  # An empty target closes the hyperlink.
+        elif in_label:
+            continue
+        else:
+            target = match["plain"].rstrip(".,)")
+        if target and (link := _login_url(target, provider)):
+            latest = link
+    return latest
 
 
 class LoginManager:
@@ -175,18 +210,19 @@ class LoginManager:
                     os.close(slave)
                     slave = None
                     session["fd"] = master
-                    buffer = ""
+                    buffer = b""
                     async with asyncio.timeout(600):
                         while process.returncode is None:
                             try:
                                 chunk = os.read(master, 8192)
                             except (BlockingIOError, OSError):
                                 chunk = b""
-                            buffer = (buffer + chunk.decode(errors="replace"))[-32768:]
-                            clean = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", buffer)
-                            for url in re.findall(r"https://[^\s\x1b<>]+", clean):
-                                if public_url := _login_url(url, provider):
-                                    session["url"] = public_url
+                            buffer = (buffer + chunk)[-32768:]
+                            # A PTY may split UTF-8 across reads or send raw C1 terminal controls.
+                            text = buffer.decode(errors="surrogateescape").translate(_RAW_C1)
+                            clean = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", text)
+                            if public_url := _terminal_login_url(clean, provider):
+                                session["url"] = public_url
                             if provider == "codex-cli":
                                 match = re.search(r"\b[A-Z0-9]{4,5}-[A-Z0-9]{4,5}\b", clean)
                                 if match:
