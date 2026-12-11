@@ -17,7 +17,7 @@ from mira.ai.runtime import AIRuntime, FlowExhaustedError
 from mira.ai.store import AIStore, Vault
 from mira.config import LLMConfig
 from mira.dashboard.db import AppDatabase
-from mira.exceptions import LLMError
+from mira.exceptions import LLMError, NonRetriableLLMError
 
 
 @pytest.fixture
@@ -235,6 +235,25 @@ def test_adaptive_flow_keeps_persisted_nodes_readable_by_older_workers(store):
     payload = json.loads(stored[0])
     assert all("routing_profile" not in node for node in payload["nodes"])
     assert store.flow(flow_id)["nodes"][0]["routing_profile"] == "deep"
+
+
+async def test_adaptive_flow_does_not_send_a_policy_block_to_another_model(store, monkeypatch):
+    anchor = connection(store, "team")
+    ready_session(store, anchor, "alpha")
+    adaptive_flow(store, anchor)
+    called = []
+
+    async def infer(client, _prompt):
+        called.append(client.effective_model)
+        if client.effective_model == "sol":
+            raise NonRetriableLLMError("completion_blocked", protocol="responses")
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    with pytest.raises(FlowExhaustedError) as failure:
+        await AIRuntime(store).provider(LLMConfig()).complete([])
+    assert called == ["sol"]
+    assert failure.value.causes[0]["cause"] == "policy"
 
 
 @pytest.mark.parametrize("same_connection", [True, False])

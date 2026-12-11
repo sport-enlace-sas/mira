@@ -1173,6 +1173,15 @@ class FlowProvider:
                         break
                     except Exception as error:
                         cause, action = classify(error)
+                        if adaptive and getattr(error, "code", None) == "completion_blocked":
+                            step.update(
+                                result="failed",
+                                phase="finished",
+                                cause="policy",
+                                action="Send for human review",
+                            )
+                            run["status"] = "failed"
+                            raise FlowExhaustedError(run) from None
                         route.login_failed = cause == "auth"
                         if (
                             not route.login_failed

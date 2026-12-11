@@ -124,6 +124,8 @@ def _coverage_retry_at(result, runs: dict, *, now: float) -> float | None:
     for run in runs.values():
         if run["scenario"] not in incomplete or run["status"] != "failed":
             continue
+        if any(step.get("cause") == "policy" for step in run["steps"]):
+            continue
         eligible.extend(
             (step.get("retry_at") or now + (120 if step["cause"] == "quota" else 30))
             for step in run["steps"]

@@ -40,6 +40,7 @@ ISSUE_LABELS = {
     "connection_disabled": "Connection disabled",
     "context_incompatible": "Context limit exceeded",
     "invalid": "Invalid model response",
+    "policy": "Provider declined this request",
     "provider": "Provider error",
     "quota": "Quota unavailable",
     "reasoning_incompatible": "Reasoning level unsupported",

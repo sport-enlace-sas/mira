@@ -28,6 +28,7 @@ export const issueLabels: Record<string, string> = {
   context_incompatible: "Context limit exceeded",
   input_too_large: "Request exceeds the input limit",
   invalid: "Invalid model response",
+  policy: "Provider declined this request",
   provider: "Provider error",
   quota: "Quota unavailable",
   reasoning_incompatible: "Unsupported reasoning level",
