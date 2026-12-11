@@ -1748,27 +1748,51 @@ def finding_check_lines(
     ordered = [(label, items[0]) for label, items in buckets.items()]
     ordered += [(label, item) for label, items in buckets.items() for item in items[1:]]
     remaining = byte_budget - len("\n".join(lines).encode()) - 130
-    for index, (label, item) in enumerate(ordered):
-        line = item.markdown(label, min(remaining, 2200))
-        row = queue_rows.get(item.key)
+    # Preserve a code location for every candidate that fits before spending
+    # the remaining bytes on quotes, explanations and additional sources.
+    entries = []
+    for label, item in ordered:
+        row = queue_rows.get(item.key, {})
+        location = row.get("anchor") or {
+            "sha": manifest["head_sha"],
+            "path": item.path,
+            "line": item.line,
+        }
+        historical = location["sha"] == manifest["base_sha"] != manifest["head_sha"]
+        link = _github_source(
+            manifest["repository"],
+            location["sha"],
+            location["path"],
+            location["line"],
+            label="View base code" if historical else "View code",
+        )
+        compact = f"- **{label}** · {_public_prose(item.display_title or item.title, 160)}"
+        if row and link:
+            compact += " · " + link
+        elif item.sources:
+            compact += " · " + item.sources[0]
+        else:
+            path = f"{item.path}:{item.line}" if item.line > 0 else item.path
+            compact += f" · `{_code_span(path)}`"
+        thread_url = (row.get("thread_delivery") or {}).get("url")
+        if thread_url:
+            compact += f" · [Open review conversation]({thread_url})"
+        reason = " — " + _public_prose(item.reason, 400) if item.reason else ""
+        line = item.markdown(label, min(byte_budget, 2200))
         if row:
             if (
                 row.get("observation")
                 and not item.display_title
                 and row["queue_status"] in {"queued", "running", "inconclusive"}
             ):
-                line += "\n  **Reported risk** · " + _public_prose(row["observation"], 400)
+                reason = "\n  **Reported risk** · " + _public_prose(row["observation"], 400)
+                line += reason
             if thread_url := (row.get("thread_delivery") or {}).get("url"):
                 line += f" · [Open review conversation]({thread_url})"
-            location = row.get("anchor") or {
-                "sha": manifest["head_sha"],
-                "path": item.path,
-                "line": item.line,
-            }
             anchor = _github_source(
                 manifest["repository"], location["sha"], location["path"], location["line"]
             )
-            if location["sha"] == manifest["base_sha"] and location["sha"] != manifest["head_sha"]:
+            if historical:
                 line += " · Historical base location " + anchor
             elif anchor and anchor not in line:
                 line += " · " + anchor
@@ -1791,7 +1815,8 @@ def finding_check_lines(
                     else row.get("question")
                     or f"What evidence settles the finding “{item.title}” at this location?"
                 )
-                line += "\n  **Question for review** · " + _public_prose(question, 400)
+                reason = "\n  **Question for review** · " + _public_prose(question, 400)
+                line += reason
             if not item.display_title:
                 for ref in row.get("highlights") or []:
                     if (
@@ -1814,14 +1839,28 @@ def finding_check_lines(
                             "      " + text for text in snippet[:350].splitlines()
                         )
                         break
-        size = len(line.encode()) + 1
+        concise = compact + reason
+        if len(line.encode()) <= len(concise.encode()):
+            concise = line
+        if len(concise.encode()) <= len(compact.encode()):
+            compact = concise
+        size = len(compact.encode()) + 1
         if size > remaining:
-            lines.append(
-                f"{len(ordered) - index} additional decisions are in the coverage manifest."
-            )
             break
-        lines.append(line)
         remaining -= size
+        entries.append((compact, concise, line))
+
+    selected = [compact for compact, _, _ in entries]
+    for tier in (1, 2):  # A reason for each candidate before extended evidence.
+        for index, options in enumerate(entries):
+            upgrade = options[tier]
+            extra = len(upgrade.encode()) - len(selected[index].encode())
+            if extra <= remaining:
+                selected[index] = upgrade
+                remaining -= extra
+    lines.extend(selected)
+    if omitted := len(ordered) - len(entries):
+        lines.append(f"{omitted} additional decisions are in the coverage manifest.")
     return lines
 
 
