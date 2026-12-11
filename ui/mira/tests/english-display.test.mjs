@@ -117,6 +117,21 @@ test("run traces identify alternate accounts with the saved session's short refe
   assert.ok(alternate.includes("f4e57d2c"))
   assert.ok(alternate.includes("Alternate account for this model"))
   assert.ok(!alternate.includes("f4e57d2c-example"))
+  for (const [detail, explanation] of [
+    ["previous_account_unavailable", "Previous account unavailable"],
+    ["preferred_account_unavailable", "Preferred account unavailable"],
+    ["preferred_account_quota", "Preferred account on cooldown"],
+    ["preferred_account_busy", "Preferred account busy"],
+    ["model_access", "Model access took priority"],
+    ["available_capacity", "Available capacity"],
+  ]) {
+    const html = render({ credential_id: "f4e57d2c-example", selection_reason: "alternate_account", selection_detail: detail })
+    assert.ok(html.includes(explanation), detail)
+    assert.ok(!html.includes(detail))
+  }
+  const preferred = render({ credential_id: "f4e57d2c-example", selection_reason: "configured", selection_detail: "preferred_account" })
+  assert.ok(preferred.includes("Configured account"))
+  assert.ok(!preferred.includes("Alternate account"))
   const pinned = render({ credential_id: "89b3d18b-example", selection_reason: "pinned_credential" })
   assert.ok(pinned.includes("Pinned session"))
   assert.ok(!pinned.includes("Alternate account"))

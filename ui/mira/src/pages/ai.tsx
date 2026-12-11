@@ -61,7 +61,16 @@ const selectionLabels = {
   configured: "Configured account",
   alternate_account: "Alternate account for this model",
   pinned_credential: "Pinned session",
+  account_unavailable: "No eligible account",
 }
+const selectionDetails = new Map([
+  ["previous_account_unavailable", "Previous account unavailable"],
+  ["preferred_account_unavailable", "Preferred account unavailable"],
+  ["preferred_account_quota", "Preferred account on cooldown"],
+  ["preferred_account_busy", "Preferred account busy"],
+  ["model_access", "Model access took priority"],
+  ["available_capacity", "Available capacity"],
+])
 const phaseNames: Record<string, string> = {
   waiting_for_session: "Waiting for the account to become available",
   requesting: "Provider is processing the request",
@@ -134,7 +143,12 @@ export function RunTrace({ run }: { run: Run }) {
                 {step.credential_id && (
                   <p className="flex flex-wrap items-baseline gap-x-2 text-xs text-muted-foreground">
                     <span>Session <code className="font-mono">{sessionReference(step.credential_id)}</code></span>
-                    {step.selection_reason && <span>{selectionLabels[step.selection_reason]}</span>}
+                    {step.selection_reason && (
+                      <span>
+                        {[selectionLabels[step.selection_reason], selectionDetails.get(step.selection_detail ?? "")]
+                          .filter(Boolean).join(" · ")}
+                      </span>
+                    )}
                   </p>
                 )}
                 {step.cause && (

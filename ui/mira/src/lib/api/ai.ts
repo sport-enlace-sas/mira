@@ -60,7 +60,8 @@ export type Flow = {
 }
 export type Step = {
   credential_id?: string
-  selection_reason?: "configured" | "alternate_account" | "pinned_credential"
+  selection_reason?: "configured" | "alternate_account" | "pinned_credential" | "account_unavailable"
+  selection_detail?: string
   connection_name?: string
   node_id: string
   node_name: string
