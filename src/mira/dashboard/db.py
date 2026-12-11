@@ -2157,15 +2157,18 @@ class AppDatabase:
         self._pg_commit()
         return count
 
-    def defer_busy_review_job(self, job_id: int, *, to_history: bool = False) -> None:
-        """A pre-inference handoff consumes no attempt. Keep its UUID trace for timing."""
+    def defer_busy_review_job(
+        self, job_id: int, *, to_history: bool = False, preserve_attempt: bool = False
+    ) -> None:
+        """Return work to the queue. Only a claim that ran batches keeps its attempt."""
         now = time.time()
         self._exec(
             "UPDATE mira_review_jobs SET status='pending', error=?, "
-            "attempts=CASE WHEN attempts>0 THEN attempts-1 ELSE 0 END, next_attempt_at=?, updated_at=? "
-            "WHERE id=? AND status='running'",
+            "attempts=CASE WHEN ? OR attempts=0 THEN attempts ELSE attempts-1 END, "
+            "next_attempt_at=?, updated_at=? WHERE id=? AND status='running'",
             (
                 "history_handoff" if to_history else "review already running",
+                preserve_attempt,
                 now if to_history else now + 15,
                 now,
                 job_id,

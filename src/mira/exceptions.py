@@ -29,6 +29,10 @@ class ReviewSnapshotChanged(MiraError):
     """The queued PR changed while its diff was being fetched."""
 
 
+class ReviewBatchHandoff(MiraError):
+    """The review drained its active batches and can resume on a history worker."""
+
+
 class LLMError(MiraError):
     """Error communicating with an LLM provider.
 

@@ -12,6 +12,7 @@ import json as _json
 import logging
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 
@@ -613,7 +614,7 @@ async def security_review_pass(
     sem = asyncio.Semaphore(batch_limit(sec_llm, load_config().review.max_concurrent_chunks))
 
     async def _bounded(batch: list) -> _SecurityScanOutcome:
-        async with sem:
+        async with sem, checkpoints.batch() if checkpoints else nullcontext():
             key = checkpoints.key("security", batch) if checkpoints else ""
             saved = checkpoints.comments(key) if checkpoints else None
             outcome = (

@@ -7,9 +7,12 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import Any
 
+from mira.exceptions import ReviewBatchHandoff
 from mira.llm.utils import OUTPUT_LANGUAGE
 from mira.models import FileDiff, PRInfo, ReviewComment, Severity
 
@@ -27,7 +30,16 @@ def checkpoint_prefix(
 
 class BatchCheckpoints:
     def __init__(
-        self, store: Any, prefix: str, policy: str, model: str, flows: dict, previous: dict
+        self,
+        store: Any,
+        prefix: str,
+        policy: str,
+        model: str,
+        flows: dict,
+        previous: dict,
+        *,
+        handoff_requested: Callable[[], bool] | None = None,
+        continuation: tuple[int, int] | None = None,
     ) -> None:
         self.store = store
         self.prefix = prefix
@@ -36,6 +48,42 @@ class BatchCheckpoints:
         self.flows = flows if isinstance(flows, dict) else {}
         self.previous = previous
         self.passes: list[dict] = []
+        self._handoff_requested = handoff_requested
+        self._continuation = continuation
+        self._active = 0
+        self._idle = asyncio.Event()
+        self._idle.set()
+        self._save_failed = False
+
+    @asynccontextmanager
+    async def batch(self):
+        if self._should_yield():
+            await self._idle.wait()
+            # An active batch may have failed to persist its receipt. In that
+            # case finish on this worker so its in-memory result is retained.
+            if self._should_yield():
+                raise ReviewBatchHandoff("Historical review drained its active batches")
+        self._active += 1
+        self._idle.clear()
+        try:
+            yield
+        finally:
+            self._active -= 1
+            if not self._active:
+                self._idle.set()
+
+    def _should_yield(self) -> bool:
+        return bool(not self._save_failed and self._handoff_requested and self._handoff_requested())
+
+    def continuation_key(self, key: str, *, context: list | None = None) -> str:
+        """A receipt for the same audit only, independent of live PR discussion."""
+        if self._continuation is None:
+            return key
+        digest = hashlib.sha256(
+            json.dumps([key, self._continuation, context], sort_keys=True).encode()
+        ).hexdigest()
+        stage = key.rsplit(":", 2)[1]
+        return f"{self.prefix}{stage}:{digest}"
 
     def key(self, stage: str, files: list[FileDiff]) -> str:
         # Prefix already includes arm, PR and both SHAs. Include exact hunk
@@ -64,6 +112,7 @@ class BatchCheckpoints:
         try:
             await asyncio.to_thread(self.store.save_review_checkpoint, key, payload)
         except Exception:
+            self._save_failed = True
             logger.warning("Could not save a successful review checkpoint", exc_info=True)
 
     def transfer_key(

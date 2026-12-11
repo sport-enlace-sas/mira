@@ -59,6 +59,7 @@ from mira.core.threads import resolve_verified_threads, short_thread_description
 from mira.exceptions import (
     MiraError,
     ResponseParseError,
+    ReviewBatchHandoff,
     ReviewSnapshotChanged,
     StructuredOutputError,
 )
@@ -755,6 +756,7 @@ class ReviewEngine:
         trace: ReviewTrace | None = None,
         snapshot_guard: Callable[[], Awaitable[bool]] | None = None,
         resume_checkpoints: bool = False,
+        handoff_requested: Callable[[], bool] | None = None,
         reuse_previous_heads: bool = True,
         installation_id: int | None = None,
         historical_delivery_guard: Callable[[], bool] | None = None,
@@ -770,6 +772,7 @@ class ReviewEngine:
         self.trace = trace
         self._snapshot_guard = snapshot_guard
         self._resume_checkpoints = resume_checkpoints
+        self._handoff_requested = handoff_requested
         self._reuse_previous_heads = reuse_previous_heads
         self._installation_id = installation_id
         self._historical_delivery_allowed = historical_delivery_guard or (lambda: False)
@@ -903,6 +906,11 @@ class ReviewEngine:
             logger.warning("Failed to finalize walkthrough placeholder: %s", exc)
 
     _CHECK_CONCLUSIONS: dict[str, tuple[CheckConclusion, str, str]] = {
+        "historical_handoff": (
+            "neutral",
+            "Review Queued for History",
+            "Completed batches are saved. Mira will resume this commit in the historical queue.",
+        ),
         "success": (
             "success",
             "Code Review Complete",
@@ -1313,6 +1321,19 @@ class ReviewEngine:
                 and not (result.coverage_manifest or {}).get("id")
             ):
                 raise RuntimeError("The exact review finished without a durable coverage manifest")
+        except ReviewBatchHandoff:
+            await self.cancel_background_tasks()
+            if self._progress_comment:
+                comment_id, marker = self._progress_comment
+                await self._finalize_placeholder(
+                    pr_info,
+                    comment_id,
+                    marker,
+                    "This commit moved to the historical queue. Mira will resume from its saved batches.",
+                )
+            if run_id is not None:
+                await self._finish_check(pr_info, run_id, "historical_handoff", None)
+            raise
         except (asyncio.CancelledError, ReviewSnapshotChanged):
             if self.trace and self._progress_comment:
                 # The review tracker still owns the PR while this attempt closes
@@ -3336,6 +3357,7 @@ class ReviewEngine:
         batch_keys: dict[int, str] = {}
         reused: set[int] = set()
         origins: dict[int, dict] = {}
+        resumed_batches: set[int] = set()
         model_sources: dict[int, dict] = {}
         if snapshot is not None and not self.dry_run and self.trace:
             try:
@@ -3355,9 +3377,9 @@ class ReviewEngine:
                 policy = snapshot.policy_digest
                 if v4:
                     policy = f"{snapshot.policy_source}:{policy}"
-                    if not self._reuse_previous_heads:
-                        # A requested fresh audit still owns its completed work after a restart.
-                        policy += f":manual-job:{self.trace.job_id}:{self.audit_generation}"
+                if (v4 or self._handoff_requested is not None) and not self._reuse_previous_heads:
+                    # A requested fresh audit still owns its completed work after a restart.
+                    policy += f":manual-job:{self.trace.job_id}:{self.audit_generation}"
                 cache = BatchCheckpoints(
                     checkpoint_store,
                     prefix,
@@ -3365,9 +3387,22 @@ class ReviewEngine:
                     self.config.llm.model,
                     getattr(self.llm, "snapshot", {}),
                     checkpoints,
+                    handoff_requested=self._handoff_requested,
+                    continuation=(self.trace.job_id, self.audit_generation)
+                    if self._handoff_requested is not None
+                    else None,
                 )
             except Exception:
                 logger.debug("Review checkpoints unavailable", exc_info=True)
+
+        resume_context = (
+            sorted(
+                (asdict(ref) for ref in related_contexts),
+                key=lambda ref: (ref["repository"], ref["sha"], ref["path"], ref.get("line") or 0),
+            )
+            if self._handoff_requested is not None
+            else []
+        )
 
         async def _review_chunk(
             idx: int,
@@ -3376,7 +3411,7 @@ class ReviewEngine:
             raw_response = ""
             hops: int | None = None
             admitted = time.monotonic()
-            async with semaphore:
+            async with semaphore, cache.batch() if cache else contextlib.nullcontext():
                 admission_ms[idx] = round((time.monotonic() - admitted) * 1000)
                 logger.info(
                     "Reviewing chunk %d/%d (%d files)",
@@ -3387,8 +3422,14 @@ class ReviewEngine:
                 try:
                     if cache:
                         key = batch_keys[idx] = cache.key("review", chunk.files)
-                        previous = cache.previous.get(key, {})
-                        saved = None if v4 else cache.comments(key)
+                        resume_key = cache.continuation_key(
+                            key, context=[snapshot.merge_base, *resume_context]
+                        )
+                        previous = cache.previous.get(resume_key, {})
+                        saved = cache.comments(resume_key) if resume_key != key or not v4 else None
+                        if saved is None and not v4:
+                            previous = cache.previous.get(key, {})
+                            saved = cache.comments(key)
                         if saved is not None:
                             try:
                                 outcome = _ChunkOutcome(
@@ -3405,8 +3446,21 @@ class ReviewEngine:
                                 logger.warning("Invalid review checkpoint, reviewing again")
                             else:
                                 reused.add(idx)
+                                batch_keys[idx] = previous.get("checkpoint_key", key)
+                                if resume_key != key and resume_key in cache.previous:
+                                    resumed_batches.add(idx)
                                 if previous.get("source_sha"):
                                     origins[idx] = previous
+                                if v4 and cache.has_original_model(previous):
+                                    model_sources[idx] = {
+                                        field: previous[field]
+                                        for field in (
+                                            "source_run_id",
+                                            "source_provider",
+                                            "source_model",
+                                            "source_node_id",
+                                        )
+                                    }
                                 return outcome
                     chunk_valid_paths = {f.path for f in chunk.files}
                     chunk_history = {
@@ -3596,6 +3650,10 @@ class ReviewEngine:
                                         )
                                     }
                                 await cache.save(batch_keys[idx], shared)
+                                if resume_key != key:
+                                    await cache.save(
+                                        resume_key, {**shared, "checkpoint_key": batch_keys[idx]}
+                                    )
                                 return restored
                     if use_agentic:
                         from mira.llm.agentic_tools import AgenticToolExecutor
@@ -3756,6 +3814,10 @@ class ReviewEngine:
                             if cross_head and (not v4 or origin):
                                 transfer_payload = evidence
                         await cache.save(batch_keys[idx], payload)
+                        if resume_key != key:
+                            await cache.save(
+                                resume_key, {**payload, "checkpoint_key": batch_keys[idx]}
+                            )
                         if transfer_payload:
                             await cache.save(transfer, transfer_payload)
                     return _ChunkOutcome(
@@ -3836,6 +3898,7 @@ class ReviewEngine:
                         "context_estimates": context_sizes.get(idx, {}),
                         "admission_wait_ms": admission_ms.get(idx, 0),
                         "reused": idx in reused,
+                        **({"resumed": True} if idx in resumed_batches else {}),
                         **model_sources.get(idx, {}),
                         **(
                             {
@@ -4034,24 +4097,25 @@ class ReviewEngine:
         async def run_dependencies() -> PassResult:
             if not manifest_files:
                 return PassResult()
-            key = cache.key("dependencies", manifest_files) if cache else ""
-            saved = cache.comments(key) if cache else None
-            outcome = (
-                PassResult(saved)
-                if saved is not None
-                else await dependency_review_pass(
-                    self.llm,
-                    manifest_files,
-                    existing_packages,
-                    pr_title,
-                    indexing_llm=self.indexing_llm,
+            async with cache.batch() if cache else contextlib.nullcontext():
+                key = cache.key("dependencies", manifest_files) if cache else ""
+                saved = cache.comments(key) if cache else None
+                outcome = (
+                    PassResult(saved)
+                    if saved is not None
+                    else await dependency_review_pass(
+                        self.llm,
+                        manifest_files,
+                        existing_packages,
+                        pr_title,
+                        indexing_llm=self.indexing_llm,
+                    )
                 )
-            )
-            if cache:
-                await cache.record_pass(
-                    key, outcome, failed=bool(outcome.failures), reused=saved is not None
-                )
-            return outcome
+                if cache:
+                    await cache.record_pass(
+                        key, outcome, failed=bool(outcome.failures), reused=saved is not None
+                    )
+                return outcome
 
         dependency_task = _asyncio.create_task(run_dependencies())
 

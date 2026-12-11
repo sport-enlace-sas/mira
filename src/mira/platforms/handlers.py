@@ -20,7 +20,7 @@ from mira.config import load_config
 from mira.core.engine import ReviewEngine
 from mira.core.review_status import tracker as review_tracker
 from mira.dashboard.models_config import llm_config_for
-from mira.exceptions import ReviewSnapshotChanged
+from mira.exceptions import ReviewBatchHandoff, ReviewSnapshotChanged
 from mira.index.store import IndexStore
 from mira.llm import create_llm
 from mira.llm.prompts.review import build_conversation_prompt
@@ -120,6 +120,7 @@ async def run_pr_review(
     snapshot_guard: Callable[[], Awaitable[bool]] | None = None,
     force_full_review: bool = False,
     resume_checkpoints: bool = False,
+    handoff_requested: Callable[[], bool] | None = None,
     installation_id: int | None = None,
     historical_delivery_guard: Callable[[], bool] | None = None,
     private_delivery_guard: Callable[[], bool] | None = None,
@@ -184,6 +185,7 @@ async def run_pr_review(
         trace=trace,
         snapshot_guard=snapshot_guard,
         resume_checkpoints=resume_checkpoints,
+        handoff_requested=handoff_requested,
         reuse_previous_heads=not (force_full_review or (strategy == "v4" and audit_generation)),
         installation_id=installation_id,
         historical_delivery_guard=historical_delivery_guard,
@@ -224,7 +226,7 @@ async def run_pr_review(
 
             raise NonRetriableLLMError("review_chunks_failed")
         review_tracker.complete(track_id, number)
-    except (asyncio.CancelledError, ReviewSnapshotChanged):
+    except (asyncio.CancelledError, ReviewBatchHandoff, ReviewSnapshotChanged):
         await engine.cancel_background_tasks()
         review_tracker.cancel(track_id, number)
         raise
