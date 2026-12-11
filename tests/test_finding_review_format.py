@@ -67,11 +67,14 @@ def test_saved_draft_retains_exact_patch_and_prompt_without_changing_historical_
 
 
 def test_native_confirmed_body_places_verified_reason_evidence_prompt_and_real_reject_command():
-    rendered = body(allow_suggestion=True)
+    caller = {**LOCAL, "path": "src/checkout.py", "line": 71}
+    rendered = body(verdict={**VERIFIED, "sources": [LOCAL, caller]}, allow_suggestion=True)
     assert rendered.startswith("**Bug**  \n⚠️ Warning\n\n**Preserve the order total**")
     assert "Confirmed finding" in rendered and "Rounding removes the final cent." in rendered
     assert "Original draft rationale" not in rendered
-    assert "<summary>Audit evidence</summary>" in rendered and "#L7" in rendered
+    visible, audit = rendered.split("<summary>Audit evidence</summary>", 1)
+    assert "**Code inspected**" in visible and "#L7)" in visible and "return rounded" in visible
+    assert "src/checkout.py#L71" in audit
     assert "```suggestion\n    return total\n```" in rendered
     assert "<summary>Prompt for AI Agents</summary>" in rendered and DRAFT.agent_prompt in rendered
     assert rendered.endswith(

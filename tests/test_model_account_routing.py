@@ -546,3 +546,29 @@ async def test_routing_uses_the_same_effective_effort_as_inference(
     await report.complete([])
     assert used == [expected]
     assert store.runs()[0]["steps"][0]["configured_effort"] == "high"
+
+
+async def test_managed_codex_keeps_other_account_available_when_original_connection_is_disabled(
+    store, monkeypatch
+):
+    anchor = connection(store, "Original")
+    ready_session(store, anchor, "alpha")
+    standby = connection(store, "Standby")
+    ready_session(store, standby, "beta")
+    model_flow(store, anchor)
+    disabled = ConnectionInput(
+        name="Original", provider="codex-cli", enabled=False, base_url="https://api.openai.com/v1"
+    )
+    store.save_connection(disabled.model_dump(), 1, connection_id=anchor)
+    calls = []
+
+    async def infer(client, _prompt):
+        calls.append((client.secret["auth"]["tokens"]["account_id"], client.effective_model))
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    runtime = AIRuntime(store, codex_parallel_requests=2)
+    assert runtime.review_capacity() == 1
+    assert runtime.finding_verification_capacity() == 2
+    assert await runtime.provider(LLMConfig()).complete([]) == '{"ok":true}'
+    assert calls == [("beta", "astra")]

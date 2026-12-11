@@ -19,6 +19,8 @@ from mira.models import PRInfo, ReviewComment, Severity
 logger = logging.getLogger(__name__)
 
 _LEASE_SECONDS = 150
+_MAX_VERIFICATION_LANES = 4
+_CAPACITY_REFRESH_SECONDS = 10
 
 
 def safe_finding_literal(value: object, limit: int = 4096) -> str | None:
@@ -293,6 +295,14 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
         await asyncio.gather(task, renew, return_exceptions=True)
 
 
+def _finding_scenario(severity: Severity, source_pass: str) -> str:
+    return (
+        "fix_verification"
+        if severity == Severity.BLOCKER or source_pass == "security"
+        else "self_critique"
+    )
+
+
 async def _consume_finding(store, app_auth, claim):
     from mira.ai.runtime import FlowProvider, current
     from mira.core.report_delivery import ReportMeter
@@ -318,7 +328,9 @@ async def _consume_finding(store, app_auth, claim):
             scope["missing_consumer_evidence"] = True
             scope["related"] = [r for r in related if r["repository"] in allowed]
         config = load_config()
-        llm = create_llm(llm_config_for("self_critique", config.llm))
+        finding = finding_from_record(claim["candidate"])
+        scenario = _finding_scenario(finding.severity, finding.source_pass)
+        llm = create_llm(llm_config_for(scenario, config.llm))
         indexing = (
             llm
             if isinstance(llm, FlowProvider)
@@ -330,7 +342,8 @@ async def _consume_finding(store, app_auth, claim):
                 live_trial=context.get("trial_arm"),
                 review_strategy=context.get("review_version") or context.get("trial_arm"),
                 adaptive_audit=True,
-                background=True,
+                background=not claim.get("foreground"),
+                is_historical=lambda: not store.finding_group_is_current(claim["manifest_id"]),
                 audit_trace=meter,
                 pr_key=f"{pr.owner}/{pr.repo}#{pr.number}",
             )
@@ -339,7 +352,7 @@ async def _consume_finding(store, app_auth, claim):
         result = await verify_saved_finding(
             provider,
             pr,
-            finding_from_record(claim["candidate"]),
+            finding,
             llm=llm,
             indexing_llm=indexing,
             scope=scope,
@@ -362,23 +375,68 @@ async def _consume_finding(store, app_auth, claim):
 
 
 async def supervise_finding_verification(store, app_auth):
+    from mira.ai.runtime import current
+
+    capacity_gate = asyncio.Lock()
+    capacity_checked = -_CAPACITY_REFRESH_SECONDS
+    lane_count = load_config().review.codex_parallel_requests
+
+    def capacity() -> int:
+        runtime = current()
+        if runtime is None or not runtime.managed():
+            return load_config().review.codex_parallel_requests
+        return min(_MAX_VERIFICATION_LANES, runtime.finding_verification_capacity())
+
+    async def available_lanes() -> int:
+        nonlocal capacity_checked, lane_count
+        async with capacity_gate:
+            if time.monotonic() - capacity_checked >= _CAPACITY_REFRESH_SECONDS:
+                lane_count = await asyncio.to_thread(capacity)
+                capacity_checked = time.monotonic()
+            return lane_count
+
     async def lane(slot):
+        turns = 0
         while True:
             try:
                 # Database session locks bound verification concurrency across replicas.
                 async with store.session_lock(f"finding-verification-lane-{slot}"):
                     while True:
-                        claim = await asyncio.to_thread(
-                            store.claim_finding_verification, lease_seconds=_LEASE_SECONDS
-                        )
+                        if slot >= await available_lanes():
+                            await asyncio.sleep(3)
+                            continue
+                        # Additional lanes serve the currently published versions. One
+                        # lane gives history a turn and borrows idle time for its backlog.
+                        claim = None
+                        if slot == 0 and (turns + 1) % 5 == 0:
+                            claim = await asyncio.to_thread(
+                                store.claim_finding_verification,
+                                lease_seconds=_LEASE_SECONDS,
+                                lane="history",
+                            )
+                        if claim is None:
+                            claim = await asyncio.to_thread(
+                                store.claim_finding_verification,
+                                lease_seconds=_LEASE_SECONDS,
+                                lane="current",
+                            )
+                            if claim:
+                                claim["foreground"] = True
+                        if claim is None and slot == 0:
+                            claim = await asyncio.to_thread(
+                                store.claim_finding_verification,
+                                lease_seconds=_LEASE_SECONDS,
+                                lane="history",
+                            )
                         if claim is None:
                             await asyncio.sleep(3)
                         else:
+                            turns += 1
                             await _consume_finding(store, app_auth, claim)
             except Exception as exc:
                 logger.warning("Finding verification worker will resume (%s)", type(exc).__name__)
                 await asyncio.sleep(5)
 
     async with asyncio.TaskGroup() as workers:
-        for slot in range(load_config().review.codex_parallel_requests):
+        for slot in range(_MAX_VERIFICATION_LANES):
             workers.create_task(lane(slot))

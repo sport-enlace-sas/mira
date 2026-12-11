@@ -350,3 +350,21 @@ def test_recovery_uses_only_checkpoints_named_by_the_v4_manifest():
         "Security finding",
     ]
     assert checkpoint_comments({"review_version": "v4"}, prefix, checkpoints) == []
+
+
+@pytest.mark.parametrize(
+    ("severity", "source", "expected"),
+    [
+        (Severity.WARNING, "main", "self_critique"),
+        (Severity.BLOCKER, "main", "fix_verification"),
+        (Severity.WARNING, "security", "fix_verification"),
+    ],
+)
+def test_finding_scenario_uses_the_stronger_flow_for_blockers_and_security(
+    severity,
+    source,
+    expected,
+):
+    from mira.core.finding_work import _finding_scenario
+
+    assert _finding_scenario(severity, source) == expected

@@ -29,7 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from mira.ai.audit import ReviewTrace
 from mira.config import MiraConfig, ReviewConfig, load_config
 from mira.core.live_trial import Assignment, assigned_job, configured_trial, start_trial
-from mira.exceptions import ReviewBatchHandoff, ReviewSnapshotChanged
+from mira.exceptions import ReviewBatchHandoff, ReviewCoverageRetry, ReviewSnapshotChanged
 from mira.models import PRInfo
 from mira.platforms.github.auth import GitHubAppAuth
 from mira.platforms.github.webhook import (
@@ -512,6 +512,15 @@ async def _consume_review_jobs(
         except asyncio.CancelledError:
             outcome = "cancelled"
             raise
+        except ReviewCoverageRetry as exc:
+            retry = job.attempts < 3
+            outcome = "retrying_coverage" if retry else "failed"
+            _app_db.finish_review_job(
+                job.id,
+                error="coverage_retry_pending" if retry else "coverage_incomplete",
+                retry=retry,
+                retry_at=exc.retry_at,
+            )
         except NonRetriableLLMError as exc:
             _app_db.finish_review_job(job.id, error=f"{exc.code}: {exc.safe_message}")
             logger.warning("Review job %s failed without retry: %s", job.id, exc.safe_message)

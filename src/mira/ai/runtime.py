@@ -199,11 +199,21 @@ class AIRuntime:
 
     def review_capacity(self) -> int:
         """Count distinct available accounts in the assigned review flow."""
-        review_id = self.store.assignments().get("review")
-        if not review_id:
-            return 0
-        flow = self.store.flow(review_id)
-        return len(self.account_capacities([FlowNode.model_validate(n) for n in flow["nodes"]]))
+        return len(self._scenario_capacities("review"))
+
+    def finding_verification_capacity(self) -> int:
+        # Account capacities are deduplicated across both flows. Claude API
+        # routes may only select accounts explicitly present in their own flow.
+        accounts = self._scenario_capacities("self_critique")
+        accounts.update(self._scenario_capacities("fix_verification"))
+        return sum(accounts.values())
+
+    def _scenario_capacities(self, scenario: str) -> dict[str, int]:
+        flow_id = self.store.assignments().get(scenario)
+        if not flow_id:
+            return {}
+        flow = self.store.flow(flow_id)
+        return self.account_capacities([FlowNode.model_validate(n) for n in flow["nodes"]])
 
     def account_capacities(self, nodes: list[FlowNode]) -> dict[str, int]:
         connections = {node.connection_id for node in nodes}
@@ -212,7 +222,7 @@ class AIRuntime:
             connection = self.store.connection(node.connection_id)
             for route in self.account_router.candidates(node, connection, connections):
                 if (
-                    connection["enabled"]
+                    route.connection["enabled"]
                     and route.credential.get("status") == "ready"
                     and not route.credential.get("paused")
                     and route.reason != "account_unavailable"
@@ -994,6 +1004,7 @@ class FlowProvider:
                                     "reset_at": reset_at,
                                     "cause": "quota",
                                 }
+                                step.update(retry_at=signal["until"], reset_at=reset_at)
                                 self.runtime.account_router.record_quota(
                                     route, node.model, signal, account_wide=account_wide
                                 )

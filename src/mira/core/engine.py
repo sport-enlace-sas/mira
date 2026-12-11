@@ -2157,8 +2157,16 @@ class ReviewEngine:
                 "review_verified" if self.trial_arm == "v4" else "trial_verified"
             )
         )
+        recovered_coverage = bool(
+            self._version_delivery_guarded
+            and self.trace
+            and self.trace.attempt > 1
+            and result.coverage_manifest
+            and result.coverage_manifest.get("complete")
+            and not (result.failed_chunks or result.security_failures or result.dependency_failures)
+        )
         replace_finding_report = bool(
-            result.verification_candidates
+            (result.verification_candidates or recovered_coverage)
             and current_sha_already_recorded
             and placeholder_id
             and (self._can_publish() or self._historical_delivery_allowed())

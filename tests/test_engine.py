@@ -4322,6 +4322,7 @@ def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
         publish_guard=None,
         handoff_requested=None,
         description="",
+        attempt=1,
     ):
         pr = replace(
             mock_provider.get_pr_info.return_value,
@@ -4338,7 +4339,7 @@ def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
             merge_base * 40,
             route_files=(),
         )
-        trace = ReviewTrace(SimpleNamespace(store=store, submit=MagicMock()), job, 1, 1)
+        trace = ReviewTrace(SimpleNamespace(store=store, submit=MagicMock()), job, attempt, 1)
         mock_llm.shared.update(audit_trace=trace, generation=generation)
         engine = ReviewEngine(
             config,
@@ -5017,3 +5018,39 @@ async def test_ordinary_retry_still_reuses_the_generic_security_checkpoint(
     second, _ = await v4_review_job("a", 863, retry=True, handoff_requested=lambda: False)
     security.assert_awaited_once()
     assert second["pass_batches"][0]["reused"]
+
+
+@pytest.mark.asyncio
+async def test_complete_retry_updates_the_exact_original_report_even_without_candidates(
+    v4_review_job,
+    mock_provider,
+    mock_llm,
+    monkeypatch,
+):
+    monkeypatch.setenv("MIRA_PUBLIC_ORIGIN", "https://mira.example.test")
+    patch = _V4_PATCH.replace("src/labels", "src/payments")
+    current_report = ""
+
+    async def update(pr, comment_id, markdown):
+        nonlocal current_report
+        assert comment_id == 1864
+        current_report = markdown
+
+    async def edit(pr, comment_id, rewrite, **kwargs):
+        nonlocal current_report
+        assert comment_id == 1864
+        current_report = rewrite(current_report)
+        return current_report is not None
+
+    mock_provider.update_comment.side_effect = update
+    mock_provider.edit_audit_comment.side_effect = edit
+    mock_llm.shared["timeout_flow"] = "payments"
+    first, _ = await v4_review_job(
+        "a", 864, patch=patch, expected_failed_paths=["src/payments/formatter.ts"]
+    )
+    assert not first["complete"] and first["id"] in current_report
+    mock_llm.shared.pop("timeout_flow")
+    second, _ = await v4_review_job("a", 864, patch=patch, retry=True, attempt=2)
+    assert second["complete"] and first["id"] != second["id"]
+    assert second["id"] in current_report and first["id"] not in current_report
+    mock_provider.post_comment.assert_not_awaited()

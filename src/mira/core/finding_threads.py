@@ -109,6 +109,7 @@ def _anchor(pr, candidate, verdict):
 def _audit_evidence(pr, candidate, verdict, restricted):
     evidence = []
     seen = set()
+    primary = ""
     for ref in _refs(verdict, "highlights"):
         link = _local_source(pr, ref)
         snippet = safe_finding_literal(ref.get("quote"), 960)
@@ -121,9 +122,13 @@ def _audit_evidence(pr, candidate, verdict, restricted):
         ):
             continue
         fence = "`" * max(3, 1 + max(map(len, re.findall(r"`+", snippet)), default=0))
-        evidence.append(f"{link}\n\n{fence}\n{snippet}\n{fence}")
+        passage = f"{link}\n\n{fence}\n{snippet}\n{fence}"
+        if not primary and ref["sha"] == pr.head_sha and ref["path"] == candidate.path:
+            primary = f"**Code inspected**\n\n{passage}"
+        else:
+            evidence.append(passage)
         seen.add(link)
-        if len(evidence) == 3:
+        if len(seen) == 3:
             break
     refs = list(_refs(verdict, "sources", "historical_sources"))
     if not restricted and verdict.get("anchor_side", "RIGHT") == "RIGHT":
@@ -135,8 +140,11 @@ def _audit_evidence(pr, candidate, verdict, restricted):
             seen.add(link)
         if len(evidence) == 8:
             break
+    if primary and not evidence:
+        return primary
     contents = "\n\n".join(evidence) or "The verifier recorded no shareable source location."
-    return f"<details>\n<summary>Audit evidence</summary>\n\n{contents}\n\n</details>"
+    details = f"<details>\n<summary>Audit evidence</summary>\n\n{contents}\n\n</details>"
+    return f"{primary}\n\n{details}" if primary else details
 
 
 def _verified_suggestion(pr, candidate, verdict):

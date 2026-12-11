@@ -81,6 +81,8 @@ const CANCELLATION_REASON: Record<string, string> = {
   pr_reopen_requested: "Waiting for the previous attempt to finish canceling",
   "worker restarted": "Job recovered after worker restart",
   "review already running": "Another audit of this PR was already running",
+  coverage_retry_pending: "Incomplete coverage will resume when an AI account is available",
+  coverage_incomplete: "Coverage is incomplete after the scheduled retries",
   history_handoff: "This revision will resume in the historical queue",
 }
 
@@ -111,7 +113,8 @@ function matchesStatus(job: ReviewJobModel, status: Filter) {
 }
 
 function jobNote(job: ReviewJobModel, now: number) {
-  if (job.status === "failed") return null
+  if (job.status === "failed") return job.error === "coverage_incomplete"
+    ? CANCELLATION_REASON.coverage_incomplete : null
   if (job.status === "pending" && job.next_attempt_at > now / 1000) {
     const delay = formatDuration(job.next_attempt_at * 1000 - now)
     const schedule = job.attempts > 0

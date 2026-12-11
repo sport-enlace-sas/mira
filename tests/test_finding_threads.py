@@ -416,6 +416,7 @@ def test_inconclusive_thread_highlights_own_safe_code_and_hides_foreign_reason_o
         ],
     }
     body = finding_thread_body(PR, CANDIDATE, row, external_context=True)
+    assert "dispatch(invoice)" in body.split("<details>", 1)[0]
     assert (
         "human" in body.lower() and "?" in body and "dispatch(invoice)" in body and "#L12" in body
     )
