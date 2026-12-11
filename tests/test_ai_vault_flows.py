@@ -2442,3 +2442,89 @@ async def test_unavailable_session_quota_keeps_recorded_tokens_and_credential_he
         result
     )
     assert store.credential_metadata(cred) == before
+
+
+async def test_finding_workers_borrow_an_available_fallback_while_claude_is_busy(
+    store, monkeypatch
+):
+    from dataclasses import asdict
+
+    from mira.core import finding_work
+    from mira.models import PRInfo
+
+    claude, _ = connection(store)
+    codex, _ = connection(store, "codex-cli", secret="separate-test-account")
+    fid = chain(store, claude, ("claude-test", "codex-test"))
+    flow = store.flow(fid)
+    flow["nodes"][1]["connection_id"] = codex
+    store.publish(
+        FlowInput(name="Verifier", nodes=flow["nodes"], edges=flow["edges"], expected_version=1),
+        1,
+        fid,
+    )
+
+    runtime = AIRuntime(store)
+    monkeypatch.setattr("mira.ai.runtime.current", lambda: runtime)
+    monkeypatch.setattr("mira.llm.create_llm", runtime.provider)
+    monkeypatch.setattr(store, "finding_group_is_current", lambda _: True)
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def invoke(config):
+        calls.append(config.provider)
+        if config.provider == "claude-cli":
+            started.set()
+            await release.wait()
+        return '{"ok":true}'
+
+    async def process(_store, _claim, verify, *, meter):
+        await verify()
+
+    async def verify(*args, llm, **kwargs):
+        await llm.complete([])
+        return {}
+
+    mock_broker(runtime, invoke)
+    monkeypatch.setattr(finding_work, "process_claim", process)
+    monkeypatch.setattr("mira.core.saved_finding_verifier.verify_saved_finding", verify)
+    auth = SimpleNamespace(get_installation_token=AsyncMock())
+
+    def claim(worker, pr_number):
+        pr = PRInfo(
+            "Review",
+            "",
+            "main",
+            "head",
+            f"https://github.com/acme/jobs/pull/{pr_number}",
+            pr_number,
+            "acme",
+            "jobs",
+            "a" * 40,
+            "b" * 40,
+        )
+        return {
+            "job_id": pr_number,
+            "manifest_id": str(pr_number),
+            "foreground": True,
+            "verifier_worker": worker,
+            "context": {"pr": asdict(pr), "scope": {}, "installation_id": 1},
+            "candidate": {
+                "severity": "WARNING",
+                "category": "bug",
+                "path": "src/jobs.py",
+                "line": 1,
+                "title": "Review evidence",
+                "body": "Check the code.",
+                "confidence": 0.95,
+            },
+        }
+
+    first = asyncio.create_task(finding_work._consume_finding(store, auth, claim(1, 15)))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(finding_work._consume_finding(store, auth, claim(2, 16)), 2)
+        assert calls == ["claude-cli", "codex-cli"]
+    finally:
+        release.set()
+        await first
+        await runtime.audit_writer.close()

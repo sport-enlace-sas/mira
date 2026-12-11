@@ -337,8 +337,14 @@ async def _consume_finding(store, app_auth, claim):
             else create_llm(llm_config_for("indexing", config.llm))
         )
         if isinstance(llm, FlowProvider):
+            verifier_worker = claim.get("verifier_worker")
             llm.shared.update(
                 job_id=str(claim["job_id"]),
+                # Reuse the managed session reservation without sharing the
+                # identity of a worker running the PR's technical review.
+                worker=config.review.queue_workers + verifier_worker
+                if verifier_worker is not None
+                else None,
                 live_trial=context.get("trial_arm"),
                 review_strategy=context.get("review_version") or context.get("trial_arm"),
                 adaptive_audit=True,
@@ -432,6 +438,7 @@ async def supervise_finding_verification(store, app_auth):
                             await asyncio.sleep(3)
                         else:
                             turns += 1
+                            claim["verifier_worker"] = slot + 1
                             await _consume_finding(store, app_auth, claim)
             except Exception as exc:
                 logger.warning("Finding verification worker will resume (%s)", type(exc).__name__)
