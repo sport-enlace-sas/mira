@@ -972,7 +972,7 @@ def _critique_keep(verdict: dict, comment: ReviewComment) -> bool:
 
 
 def _numbered_source_lines(ref: RelatedContext):
-    for raw in ref.excerpt.splitlines():
+    for raw in ref.excerpt.split("\n"):
         number, separator, code = raw.partition(":")
         number = number.strip()
         if separator and number.isascii() and number.isdigit() and 0 < len(number) < 10:

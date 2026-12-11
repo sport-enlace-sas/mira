@@ -850,11 +850,12 @@ class GitHubProvider(BaseProvider):
         run_id: int,
         *,
         expected_app: str,
-        conclusion: CheckConclusion,
+        conclusion: CheckConclusion | None,
         title: str,
         summary: str,
         details: str,
         can_publish: Callable[[], bool] | None = None,
+        only_if_open: bool = False,
     ) -> bool:
         """Patch an existing check only after proving its head and owning GitHub App."""
         url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}/check-runs/{run_id}"
@@ -873,14 +874,18 @@ class GitHubProvider(BaseProvider):
                 != expected_app.casefold().removesuffix("[bot]")
             ):
                 return False
+            if only_if_open and (check.get("status") == "completed" or check.get("conclusion")):
+                return True
             output = {"title": title, "summary": summary, "text": details}
-            if check.get("conclusion") == conclusion and all(
+            if (conclusion is None or check.get("conclusion") == conclusion) and all(
                 (check.get("output") or {}).get(k) == value for k, value in output.items()
             ):
                 return True
-            patch = {"status": "completed", "conclusion": conclusion, "output": output}
-            if check.get("completed_at"):
-                patch["completed_at"] = check["completed_at"]
+            patch: dict[str, Any] = {"output": output}
+            if conclusion is not None:
+                patch.update(status="completed", conclusion=conclusion)
+                if check.get("completed_at"):
+                    patch["completed_at"] = check["completed_at"]
             if can_publish is not None and not await asyncio.to_thread(can_publish):
                 return False
             response = await client.patch(url, json=patch, headers=headers)

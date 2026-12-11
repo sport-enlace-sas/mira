@@ -4129,5 +4129,7 @@ async def test_queue_is_bound_to_original_report_and_check_through_the_review_en
     )
     assert result.coverage_manifest["id"] in mock_provider.update_comment.await_args.args[2]
     assert trace.result["coverage_manifest_id"] == result.coverage_manifest["id"]
-    assert mock_provider.finish_check_run.await_args.args[2] == "neutral"
+    # The registered candidate queue owns the final conclusion for this check.
+    mock_provider.finish_check_run.assert_not_awaited()
+    assert "Verifying findings" in mock_provider.update_comment.await_args.args[2]
     mock_provider.post_review.assert_not_awaited()

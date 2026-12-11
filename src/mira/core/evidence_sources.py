@@ -36,6 +36,13 @@ _REPO_PART = re.compile(r"[\w.-]{1,100}\Z", re.ASCII)
 _PIN = re.compile(r"[0-9a-f]{40}\Z")
 
 
+def git_source_lines(text: str) -> list[str]:
+    """Git numbers LF-delimited lines. Unicode separators inside literals stay on that line."""
+    if not text:
+        return []
+    return [line.removesuffix("\r") for line in text.removesuffix("\n").split("\n")]
+
+
 def valid_pin(owner: str, repo: str, sha: str) -> bool:
     return bool(_PIN.fullmatch(sha)) and all(
         _REPO_PART.fullmatch(part) and part not in (".", "..") for part in (owner, repo)
@@ -260,7 +267,7 @@ def bounded_sources(refs: list[RelatedContext], budget: int = 4000) -> list[Rela
         key = (ref.repository, ref.sha, ref.path)
         existing = grouped.get(key, {})
         additions = {}
-        for row in ref.excerpt.splitlines():
+        for row in ref.excerpt.split("\n") if ref.excerpt else ():
             number = int(row.split(":", 1)[0])
             if number not in existing:
                 additions[number] = row

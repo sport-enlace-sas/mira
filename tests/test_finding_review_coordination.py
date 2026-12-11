@@ -1,4 +1,4 @@
-"""Native reviews are delivered once, after verification of their own immutable manifest."""
+"""Native reviews deliver each verified conversation once at its immutable revision."""
 
 import asyncio
 import time
@@ -83,22 +83,67 @@ def verify_next(store, disposition, **details):
     )
 
 
-def test_closed_manifest_claims_all_public_candidates_and_skips_an_unfinished_pr(stores):
+def test_ready_findings_publish_in_batches_while_siblings_are_still_verifying(stores):
     _, store, restarted = stores
-    keys = admit(stores, "first", ["one", "two", "three"])
+    keys = admit(stores, "first", ["one", "discarded", "three", "four", "still checking"])
     verify_next(store, "confirmed")
-    assert store.claim_finding_review() is None
+    early = store.claim_finding_review()
+    assert early and [e["candidate_key"] for e in early["entries"]] == [keys[0]]
+    assert store.finish_finding_review(
+        "first",
+        early["claim_token"],
+        {keys[0]: {"status": "posted", "surface": "inline", "comment_id": 123}},
+    )
     verify_next(store, "rejected")
+    assert restarted.claim_finding_review() is None
     verify_next(store, "inconclusive")
+    verify_next(store, "confirmed")
     admit(stores, "unrelated", ["waiting"], number=8)
     with ThreadPoolExecutor(2) as workers:
         claims = list(workers.map(lambda s: s.claim_finding_review(), [store, restarted]))
     (claim,) = [item for item in claims if item]
     assert claim["manifest_id"] == "first"
-    assert [item["candidate_key"] for item in claim["entries"]] == [keys[0], keys[2]]
-    assert [item["status"] for item in claim["entries"]] == ["confirmed", "inconclusive"]
+    assert [item["candidate_key"] for item in claim["entries"]] == keys[2:4]
+    assert [item["status"] for item in claim["entries"]] == ["inconclusive", "confirmed"]
     assert claim["review_marker"].startswith("<!-- mira-finding-review:")
+    assert claim["review_marker"] != early["review_marker"]
+    assert claim["previous_threads"] == [
+        {"url": "https://github.com/acme/jobs/pull/7#discussion_r123", "status": "confirmed"}
+    ]
     assert restarted.claim_finding_review() is None
+    assert restarted.finish_finding_review(
+        "first",
+        claim["claim_token"],
+        {
+            key: {"status": "posted", "surface": "review_summary", "review_id": 52}
+            for key in keys[2:4]
+        },
+    )
+    reference = claim["entries"][0]["marker"].split(":")[1].split()[0]
+    feedback = store.finding_feedback_receipt("acme/jobs", 7, 42, reference)
+    assert feedback["review_id"] == 52 and feedback["review_marker"] == claim["review_marker"]
+
+
+@pytest.mark.parametrize("reopened_status", ["queued", "rejected"])
+@pytest.mark.parametrize("claim_method", ["claim_finding_review", "claim_finding_thread"])
+def test_reopened_or_rejected_candidate_does_not_block_another_ready_pr(
+    stores, reopened_status, claim_method
+):
+    _, store, restarted = stores
+    (stale,) = admit(stores, "older", ["check again"])
+    verify_next(store, "confirmed")
+    admit(stores, "ready", ["publish"], number=8)
+    verify_next(store, "confirmed")
+    # A replay can reopen an old verdict while its original thread is still queued for GitHub.
+    store.execute(
+        "UPDATE ai_finding_candidates SET status='queued',verdict=NULL WHERE manifest_id=? AND candidate_key=?",
+        ("older", stale),
+    )
+    store.execute("UPDATE ai_finding_groups SET finished_count=0 WHERE manifest_id=?", ("older",))
+    if reopened_status == "rejected":
+        verify_next(store, "rejected")
+    claim = getattr(restarted, claim_method)()
+    assert claim and claim["manifest_id"] == "ready" and claim["pr_number"] == 8
 
 
 def test_reclaimed_review_fences_old_worker_and_preserves_native_receipts_on_reaudit(
@@ -183,6 +228,185 @@ def test_new_manifest_fences_whole_review_in_flight_and_backoff_stays_together(s
     assert [e["candidate_key"] for e in restarted.claim_finding_review()["entries"]] == keys
 
 
+@pytest.mark.parametrize("old_status", ["posted", "queued"])
+def test_fresh_findings_preserve_the_identity_of_a_preupgrade_native_review(
+    stores, monkeypatch, old_status
+):
+    _, store, restarted = stores
+    now = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    first, later = admit(stores, "legacy", ["old review", "newly verified"])
+    verify_next(store, "confirmed")
+    # Simulate a pre-upgrade thread row without a persisted native batch membership.
+    old = store.claim_finding_thread()
+    legacy = "<!-- mira-finding-review:d818cb817456df98971d11324f8bbdcf799dc177e761b1401f91becf4927417f -->"
+    if old_status == "posted":
+        assert store.finish_finding_thread(
+            "legacy",
+            first,
+            old["claim_token"],
+            {
+                "status": "posted",
+                "surface": "review_summary",
+                "review_id": 12,
+                "review_marker": legacy,
+            },
+        )
+    else:
+        assert store.retry_finding_thread(
+            "legacy", first, old["claim_token"], "reply lost", delay=30
+        )
+    verify_next(store, "inconclusive")
+    fresh = restarted.claim_finding_review()
+    assert [entry["candidate_key"] for entry in fresh["entries"]] == [later]
+    assert fresh["review_marker"] != legacy
+    if old_status == "queued":
+        now[0] += 31
+        retry = store.claim_finding_review()
+        assert [entry["candidate_key"] for entry in retry["entries"]] == [first]
+        assert retry["review_marker"] == legacy
+
+
+async def test_lost_native_response_preserves_its_batch_while_later_findings_publish(
+    stores, monkeypatch
+):
+    from mira.core import finding_threads
+    from tests.test_github_finding_review import GitHub
+
+    _, store, restarted = stores
+    now = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    first, question, stale = admit(
+        stores, "incremental", ["missing guard", "Rollback may leave partial writes", "stale"]
+    )
+    remote = GitHub()
+    remote.files = [{"filename": "src/main.py", "patch": "@@ -1 +1 @@\n-rollback(tx)\n+abort(tx)"}]
+    lose_read = False
+
+    def lose_write_response(path, payload, request):
+        nonlocal lose_read
+        remote.on_post = None
+        remote.create(payload)
+        lose_read = True
+        raise httpx.ReadTimeout("reply lost", request=request)
+
+    def transport(request):
+        nonlocal lose_read
+        if lose_read and request.method == "GET" and request.url.path.endswith("/reviews"):
+            lose_read = False
+            return httpx.Response(503)
+        return remote(request)
+
+    remote.on_post = lose_write_response
+    http_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        finding_threads.httpx,
+        "AsyncClient",
+        lambda **kw: http_client(transport=httpx.MockTransport(transport), **kw),
+    )
+
+    async def threads(_provider, _pr, _app):
+        return [
+            SimpleNamespace(root_comment_node_id=c["node_id"], thread_id=f"thread-{c['id']}")
+            for c in remote.comments
+        ]
+
+    monkeypatch.setattr(finding_threads.GitHubProvider, "get_all_bot_threads", threads)
+    app = SimpleNamespace(
+        get_bot_identity=AsyncMock(return_value="reviewer"),
+        get_installation_token=AsyncMock(return_value="fixture"),
+    )
+    verify_next(store, "confirmed")
+    early = store.claim_finding_review()
+    assert early is not None
+    await finding_threads.process_finding_review(store, app, early)
+    assert len(remote.reviews) == 1 and len(remote.comments) == 1
+    assert store.finding_thread_deliveries("incremental")[first]["status"] == "queued"
+    old_line = {
+        "repository": "acme/jobs",
+        "sha": remote.base,
+        "path": "src/main.py",
+        "line": 1,
+        "kind": "historical",
+    }
+    verify_next(
+        store,
+        "inconclusive",
+        anchor_side="LEFT",
+        historical_sources=[old_line],
+        highlights=[{**old_line, "quote": "rollback(tx)"}],
+    )
+    later = restarted.claim_finding_review()
+    assert later and [e["candidate_key"] for e in later["entries"]] == [question]
+    assert later["review_marker"] != early["review_marker"]
+    await finding_threads.process_finding_review(restarted, app, later)
+    root = remote.comments[1]
+    assert (root["path"], root["line"], root["side"]) == ("src/main.py", 1, "LEFT")
+    assert (
+        "Possible finding" in root["body"] and "Rollback may leave partial writes" in root["body"]
+    )
+    assert "rollback(tx)" in root["body"] and f"/blob/{remote.base}/src/main.py#L1" in root["body"]
+    assert "Who owns the retry?" in root["body"]
+    assert all(r["commit_id"] == remote.head for r in remote.reviews)
+    verify_next(store, "confirmed")
+    now[0] += 31
+    retry = restarted.claim_finding_review()
+    assert retry and [e["candidate_key"] for e in retry["entries"]] == [first]
+    assert retry["review_marker"] == early["review_marker"]
+    await finding_threads.process_finding_review(restarted, app, retry)
+    receipts = store.finding_thread_deliveries("incremental")
+    assert [receipts[k]["thread_id"] for k in (first, question)] == ["thread-1000", "thread-1001"]
+    assert receipts[first]["status"] == "existing" and receipts[first]["review_id"] == 90
+    assert receipts[question]["status"] == "posted" and receipts[question]["review_id"] == 91
+    remote.head = "f" * 40
+    remaining = store.claim_finding_review()
+    assert remaining and [e["candidate_key"] for e in remaining["entries"]] == [stale]
+    await finding_threads.process_finding_review(store, app, remaining)
+    assert store.finding_thread_deliveries("incremental")[stale]["status"] == "superseded"
+    assert len(remote.posts) == len(remote.reviews) == len(remote.comments) == 2
+    assert restarted.claim_finding_review() is None
+
+
+async def test_every_receipt_reusing_a_reply_thread_keeps_its_thread_id(stores, monkeypatch):
+    from mira.core import finding_threads
+    from mira.providers import github_finding_threads
+
+    _, store, _ = stores
+    keys = admit(stores, "shared", ["one", "two"])
+    for _ in keys:
+        verify_next(store, "confirmed")
+
+    async def reused(_client, _pr, entries, **kw):
+        return {
+            entry["key"]: {
+                "status": "existing",
+                "surface": "inline",
+                "comment_id": 17,
+                "comment_node_id": "COMMENT_17",
+            }
+            for entry in entries
+        }
+
+    monkeypatch.setattr(github_finding_threads, "deliver_finding_review", reused)
+    monkeypatch.setattr(
+        finding_threads.GitHubProvider,
+        "get_all_bot_threads",
+        AsyncMock(
+            return_value=[SimpleNamespace(root_comment_node_id="COMMENT_17", thread_id="T17")]
+        ),
+    )
+    app = SimpleNamespace(
+        get_bot_identity=AsyncMock(return_value="reviewer"),
+        get_installation_token=AsyncMock(return_value="fixture"),
+    )
+    await finding_threads.process_finding_review(store, app, store.claim_finding_review())
+    receipts = store.finding_thread_deliveries("shared")
+    assert [(receipts[k]["comment_id"], receipts[k].get("thread_id")) for k in keys] == [
+        (17, "T17"),
+        (17, "T17"),
+    ]
+
+
 async def test_supervisor_uses_one_native_delivery_and_persists_each_receipt(stores, monkeypatch):
     from mira.core import finding_threads
     from mira.providers import github_finding_threads
@@ -242,8 +466,9 @@ async def test_supervisor_uses_one_native_delivery_and_persists_each_receipt(sto
     ]
 
 
-async def test_reaudit_waits_for_previous_native_review_in_flight_on_the_same_head(
-    stores, monkeypatch
+@pytest.mark.parametrize("reaudit", [False, True], ids=["same-manifest", "reaudit"])
+async def test_overlapping_deliveries_wait_for_previous_native_review_on_the_same_head(
+    stores, monkeypatch, reaudit
 ):
     from mira.core import finding_threads
     from mira.providers import github_finding_threads
@@ -251,7 +476,7 @@ async def test_reaudit_waits_for_previous_native_review_in_flight_on_the_same_he
     _, store, restarted = stores
     entered, release, requested = asyncio.Event(), asyncio.Event(), asyncio.Event()
     original = store.session_lock
-    names = []
+    names, summaries = [], []
 
     @asynccontextmanager
     async def lock(name):
@@ -262,6 +487,7 @@ async def test_reaudit_waits_for_previous_native_review_in_flight_on_the_same_he
             yield
 
     async def publish(client, pr, entries, **kwargs):
+        summaries.append(kwargs["summary"])
         if not entered.is_set():
             entered.set()
             await release.wait()
@@ -275,31 +501,34 @@ async def test_reaudit_waits_for_previous_native_review_in_flight_on_the_same_he
     monkeypatch.setattr(
         finding_threads, "finding_thread_body", lambda *args, **kw: "Owned finding."
     )
-    monkeypatch.setattr(
-        finding_threads, "finding_review_summary", lambda *args, **kw: "Summary", raising=False
-    )
     monkeypatch.setattr(github_finding_threads, "deliver_finding_review", publish, raising=False)
     app = SimpleNamespace(
         get_bot_identity=AsyncMock(return_value="audit-bot"),
         get_installation_token=AsyncMock(return_value="fixture"),
     )
-    admit(stores, "first", ["finding"])
+    admit(stores, "first", ["finding"] if reaudit else ["finding", "later"])
     verify_next(store, "confirmed")
-    first = asyncio.create_task(
-        finding_threads.process_finding_review(store, app, store.claim_finding_review())
-    )
+    initial = store.claim_finding_review()
+    assert initial is not None
+    first = asyncio.create_task(finding_threads.process_finding_review(store, app, initial))
     await asyncio.wait_for(entered.wait(), 3)
     try:
-        admit(stores, "replacement", ["finding"])
+        if reaudit:
+            admit(stores, "replacement", ["finding"])
         verify_next(restarted, "confirmed")
+        following = restarted.claim_finding_review()
+        assert following and following["review_marker"] != initial["review_marker"]
         newer = asyncio.create_task(
-            finding_threads.process_finding_review(restarted, app, restarted.claim_finding_review())
+            finding_threads.process_finding_review(restarted, app, following)
         )
         await asyncio.wait_for(requested.wait(), 3)
         assert names[0] == names[1]
     finally:
         release.set()
-        await asyncio.gather(first, newer)
+        await first
+    await newer
+    if not reaudit:
+        assert "https://github.com/acme/jobs/pull/7#pullrequestreview-7" in summaries[1]
 
 
 @pytest.mark.parametrize("postgres_outboxes", ["postgres"], indirect=True)
@@ -311,11 +540,12 @@ def test_postgres_review_claim_fences_expired_worker_and_settles_once(
     store, replica, restarted, _ = postgres_outboxes
     now = [time.time()]
     monkeypatch.setattr(time, "time", lambda: now[0])
-    manifest, context, drafts = queue_fixtures.admission("review-pg", candidates=("first", "human"))
+    manifest, context, drafts = queue_fixtures.admission(
+        "review-pg", candidates=("first", "human", "still checking")
+    )
     store.enqueue_finding_verifications(manifest, context, drafts)
     store.attach_finding_delivery("review-pg", comment_id=17)
     verify_next(store, "confirmed")
-    assert replica.claim_finding_review() is None
     verify_next(replica, "inconclusive")
     start = Barrier(2)
 
@@ -325,14 +555,17 @@ def test_postgres_review_claim_fences_expired_worker_and_settles_once(
 
     with ThreadPoolExecutor(2) as workers:
         attempts = list(workers.map(claim, (store, replica)))
-    (first,) = [attempt for attempt in attempts if attempt]
+    claimed = [attempt for attempt in attempts if attempt]
+    assert len(claimed) == 1
+    first = claimed[0]
     assert [entry["candidate_key"] for entry in first["entries"]] == ["first", "human"]
     now[0] += 6
     retry = restarted.claim_finding_review()
     assert retry["claim_token"] != first["claim_token"]
     assert retry["review_marker"] == first["review_marker"]
     receipts = {
-        key: {"status": "posted", "surface": "review_summary", "review_id": 21} for key in drafts
+        key: {"status": "posted", "surface": "review_summary", "review_id": 21}
+        for key in ("first", "human")
     }
     assert not store.finish_finding_review("review-pg", first["claim_token"], receipts)
     assert restarted.finish_finding_review("review-pg", retry["claim_token"], receipts)
@@ -340,3 +573,82 @@ def test_postgres_review_claim_fences_expired_worker_and_settles_once(
     assert {row["review_id"] for row in store.finding_thread_deliveries("review-pg").values()} == {
         21
     }
+
+
+@pytest.mark.parametrize(
+    "acknowledgement", ["before-post", "whole-batch-lost", "subset-lost", "legacy-subset-posted"]
+)
+async def test_reopened_member_of_retried_native_review_is_delivered_once(
+    stores, monkeypatch, acknowledgement
+):
+    from mira.core import finding_threads
+    from tests.test_github_finding_review import GitHub
+
+    _, store, restarted = stores
+    now = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    first, second = admit(stores, "reopened-batch", ["old guard", "second guard"])
+    for _ in range(2):
+        verify_next(store, "confirmed")
+    original = store.claim_finding_review()
+    remote = GitHub()
+    remote.files = []  # Both findings must be reconciled from authenticated native summary receipts.
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        finding_threads.httpx,
+        "AsyncClient",
+        lambda **kw: client(transport=httpx.MockTransport(remote), **kw),
+    )
+    app = SimpleNamespace(
+        get_bot_identity=AsyncMock(return_value="reviewer"),
+        get_installation_token=AsyncMock(return_value="fixture"),
+    )
+
+    async def lose_receipt(claim):
+        with monkeypatch.context() as patch:
+
+            def disconnected(*args):
+                raise ConnectionError("local receipt unavailable after GitHub submitted the review")
+
+            patch.setattr(store, "finish_finding_review", disconnected)
+            await finding_threads.process_finding_review(store, app, claim)
+
+    if acknowledgement == "whole-batch-lost":
+        await lose_receipt(original)
+    else:
+        store.retry_finding_review("reopened-batch", original["claim_token"], "retry", delay=30)
+    now[0] += 90
+    store.execute(
+        "UPDATE ai_finding_candidates SET status='queued',verdict=NULL WHERE manifest_id=? AND candidate_key=?",
+        ("reopened-batch", second),
+    )
+    store.execute(
+        "UPDATE ai_finding_groups SET finished_count=1 WHERE manifest_id=?", ("reopened-batch",)
+    )
+    partial = restarted.claim_finding_review()
+    assert [e["candidate_key"] for e in partial["entries"]] == [first]
+    if acknowledgement == "subset-lost":
+        await lose_receipt(partial)
+    else:
+        await finding_threads.process_finding_review(restarted, app, partial)
+
+    if acknowledgement == "legacy-subset-posted":
+        # An older sender persisted the receipt for A under a group marker still assigned to B.
+        store.execute(
+            "UPDATE ai_finding_review_members SET review_marker=? WHERE manifest_id=? AND candidate_key=?",
+            (partial["review_marker"], "reopened-batch", second),
+        )
+    verify_next(store, "inconclusive")
+    later = restarted.claim_finding_review()
+    assert [e["candidate_key"] for e in later["entries"]] == [second]
+    await finding_threads.process_finding_review(restarted, app, later)
+    if acknowledgement == "subset-lost":
+        now[0] += 180
+        retry = store.claim_finding_review()
+        assert [e["candidate_key"] for e in retry["entries"]] == [first]
+        await finding_threads.process_finding_review(store, app, retry)
+    receipts = restarted.finding_thread_deliveries("reopened-batch")
+    assert all(receipts[key]["status"] in {"posted", "existing"} for key in (first, second))
+    for entry in original["entries"]:
+        assert sum(entry["marker"] in r["body"].splitlines() for r in remote.reviews) == 1
+    assert len(remote.reviews) == (1 if acknowledgement == "whole-batch-lost" else 2)

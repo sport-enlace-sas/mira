@@ -640,7 +640,7 @@ def _coverage_path(path: str) -> str:
     return f"{fence} {path} {fence}"
 
 
-def _github_source(repository: str, sha: str, path: str, line: int) -> str:
+def _github_source(repository: str, sha: str, path: str, line: int, *, label: str = "") -> str:
     """Format a pinned file location. Incomplete references cannot certify a rejection."""
     if not (
         isinstance(repository, str)
@@ -655,7 +655,7 @@ def _github_source(repository: str, sha: str, path: str, line: int) -> str:
         and line > 0
     ):
         return ""
-    label = _link_text(f"{repository}@{sha[:12]} · {path}:{line}")
+    label = _link_text(label or f"{repository}@{sha[:12]} · {path}:{line}")
     return f"[{label}](https://github.com/{repository}/blob/{sha}/{quote(path)}#L{line})"
 
 
@@ -928,9 +928,24 @@ def _technical_confidence(
     if dependency_failed or manifest.get("related_pending"):
         limits.append((3, "dependency or consumer evidence is incomplete"))
     verification = manifest.get("finding_verification") or {}
+    queue_counts = (manifest.get("finding_queue") or {}).get("counts", {})
+    automated = queue_counts.get("queued", 0) + queue_counts.get("running", 0)
+    human = queue_counts.get("inconclusive", 0)
     if verification.get("prior_inventory") == "unavailable":
         limits.append((3, "the inventory of prior PR threads could not be checked"))
-    elif manifest.get("verification_pending"):
+    if automated:
+        limits.append(
+            (3, f"finding verification in progress ({finding_progress_text(queue_counts)})")
+        )
+    if human:
+        limits.append(
+            (3, f"{human} {'question needs' if human == 1 else 'questions need'} human review")
+        )
+    if (
+        manifest.get("verification_pending")
+        and not (automated or human)
+        and verification.get("prior_inventory") != "unavailable"
+    ):
         limits.append(
             (
                 3,
@@ -947,8 +962,8 @@ def _technical_confidence(
         limits.append(
             (3, f"GitHub cannot anchor {count} verified finding{'s' if count != 1 else ''}")
         )
-    count = len(groups["pending"]) - len(unanchorable)
-    if count:
+    count = len(groups["pending"]) - len(unanchorable) - automated - human
+    if count > 0:
         limits.append(
             (3, f"{count} {'candidate needs' if count == 1 else 'candidates need'} evidence")
         )
@@ -1571,8 +1586,24 @@ def _technical_cover(
         or not manifest.get("counts", {}).get("reviewed")
     )
     blockers = [item for item in open_items if item.severity == "blocker"]
+    queue_counts = (manifest.get("finding_queue") or {}).get("counts", {})
+    scope_failed = (
+        not manifest.get("complete")
+        or not manifest.get("inventory_complete")
+        or (
+            failed_chunks
+            or security_failed
+            or dependency_failed
+            or failure_notice
+            or not manifest.get("counts", {}).get("reviewed")
+        )
+    )
     if blockers:
         state = "🛑 Changes needed before approval"
+    elif not scope_failed and (queue_counts.get("queued") or queue_counts.get("running")):
+        state = "🔄 Verifying findings"
+    elif not scope_failed and queue_counts.get("inconclusive"):
+        state = "🟠 Possible findings to review"
     elif incomplete:
         state = "🟠 Review incomplete"
     elif open_items:
@@ -1594,6 +1625,30 @@ def _technical_cover(
             lines.extend(["", _public_prose(primary.reason, 240)])
     elif not incomplete:
         lines.extend(["", "No open findings."])
+    candidates = verification.get("verdicts", [])
+    preview = [row for row in candidates if row.get("queue_status") == "inconclusive"]
+    label = "Possible finding"
+    if not preview and not open_items:
+        preview = [row for row in candidates if row.get("queue_status") in {"queued", "running"}]
+        label = "Under verification"
+    priority = {"blocker": 0, "warning": 1}
+    for row in sorted(preview, key=lambda row: priority.get(row.get("severity"), 2))[:2]:
+        title = row.get("candidate_label") or row["title"]
+        protected = verdict.public_titles.get(_decision_key(row["path"], row["line"], title))
+        anchor = row.get("anchor") or {
+            "sha": manifest["head_sha"],
+            "path": row["path"],
+            "line": row["line"],
+        }
+        link = _github_source(
+            manifest["repository"], anchor["sha"], anchor["path"], anchor["line"], label="View code"
+        )
+        lines.extend(["", f"**{label}** · {_public_prose(protected or title, 160)}"])
+        observation = row.get("observation")
+        if observation and not protected:
+            lines.append(_public_prose(observation, 280))
+        if link:
+            lines.append(link)
     if unanchored:
         lines.extend(
             ["", "See the evidence below for confirmed findings that could not be posted inline."]
@@ -1645,6 +1700,12 @@ def finding_counts_text(counts: dict) -> str:
     )
 
 
+def finding_progress_text(counts: dict) -> str:
+    checked = sum(counts.get(key, 0) for key in ("confirmed", "rejected", "inconclusive"))
+    total = checked + counts.get("queued", 0) + counts.get("running", 0)
+    return f"{checked} of {total} checked"
+
+
 def finding_check_lines(
     manifest: dict, verdict: TechnicalVerdict, *, byte_budget: int
 ) -> list[str]:
@@ -1662,7 +1723,7 @@ def finding_check_lines(
         "running": "In progress",
         "confirmed": "Confirmed",
         "rejected": "Dismissed",
-        "inconclusive": "Needs human review",
+        "inconclusive": "Possible finding",
     }
     buckets: dict[str, list] = {}
     for group, decisions in verdict.groups.items():
@@ -1691,6 +1752,12 @@ def finding_check_lines(
         line = item.markdown(label, min(remaining, 2200))
         row = queue_rows.get(item.key)
         if row:
+            if (
+                row.get("observation")
+                and not item.display_title
+                and row["queue_status"] in {"queued", "running", "inconclusive"}
+            ):
+                line += "\n  **Reported risk** · " + _public_prose(row["observation"], 400)
             if thread_url := (row.get("thread_delivery") or {}).get("url"):
                 line += f" · [Open review conversation]({thread_url})"
             location = row.get("anchor") or {
@@ -1792,7 +1859,7 @@ def replace_finding_verification(
         # independent narrative and scope precede the technical cover.
         matches = list(
             re.finditer(
-                r"^\*\*(?:🛑 Changes needed before approval|🟠 Review incomplete|⚠️ Changes to review|✅ Review complete)"
+                r"^\*\*(?:🛑 Changes needed before approval|🟠 Review incomplete|🔄 Verifying findings|🟠 Possible findings to review|⚠️ Changes to review|✅ Review complete)"
                 r"\*\* · \*\*Approval confidence [1-5]/5\*\*$",
                 cover,
                 re.M,
@@ -1827,14 +1894,18 @@ def replace_finding_verification(
         "\n### Finding evolution\n", "\n### Finding evolution at the initial audit\n"
     )
     counts = verdict.record()["counts"]
+    queue = manifest["finding_queue"]
+    queue_counts = queue["counts"]
+    possible = queue_counts.get("inconclusive", 0)
+    coverage_findings = f"{counts['new']} new finding{'s' if counts['new'] != 1 else ''}"
+    if possible:
+        coverage_findings += f" · {possible} possible finding{'s' if possible != 1 else ''}"
     record = re.sub(
-        r"(### Coverage\n\n[^\n]*? · )\d+ new findings?\b",
-        lambda m: f"{m[1]}{counts['new']} new finding{'s' if counts['new'] != 1 else ''}",
+        r"(### Coverage\n\n[^\n]*? · )\d+ new findings?\b(?: · \d+ possible findings?\b)?",
+        lambda m: m[1] + coverage_findings,
         record,
         count=1,
     )
-    queue = manifest["finding_queue"]
-    queue_counts = queue["counts"]
     lines = [
         start,
         *_technical_cover(
@@ -1846,12 +1917,12 @@ def replace_finding_verification(
             failure_notice=baseline.get("failure_notice", ""),
         ),
         "",
-        "**Finding verification** · " + finding_counts_text(queue_counts),
+        f"**Finding verification** · {finding_progress_text(queue_counts)} · {finding_counts_text(queue_counts)}",
     ]
     if queue.get("retrying"):
         lines.append(f"{queue['retrying']} scheduled for retry after a technical error.")
     if queue_counts.get("inconclusive"):
-        lines.append("A reviewer must check the missing evidence identified below.")
+        lines.append("Review the possible findings below and reply on the marked lines.")
     if retry_line:
         lines.extend(["", retry_line])
     lines.extend(["", "<details>", "<summary>🔎 Findings and evidence</summary>", ""])

@@ -988,7 +988,27 @@ class ReviewEngine:
     ) -> None:
         """Publish the final check best-effort and record the audit's outcome."""
         check_finished = False
-        if run_id is not None:
+        # The queue owns the final update of its registered GitHub check. A
+        # genuine coverage or audit failure must still be reported immediately.
+        queue_will_finish = bool(
+            status_key == "incomplete"
+            and pr_info.platform == "github"
+            and self.trace
+            and result
+            and result.verification_candidates
+            and result.coverage_manifest
+            and result.coverage_manifest.get("finding_queue")
+            and result.coverage_manifest.get("complete")
+            and not (result.failed_chunks or result.security_failures or result.dependency_failures)
+        )
+        if run_id is not None and queue_will_finish:
+            import asyncio
+
+            assert self.trace and result and result.coverage_manifest
+            await asyncio.to_thread(
+                self.trace.writer.store.defer_finding_check, result.coverage_manifest["id"], run_id
+            )
+        elif run_id is not None:
             conclusion, title, summary = self._CHECK_CONCLUSIONS[status_key]
             summary = summary.format(mention=self._mention())
             if pr_info.platform == "github":
@@ -1215,6 +1235,12 @@ class ReviewEngine:
                 )
             if not self._technical_check_recorded:
                 await self._finish_check(pr_info, run_id, "cancelled", None)
+            elif self.trace and run_id is not None:
+                await asyncio.to_thread(
+                    self.trace.writer.store.remember_finding_check_cancellation,
+                    f"{pr_info.owner}/{pr_info.repo}",
+                    run_id,
+                )
             raise
         except Exception as exc:
             await self.cancel_background_tasks()

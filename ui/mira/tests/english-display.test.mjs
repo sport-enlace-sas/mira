@@ -67,6 +67,21 @@ test("finding verification distinguishes a retry from a human evidence decision"
     counts: { queued: 2, running: 1, confirmed: 3, rejected: 4, inconclusive: 5 }, retrying: 1,
     generation: 8, published_generation: 7, publication_error: "audit_comment_mismatch",
   } }))
-  for (const label of ["2 queued", "1 in progress", "3 confirmed", "4 dismissed", "5 need human review",
+  for (const label of ["12 of 15 checked", "2 queued", "1 in progress", "3 confirmed", "4 dismissed", "5 possible findings",
                        "1 scheduled for retry", "GitHub delivery is pending"]) assert.ok(html.includes(label), label)
+})
+
+test("the verifier shows pinned unit boundaries and distinguishes a partial read", async () => {
+  const { InspectedUnits } = await server.ssrLoadModule("/src/pages/review-coverage.tsx")
+  const sha = "a".repeat(40)
+  const unit = { repository: "acme/shop", sha, path: "checkout.spec.ts", kind: "test", line: 68, end_line: 80 }
+  const html = renderToStaticMarkup(createElement(InspectedUnits, {
+    platform: "github", sources: [
+      {...unit, complete: true, read_ranges: [[68, 80]]},
+      {...unit, line: 120, end_line: 150, complete: false, read_ranges: [[120, 125], [149, 150]]},
+    ],
+  }))
+  for (const text of ["Inspected tests and functions", "#L68-L80", "Read in full",
+                      "#L120-L150", "Partial read", "120–125, 149–150"]) assert.ok(html.includes(text), text)
+  assert.equal(renderToStaticMarkup(createElement(InspectedUnits, { sources: [unit] })), "")
 })

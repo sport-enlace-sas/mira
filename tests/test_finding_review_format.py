@@ -69,10 +69,8 @@ def test_saved_draft_retains_exact_patch_and_prompt_without_changing_historical_
 def test_native_confirmed_body_places_verified_reason_evidence_prompt_and_real_reject_command():
     rendered = body(allow_suggestion=True)
     assert rendered.startswith("**Bug**  \n⚠️ Warning\n\n**Preserve the order total**")
-    assert (
-        "Rounding removes the final cent." in rendered
-        and "Original draft rationale" not in rendered
-    )
+    assert "Confirmed finding" in rendered and "Rounding removes the final cent." in rendered
+    assert "Original draft rationale" not in rendered
     assert "<summary>Audit evidence</summary>" in rendered and "#L7" in rendered
     assert "```suggestion\n    return total\n```" in rendered
     assert "<summary>Prompt for AI Agents</summary>" in rendered and DRAFT.agent_prompt in rendered
@@ -81,14 +79,36 @@ def test_native_confirmed_body_places_verified_reason_evidence_prompt_and_real_r
     )
 
 
-def test_unsettled_question_is_asked_once_and_never_offers_the_draft_fix():
-    rendered = body(verdict=QUESTION, allow_suggestion=True)
-    assert "Human verification needed" in rendered
+def test_possible_finding_keeps_the_reported_impact_and_asks_the_open_question_at_the_code():
+    draft = replace(DRAFT, body="A rounded refund could leave a one-cent balance.")
+    rendered = body(
+        draft, verdict={**QUESTION, "highlights": VERIFIED["highlights"]}, allow_suggestion=True
+    )
+    assert "Possible finding" in rendered and draft.title in rendered and draft.body in rendered
     assert rendered.count("Which contract sets the scale?") == 1
     assert "The caller is missing." in rendered
-    assert "Preserve the order total" not in rendered and DRAFT.agent_prompt not in rendered
+    assert "return rounded" in rendered and f"/blob/{HEAD}/src/orders.py#L7" in rendered
+    assert "Confirmed finding" not in rendered and DRAFT.agent_prompt not in rendered
     assert "```suggestion" not in rendered and "return total" not in rendered
     assert "@review-agent reject" in rendered
+    generic = replace(draft, title="Finding")
+    assert draft.body in finding_threads.finding_review_summary(PR, [entry(generic, QUESTION)])
+    restricted = {
+        **QUESTION,
+        "highlights": VERIFIED["highlights"],
+        "sources": [{**LOCAL, "repository": "private/consumer"}],
+    }
+    protected = body(draft, verdict=restricted)
+    assert "Possible finding" in protected and "return rounded" in protected
+    for value in (
+        protected,
+        finding_threads.finding_review_summary(PR, [entry(draft, restricted)]),
+    ):
+        assert (
+            draft.body not in value
+            and draft.title not in value
+            and QUESTION["question"] not in value
+        )
 
 
 def test_legacy_body_includes_grounded_agent_guidance_with_no_invented_patch():
@@ -154,9 +174,11 @@ def test_review_summary_places_verified_severity_and_location_in_key_issues_and_
         PR, [entry(DRAFT, VERIFIED), entry(unresolved, QUESTION)]
     )
     assert summary.startswith("**Mira Review Summary**") and "1 confirmed finding" in summary
-    key_issues, questions = summary.split("### Open Questions")
+    key_issues, questions = summary.split("### Possible Findings")
     assert "### Key Issues" in key_issues and "Warning" in key_issues
     assert "Preserve the order total" in key_issues and "`src/orders.py:7`" in key_issues
+    assert "1 possible finding" in summary
+    assert unresolved.title in questions and "`src/tax.py:8`" in questions
     assert (
         "Which contract sets the scale?" not in key_issues
         and "Which contract sets the scale?" in questions
@@ -173,7 +195,7 @@ def test_summary_is_bounded_without_omitting_its_counts_or_open_question_section
     ]
     summary = finding_threads.finding_review_summary(PR, [*entries, entry(DRAFT, QUESTION)])
     assert len(summary.encode()) <= 60000
-    assert "500 confirmed findings" in summary and "### Open Questions" in summary
+    assert "500 confirmed findings" in summary and "### Possible Findings" in summary
 
 
 def test_previous_threads_link_once_to_this_pull_request_only():

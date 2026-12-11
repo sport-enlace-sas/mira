@@ -768,3 +768,381 @@ async def test_filtered_anchor_cannot_be_confirmed_from_an_unrelated_match(froze
     row = await verify(frozen, candidate(), model, {"exclude_patterns": [ANCHOR]})
     assert row["disposition"] == "inconclusive" and ANCHOR in row["reason"]
     assert "source" in row["question"].lower()
+
+
+async def test_same_url_refresh_question_reads_the_complete_distant_tsx_test(tmp_path, monkeypatch):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    path = "tests/unit/tab-marker-runner.spec.tsx"
+    lines = [
+        "import { render } from '@testing-library/react';",
+        *["// Navigation mock setup."] * 8,
+        "const useSearchParams = () => new URLSearchParams(route.search);",
+        "function routerReplacesState() { history.replaceState({}, ''); }",
+        "describe('TabMarkerRunner', () => {",
+        "  it('cambia la ruta', () => {",
+        "    route.pathname = '/home';",
+        "    routerReplacesState();",
+        "    rerender(<TabMarkerRunner />);",
+        "  });",
+        *[""] * 50,
+        "  it('se refresca sin cambiar la URL, como tras el login', async () => {",
+        "    const { TabMarkerRunner, key } = await load();",
+        "    const { rerender, unmount } = render(<TabMarkerRunner />);",
+        "    const { id } = historyMarker(key)!;",
+        "",
+        "    // router.refresh() reescribe history.state con la misma ruta y query.",
+        "    const bracket = /[})]/;",
+        "    routerReplacesState();",
+        "    rerender(<TabMarkerRunner />);",
+        "",
+        "    expect(historyMarker(key)).toMatchObject({ id });",
+        "    unmount();",
+        "  });",
+        "});",
+    ]
+    sha = save_objects(tmp_path, OWN, {path: "\n".join(lines)})
+    finding = candidate(path, 10)
+    finding.title = "Search params may mask missing same-URL refresh coverage"
+    finding.body = "Verify whether the same-URL refresh case actually checks marker recovery."
+    expected = [f"{n}: {lines[n - 1]}" for n in range(68, 81)]
+    prompts = []
+
+    async def grade(*, messages, **kwargs):
+        prompt = messages[0]["content"]
+        prompts.append(prompt)
+        if all(line in prompt.splitlines() for line in expected):
+            return decision(
+                cites=[(OWN, path, 78, "expect(historyMarker(key)).toMatchObject({ id });")]
+            )
+        return decision(
+            "plausible",
+            "missing_context",
+            "Does the same-URL refresh test replace history.state, rerender and assert the marker?",
+        )
+
+    model = AsyncMock()
+    model.complete_with_tools.side_effect = grade
+    row = await verify(sha, finding, model)
+    assert row["disposition"] == "rejected"
+    assert row["sources"] == [{"repository": OWN, "sha": sha, "path": path, "line": 78}]
+    unit = next(
+        s for s in row["inspected_sources"] if s.get("kind") == "test" and s.get("line") == 68
+    )
+    assert (unit["end_line"], unit["read_ranges"], unit["complete"]) == (80, [[68, 80]], True)
+    assert any(all(line in p.splitlines() for line in expected) for p in prompts)
+
+
+async def test_large_named_python_test_is_paged_and_carries_pinned_setup_into_final_grade(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    path = "checks/test_checkout.py"
+    lines = [
+        "def create_order():",
+        "    return prepare_order()",
+        *[""] * 33,
+        "@pytest.mark.regression",
+        "async def test_reuses_checkout():",
+        "    retained_input = construct_checkout()",
+        *[f"    # Exercise checkout state transition {i}: " + "x" * 65 for i in range(940)],
+        "    assert retained_input.identifier == expected",
+        "",
+        "def test_another_order():",
+        "    assert unrelated_result()",
+    ]
+    sha = save_objects(tmp_path, OWN, {path: "\n".join(lines)})
+    prompts = []
+    setup = "retained_input = construct_checkout()"
+    assertion = "assert retained_input.identifier == expected"
+
+    async def grade(*, messages, **kwargs):
+        prompt = messages[0]["content"]
+        prompts.append(prompt)
+        if "38:     " + setup in prompt and "979:     " + assertion in prompt:
+            return decision(cites=[(OWN, path, 979, assertion)])
+        return decision(
+            "plausible",
+            "missing_context",
+            "Can the complete test_reuses_checkout show where its input was created and checked?",
+            [(OWN, path, 38, setup)] if "38:     " + setup in prompt else [],
+        )
+
+    model = AsyncMock()
+    model.complete_with_tools.side_effect = grade
+    row = await verify(sha, candidate(path), model)
+    assert row["disposition"] == "rejected"
+    assert {f"{n}: {lines[n - 1]}" for n in range(36, 980)} <= {
+        line for prompt in prompts for line in prompt.splitlines()
+    }
+    assert max(map(len, prompts)) < 28_000
+    unit = next(
+        s for s in row["inspected_sources"] if s.get("kind") == "test" and s.get("line") == 36
+    )
+    assert (unit["end_line"], unit["read_ranges"], unit["complete"]) == (979, [[36, 979]], True)
+
+
+async def test_long_javascript_line_is_read_in_verified_fragments_after_redaction(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    path = "src/refresh.js"
+    secret = "ghp_" + "x" * 40
+    lines = [
+        "export function refreshHistory() {",
+        "  const token = '" + secret + "';",
+        "  const packed = '" + "a" * 9_500 + "middle-of-line" + "b" * 12_500 + "';",
+        "  return refresh(token, packed);",
+        "}",
+    ]
+    sha = save_objects(tmp_path, OWN, {path: "\n".join(lines)})
+    model = AsyncMock()
+    model.complete_with_tools.return_value = decision(
+        "plausible", "missing_context", "Which value does the function refreshHistory return?"
+    )
+    row = await verify(sha, candidate(path), model)
+    assert row["disposition"] == "inconclusive"
+    unit = next(s for s in row["inspected_sources"] if s.get("kind") == "function")
+    assert (unit["line"], unit["end_line"], unit["read_ranges"], unit["complete"]) == (
+        1,
+        5,
+        [[1, 5]],
+        True,
+    )
+    assert unit["redacted"]
+    prompts = [
+        call.kwargs["messages"][0]["content"] for call in model.complete_with_tools.await_args_list
+    ]
+    parts = [
+        line.removeprefix("3: ")
+        for prompt in prompts
+        for line in prompt.splitlines()
+        if line.startswith("3: ") and ("aaaaaaaa" in line or "bbbbbbbb" in line)
+    ]
+    assert "".join(parts) == lines[2]
+    assert len(parts) >= 3 and max(map(len, prompts)) < 28_000
+    assert secret not in json.dumps(row) and all(secret not in p for p in prompts)
+
+
+async def test_source_without_recognized_syntax_traces_file_scope_not_a_guessed_function(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    path = "lib/policy.rb"
+    source = "def resolve_policy(user)\n  authorize(user)\nend\n"
+    sha = save_objects(tmp_path, OWN, {path: source})
+    model = AsyncMock()
+    model.complete_with_tools.return_value = decision(
+        "plausible", "missing_context", "How does resolve_policy obtain external user permissions?"
+    )
+    row = await verify(sha, candidate(path), model)
+    scopes = [s for s in row["inspected_sources"] if "read_ranges" in s]
+    assert [(s["kind"], s["line"], s["end_line"], s["complete"]) for s in scopes] == [
+        ("file", 1, 3, True)
+    ]
+
+
+async def test_evidence_policy_identifies_new_manifests_and_results_even_without_an_anchor(frozen):
+    from mira.core.saved_finding_verifier import build_finding_scope
+
+    scope = build_finding_scope(MiraConfig(), pull(frozen), {}, ())
+    assert scope.get("evidence_policy") == "complete-units-v1"
+    row = await verify(frozen, candidate("missing.py"), AsyncMock(), scope={})
+    assert row.get("evidence_policy") == scope["evidence_policy"]
+    assert row["disposition"] == "inconclusive"
+    assert not any(s.get("complete") for s in row["inspected_sources"])
+
+
+async def test_repeated_local_question_expands_ambiguous_test_file_before_asking(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    path = "src/restore.spec.ts"
+    lines = [
+        "const setup = 1;",
+        "it('same URL refresh', () => { tick(); });",
+        *["// Fixture details."] * 65,
+        "it('restablece el estado previo', () => {",
+        "  const previous = bootstrap();",
+        "  updateSession(previous);",
+        "  expect(observedMarker()).toEqual(previous.id);",
+        "});",
+    ]
+    sha = save_objects(tmp_path, OWN, {path: "\n".join(lines)})
+    model = AsyncMock()
+
+    async def grade(*, messages, **kwargs):
+        if "71:   expect(observedMarker()).toEqual(previous.id);" in messages[0]["content"]:
+            return decision(
+                cites=[(OWN, path, 71, "expect(observedMarker()).toEqual(previous.id);")]
+            )
+        return decision(
+            "plausible",
+            "missing_context",
+            "Does the same URL refresh test assert that the original marker survives?",
+        )
+
+    model.complete_with_tools.side_effect = grade
+    row = await verify(sha, candidate(path), model)
+    assert row["disposition"] == "rejected"
+    assert row["sources"] == [{"repository": OWN, "sha": sha, "path": path, "line": 71}]
+
+
+async def test_unicode_separator_inside_literal_preserves_git_lines_in_unit_and_citations(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    path = "src/history.js"
+    literal = "  const label = `one\u202842: synthetic();`;"
+    quote = "if (label.length) return label;"
+    lines = ["export function lookupLabel() {", literal, "  " + quote, "}"]
+    sha = save_objects(tmp_path, OWN, {path: "\n".join(lines)})
+    prompts = []
+
+    async def grade(*, messages, **kwargs):
+        prompt = messages[0]["content"]
+        prompts.append(prompt)
+        if len(prompts) > 1 and "2: " + literal in prompt.split("\n"):
+            return decision(cites=[(OWN, path, 3, quote)])
+        return decision(
+            "plausible", "missing_context", "Does the lookupLabel function guard the length?"
+        )
+
+    model = AsyncMock()
+    model.complete_with_tools.side_effect = grade
+    row = await verify(sha, candidate(path), model)
+    assert row["disposition"] == "rejected"
+    assert row["sources"] == [{"repository": OWN, "sha": sha, "path": path, "line": 3}]
+    unit = next(s for s in row["inspected_sources"] if s.get("kind") == "function")
+    assert unit["read_ranges"] == [[1, 4]] and unit["complete"]
+    assert not any("42: synthetic();`;" in p.split("\n") for p in prompts)
+
+
+@pytest.mark.parametrize(
+    "unanchorable", ["", "    # " + "x" * 820], ids=["blank-line", "long-line"]
+)
+async def test_unanchorable_line_in_readable_function_gets_its_complete_pinned_body(
+    tmp_path, monkeypatch, unanchorable
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    path = "src/lookup.py"
+    source = "\n".join(
+        [
+            "def lookup_marker(state):",
+            unanchorable,
+            "    if state.marker: return state.marker",
+            "    return None",
+        ]
+    )
+    sha = save_objects(tmp_path, OWN, {path: source})
+    model = AsyncMock()
+    model.complete_with_tools.return_value = decision(
+        cites=[(OWN, path, 3, "if state.marker: return state.marker")]
+    )
+    row = await verify(sha, candidate(path, line=2), model)
+    assert row["disposition"] == "rejected" and row["anchor_side"] == "FILE"
+    assert row["sources"] == [{"repository": OWN, "sha": sha, "path": path, "line": 3}]
+    assert any(s.get("complete") and s["read_ranges"] == [[1, 4]] for s in row["inspected_sources"])
+
+
+async def test_unanchorable_finding_requires_a_citation_inside_its_identified_local_unit(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    path = "src/lookup.py"
+    other = "src/other.py"
+    sha = save_objects(
+        tmp_path,
+        OWN,
+        {
+            path: "def lookup_marker(state):\n\n    return state.marker\n",
+            other: "def dispatch_invoice(state):\n    if state.invoice: return state.invoice\n",
+        },
+    )
+    finding = candidate(path, line=2)
+    finding.body += f" See {other}:2 for the dispatch guard."
+    model = AsyncMock()
+    model.complete_with_tools.return_value = decision(
+        cites=[(OWN, other, 2, "if state.invoice: return state.invoice")]
+    )
+    row = await verify(sha, finding, model)
+    assert row["disposition"] == "inconclusive"
+    assert any(s.get("complete") and s["path"] == path for s in row["inspected_sources"])
+    assert path in row["question"]
+
+
+@pytest.mark.parametrize("scenario", ["progressing-pages", "stalled-page", "flow-session-turn"])
+async def test_worker_deadlines_follow_external_operations_without_restarting_paged_evidence(
+    tmp_path, monkeypatch, scenario
+):
+    import asyncio
+    from dataclasses import asdict
+    from unittest.mock import MagicMock
+
+    from mira.ai.runtime import FlowProvider
+    from mira.core.finding_work import _consume_finding
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    path = "tests/test_checkout.py"
+    lines = [
+        "def build_input(): return seed()",
+        *[""] * 25,
+        "def test_checkout_state():",
+        *[f"    # Read phase {i}: " + "x" * 120 for i in range(490)],
+        "    assert persisted_state == current_state",
+    ]
+    sha = save_objects(tmp_path, OWN, {path: "\n".join(lines)})
+    claim = {
+        "manifest_id": "active",
+        "candidate_key": "one",
+        "claim_token": "held",
+        "attempt": 1,
+        "job_id": 7,
+        "context": {"pr": asdict(pull(sha)), "installation_id": 4, "scope": {}},
+        "candidate": {**asdict(candidate(path)), "severity": "WARNING"},
+    }
+    loop = asyncio.get_running_loop()
+    real_clock = loop.time
+    elapsed = 0
+    monkeypatch.setattr(loop, "time", lambda: real_clock() + elapsed)
+    prompts = []
+
+    async def grade(*, messages, **kwargs):
+        nonlocal elapsed
+        prompt = messages[0]["content"]
+        prompts.append(prompt)
+        if scenario == "progressing-pages":
+            elapsed += 6 * 60  # each page fits, the full unit exceeds 18 minutes
+        elif len(prompts) == 1:
+            elapsed += 21 * 60  # one stalled direct call, or admission to a managed flow
+        await asyncio.sleep(0.005)
+        if f"{len(lines)}: {lines[-1]}" in prompt:
+            return decision(cites=[(OWN, path, len(lines), lines[-1].strip())])
+        return decision(
+            "plausible", "missing_context", "Does test_checkout_state check the persisted state?"
+        )
+
+    if scenario == "flow-session-turn":
+        model = MagicMock(spec=FlowProvider)
+        model.shared = {}
+        model.for_scenario.return_value = model
+    else:
+        model = AsyncMock()
+    model.complete_with_tools = AsyncMock(side_effect=grade)
+    monkeypatch.setattr("mira.llm.create_llm", lambda *args: model)
+    monkeypatch.setattr("mira.ai.runtime.current", lambda: None)
+    app_auth = AsyncMock()
+    app_auth.get_installation_token.return_value = "local-fixture"
+    store = MagicMock()
+    await _consume_finding(store, app_auth, claim)
+    if scenario == "stalled-page":
+        store.finish_finding_verification.assert_not_called()
+        assert store.retry_finding_verification.call_args.args[:3] == ("active", "one", "held")
+        assert len(prompts) == 1
+    else:
+        store.retry_finding_verification.assert_not_called()
+        result = store.finish_finding_verification.call_args.args[3]
+        assert result["disposition"] == "rejected" and len(prompts) > 4
+        assert any(
+            s.get("complete") and s["end_line"] == len(lines) for s in result["inspected_sources"]
+        )
+    store.renew_finding_claim.assert_called()
