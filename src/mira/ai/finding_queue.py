@@ -90,7 +90,9 @@ _CANCELLED_PARENT = f"EXISTS (SELECT 1 FROM mira_review_jobs j WHERE {_PARENT_SC
 _NOT_CANCELLED = "NOT " + _CANCELLED_PARENT
 _CURRENT_GROUP = (
     "g.attached=1 AND g.superseded_by='' AND EXISTS (SELECT 1 FROM mira_review_jobs j WHERE "
-    + _RECOVER_PARENT
+    + _PARENT_SCOPE
+    + " AND j.status IN ('pending','running','completed','failed') AND j.historical=0"
+    " AND j.error<>'cancelled_by_user'"
     + " AND NOT EXISTS (SELECT 1 FROM mira_review_pr_observations o "
     "WHERE o.platform=j.platform AND o.owner=j.owner AND o.repo=j.repo AND o.pr_number=j.pr_number "
     "AND o.checked_at>=j.version_time AND "
@@ -477,8 +479,12 @@ class FindingVerificationQueue:
             )
         )
 
-    def _claim_finding_turn(self, cur: Any, now: float, *, current_only: bool) -> tuple | None:
-        scope_filter = " AND " + _CURRENT_GROUP if current_only else ""
+    def _claim_finding_turn(self, cur: Any, now: float, *, lane: str) -> tuple | None:
+        scope_filter = {
+            "any": "",
+            "current": " AND " + _CURRENT_GROUP,
+            "history": " AND NOT (" + _CURRENT_GROUP + ")",
+        }[lane]
         # A backlog of snapshots belongs to one PR. Old installations can have
         # groups without a turn row until their first claim after the upgrade.
         cur.execute(
@@ -518,7 +524,7 @@ class FindingVerificationQueue:
         )
         version = cur.fetchone()
         head, base = version[:2] if version and version[2] else ("", "")
-        next_turn = (turn_in_cycle + 1) % _HISTORY_TURN_INTERVAL
+        next_turn = (turn_in_cycle + 1) % _HISTORY_TURN_INTERVAL if lane == "any" else turn_in_cycle
         current_rank = 1 if next_turn == 0 else -1
         candidate_severity = (
             "json_extract(c.candidate_data,'$.severity')"
@@ -527,7 +533,7 @@ class FindingVerificationQueue:
         )
         priority = (
             f"CASE {candidate_severity} WHEN 'BLOCKER' THEN 0 WHEN 'WARNING' THEN 1 ELSE 2 END,"
-            if current_only
+            if lane == "current"
             else ""
         )
         cur.execute(
@@ -561,7 +567,7 @@ class FindingVerificationQueue:
         return row
 
     def claim_finding_verification(
-        self, *, lease_seconds: float = 120, current_only: bool = False
+        self, *, lease_seconds: float = 120, lane: str = "any"
     ) -> dict | None:
         duration = _seconds(lease_seconds, positive=True)
         with self.transaction(write=True) as cur:
@@ -572,7 +578,7 @@ class FindingVerificationQueue:
                     "SELECT pg_advisory_xact_lock(hashtextextended('finding-verification-turn',0))"
                 )
             now = time.time()
-            row = self._claim_finding_turn(cur, now, current_only=current_only)
+            row = self._claim_finding_turn(cur, now, lane=lane)
             if row is None:
                 return None
             manifest_id, job_id, context, key, candidate, attempt, status = row

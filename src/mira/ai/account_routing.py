@@ -119,7 +119,9 @@ class AccountRouter:
     ) -> list[AccountRoute]:
         primary = self.configured(connection)
         provider = connection["provider"]
-        if provider not in {"codex-cli", "claude-cli"}:
+        if provider not in {"codex-cli", "claude-cli"} or (
+            provider == "claude-cli" and not connection["enabled"]
+        ):
             return [primary]
         # An empty Codex connection can still name a model served by the
         # configured subscription pool. Never infer Claude's billing mode.
@@ -283,7 +285,9 @@ class AccountRouter:
             if selected["id"] == node.connection_id
             else self.store.connection(node.connection_id)
         )
-        if not selected["enabled"]:
+        if not selected["enabled"] or (
+            anchor["provider"] == "claude-cli" and not anchor["enabled"]
+        ):
             return "connection_disabled"
         if route.reason != "pinned_credential":
             if current["status"] != "ready" or current.get("paused"):

@@ -113,7 +113,8 @@ function matchesStatus(job: ReviewJobModel, status: Filter) {
 }
 
 function jobNote(job: ReviewJobModel, now: number) {
-  if (job.status === "failed") return null
+  if (job.status === "failed") return job.error === "coverage_incomplete"
+    ? CANCELLATION_REASON.coverage_incomplete : null
   if (job.status === "pending" && job.next_attempt_at > now / 1000) {
     const delay = formatDuration(job.next_attempt_at * 1000 - now)
     const schedule = job.attempts > 0

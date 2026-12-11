@@ -408,17 +408,25 @@ async def supervise_finding_verification(store, app_auth):
                         # Additional lanes serve the currently published versions. One
                         # lane gives history a turn and borrows idle time for its backlog.
                         claim = None
-                        if slot or (turns + 1) % 5:
+                        if slot == 0 and (turns + 1) % 5 == 0:
                             claim = await asyncio.to_thread(
                                 store.claim_finding_verification,
                                 lease_seconds=_LEASE_SECONDS,
-                                current_only=True,
+                                lane="history",
+                            )
+                        if claim is None:
+                            claim = await asyncio.to_thread(
+                                store.claim_finding_verification,
+                                lease_seconds=_LEASE_SECONDS,
+                                lane="current",
                             )
                             if claim:
                                 claim["foreground"] = True
                         if claim is None and slot == 0:
                             claim = await asyncio.to_thread(
-                                store.claim_finding_verification, lease_seconds=_LEASE_SECONDS
+                                store.claim_finding_verification,
+                                lease_seconds=_LEASE_SECONDS,
+                                lane="history",
                             )
                         if claim is None:
                             await asyncio.sleep(3)

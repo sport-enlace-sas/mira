@@ -685,11 +685,16 @@ def test_current_verifier_lane_prioritizes_blockers_without_claiming_old_or_deta
         "INSERT INTO mira_review_pr_observations VALUES('github','acme','jobs',15,?,?,1,200)",
         ("b" * 40, "b" * 40),
     )
-    first = store.claim_finding_verification(current_only=True)
-    second = store.claim_finding_verification(current_only=True)
+    store.execute(
+        "UPDATE mira_review_jobs SET status='pending',error='coverage_retry_pending' WHERE id=13"
+    )
+    first = store.claim_finding_verification(lane="current")
+    historical = store.claim_finding_verification(lane="history")
+    assert historical["manifest_id"] in {"detached", "old"}
+    second = store.claim_finding_verification(lane="current")
     assert (first["manifest_id"], first["candidate_key"]) == ("live", "b")
     assert (second["manifest_id"], second["candidate_key"]) == ("live", "a")
-    assert store.claim_finding_verification(current_only=True) is None
+    assert store.claim_finding_verification(lane="current") is None
     assert store.finding_group_is_current("live")
     store.execute("UPDATE mira_review_jobs SET historical=1 WHERE id=13")
     assert not store.finding_group_is_current("live")
