@@ -11,10 +11,11 @@ logger = logging.getLogger(__name__)
 
 async def refresh_session_limits(store: AIStore) -> None:
     """Refresh one native account at a time, sharing the dashboard cache and leases."""
-    for connection in await asyncio.to_thread(store.connections):
-        if not connection["enabled"] or connection["provider"] != "codex-cli":
-            continue
-        for credential in await asyncio.to_thread(store.routing_credentials, connection["id"]):
+    connections = await asyncio.to_thread(store.connections)
+    ids = [c["id"] for c in connections if c["enabled"] and c["provider"] == "codex-cli"]
+    groups = await asyncio.to_thread(store.routing_credentials_for, ids)
+    for credentials in groups.values():
+        for credential in credentials:
             if credential["auth_mode"] != "session":
                 continue
             try:
