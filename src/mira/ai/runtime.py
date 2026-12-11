@@ -6,8 +6,8 @@ import asyncio
 import json
 import os
 import time
-from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any
@@ -169,6 +169,15 @@ class _WorkerSession:
     def __post_init__(self) -> None:
         self.slots = asyncio.Semaphore(self.capacity)
 
+    @asynccontextmanager
+    async def claim(self, worker: int) -> AsyncIterator[None]:
+        async with self.slots:
+            self.owners.append(worker)
+            try:
+                yield
+            finally:
+                self.owners.remove(worker)
+
 
 class AIRuntime:
     def __init__(self, store: AIStore, *, codex_parallel_requests: int = 1) -> None:
@@ -266,6 +275,21 @@ class AIRuntime:
         session = self._worker_sessions.get(connection_id)
         return session is None or session.attempts < session.capacity
 
+    @contextmanager
+    def _track_worker_connection(
+        self, connection_id: str, capacity: int
+    ) -> Iterator[_WorkerSession]:
+        session = self._worker_sessions.get(connection_id)
+        if session is None:
+            session = self._worker_sessions[connection_id] = _WorkerSession(capacity)
+        session.attempts += 1
+        try:
+            yield session
+        finally:
+            session.attempts -= 1
+            if not session.attempts:
+                del self._worker_sessions[connection_id]
+
     @asynccontextmanager
     async def worker_connection(
         self, connection_id: str, worker: int | None
@@ -274,21 +298,14 @@ class AIRuntime:
             yield
             return
         session = self._worker_sessions.get(connection_id)
-        if session is None:
-            capacity = self.inference_capacity(self.store.connection(connection_id))
-            session = self._worker_sessions[connection_id] = _WorkerSession(capacity)
-        session.attempts += 1
-        try:
-            async with session.slots:
-                session.owners.append(worker)
-                try:
-                    yield
-                finally:
-                    session.owners.remove(worker)
-        finally:
-            session.attempts -= 1
-            if not session.attempts:
-                del self._worker_sessions[connection_id]
+        capacity = (
+            session.capacity
+            if session is not None
+            else self.inference_capacity(self.store.connection(connection_id))
+        )
+        with self._track_worker_connection(connection_id, capacity) as session:
+            async with session.claim(worker):
+                yield
 
     def activate(self, actor: int) -> None:
         snapshot = self.snapshot()
@@ -543,25 +560,18 @@ class FlowProvider:
         capacity = self.runtime.inference_capacity(connection)
         slot = None
         async with AsyncExitStack() as reservation:
-            reserved_before_turn = bool(
+            demand = None
+            if (
                 worker is not None
                 and self.shared.get("finding_verification")
                 and not route.account_key
                 and active_id == connection["active_credential"]
-            )
-            if reserved_before_turn:
-                started_wait = time.monotonic()
-                try:
-                    async with asyncio.timeout(session_remaining):
-                        await reservation.enter_async_context(
-                            self.runtime.worker_connection(connection["id"], worker)
-                        )
-                except TimeoutError as error:
-                    step["credential_wait_ms"] = step["session_wait_ms"] = int(
-                        (time.monotonic() - started_wait) * 1000
-                    )
-                    raise _SessionTimeoutError() from error
-                session_remaining -= time.monotonic() - started_wait
+            ):
+                # Announce demand for fallback selection. Claim the session after the fair
+                # turn, in the same order as a technical review.
+                demand = reservation.enter_context(
+                    self.runtime._track_worker_connection(connection["id"], capacity)
+                )
             for renewal in range(2):
                 try:
                     step["phase"] = "waiting_for_session"
@@ -629,13 +639,13 @@ class FlowProvider:
                                 None if route.account_key else session_remaining
                             ):
                                 # Saved accounts on one connection have independent capacity.
-                                if (
-                                    renewal == 0
-                                    and not reserved_before_turn
-                                    and active_id == connection["active_credential"]
-                                ):
+                                if renewal == 0 and active_id == connection["active_credential"]:
                                     await reservation.enter_async_context(
-                                        self.runtime.worker_connection(connection["id"], worker)
+                                        demand.claim(worker)
+                                        if demand is not None and worker is not None
+                                        else self.runtime.worker_connection(
+                                            connection["id"], worker
+                                        )
                                     )
                                 options = (
                                     {"parallel_slot": slot}

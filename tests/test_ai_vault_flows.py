@@ -2539,3 +2539,43 @@ async def test_finding_workers_borrow_an_available_fallback_while_claude_is_busy
         release.set()
         await first
         await runtime.audit_writer.close()
+
+
+async def test_verifier_waiting_for_a_fair_turn_does_not_hold_the_technical_session(store):
+    from mira.ai.review_turns import ReviewTurns
+
+    claude, credential = connection(store)
+    chain(store, claude, ("claude-test",))
+    runtime = AIRuntime(store)
+    turns = runtime._review_turns[credential] = ReviewTurns()
+    verifier = runtime.provider(LLMConfig(ai_scenario="self_critique"))
+    loop = asyncio.get_running_loop()
+    checking_priority = asyncio.Event()
+
+    def is_historical():
+        loop.call_soon_threadsafe(checking_priority.set)
+        return False
+
+    verifier.shared.update(
+        worker=5, job_id=16, finding_verification=True, is_historical=is_historical
+    )
+
+    async def infer(_):
+        return '{"ok":true}'
+
+    mock_broker(runtime, infer)
+    task = None
+    try:
+        async with turns.acquire("technical-pr", background=False):
+            task = asyncio.create_task(verifier.complete([]))
+            await asyncio.wait_for(checking_priority.wait(), 2)
+            assert runtime.worker_connection_busy(claude, 1)
+            async with asyncio.timeout(0.5), runtime.worker_connection(claude, 1):
+                assert not task.done()
+        assert await asyncio.wait_for(task, 2) == '{"ok":true}'
+        assert runtime.worker_connection_free(claude)
+    finally:
+        if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await runtime.audit_writer.close()
