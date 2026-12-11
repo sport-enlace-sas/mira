@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 import tomllib
 from contextlib import asynccontextmanager
@@ -1833,8 +1834,20 @@ async def test_managed_flow_validates_the_named_tool_instead_of_the_first_tool(s
         (
             "claude-cli",
             "https://claude.com/cai/oauth/authorize?code=true&response_type=code&response_type=code",
-            True,
+            False,
         ),
+        (
+            "claude-cli",
+            "https://claude.com/cai/oauth/authorize?code=true&response_type=code&state=one&state=two",
+            False,
+        ),
+        (
+            "claude-cli",
+            "https://claude.com/cai/oauth/authorize?code=true&response_type=code&state=one%07two",
+            False,
+        ),
+        ("claude-cli", "https://claude.com/oauth/authorize?state=broken\udcff", False),
+        ("claude-cli", "https://claude.com/oauth/authorize?state=broken link", False),
         (
             "claude-cli",
             "https://claude.com/cai/oauth/authorize?code=true&response_type=code&response_type=token",
@@ -1863,6 +1876,73 @@ def test_native_login_links_allow_claude_display_flag_but_reject_result_tokens(
     from mira.ai.login import _login_url
 
     assert _login_url(url, provider) == (url if expected else None)
+
+
+def test_plain_device_login_link_waits_for_its_delimiter():
+    from mira.ai.login import _terminal_login_url
+
+    partial = "Open https://auth.openai.com/codex/dev"
+    assert _terminal_login_url(partial, "codex-cli") is None
+    assert _terminal_login_url(partial + "ice\r\n", "codex-cli") == (
+        "https://auth.openai.com/codex/device"
+    )
+
+
+def test_login_uses_the_latest_valid_target_and_skips_hyperlink_labels():
+    from mira.ai.login import _terminal_login_url
+
+    first = "https://claude.com/cai/oauth/authorize?state=first"
+    second = "https://claude.com/cai/oauth/authorize?state=second"
+    third = "https://claude.com/cai/oauth/authorize?state=third"
+
+    def hyperlink(target, label):
+        return f"\x1b]8;;{target}\x07{label}\x1b]8;;\x07\n"
+
+    output = hyperlink(first, first) + hyperlink(second, first)
+    assert _terminal_login_url(output, "claude-cli") == second
+    assert _terminal_login_url(output + third + "\n", "claude-cli") == third
+    assert _terminal_login_url(hyperlink("https://example.invalid/", first), "claude-cli") is None
+
+
+@pytest.mark.parametrize("terminator", [b"\x07", b"\x1b\\", b"\x9c", b"\xc2\x9c", None])
+async def test_login_publishes_the_original_cli_hyperlink(store, tmp_path, monkeypatch, terminator):
+    from mira.ai.login import LoginManager
+
+    url = (
+        "https://claude.com/cai/oauth/authorize?code=true&response_type=code"
+        "&redirect_uri=https%3A%2F%2Fplatform.claude.com%2Foauth%2Fcode%2Fcallback"
+        "&state=test-state&code_challenge=test-challenge&code_challenge_method=S256"
+    )
+    if terminator is None:
+        output = b"Open: " + url.encode() + b"\x9b0m\nPaste code here: "
+    else:
+        output = (
+            b"Open: \x1b]8;;"
+            + url.encode()
+            + terminator
+            + url.encode()
+            + b"\x1b]8;;"
+            + terminator
+            + b"\nPaste code here: "
+        )
+    executable = tmp_path / "claude"
+    executable.write_text(
+        f"#!{sys.executable}\nimport os, sys\nos.write(1, {output!r})\nsys.stdin.readline()\n"
+    )
+    executable.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    cid = store.save_connection(
+        ConnectionInput(name="Sign in", provider="claude-cli").model_dump(), 1
+    )
+    manager = LoginManager(store)
+    session = await manager.start(cid, 1)
+    try:
+        async with asyncio.timeout(5):
+            while not (actual := manager.public(session["id"], 1)["url"]):
+                await asyncio.sleep(0.01)
+        assert actual == url
+    finally:
+        await manager.cancel(session["id"], 1)
 
 
 def test_resuming_login_is_owner_bound_and_does_not_return_credentials(store):
