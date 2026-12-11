@@ -41,6 +41,9 @@ interface CoverageGroup extends ReviewMeasurement {
   reused_from_sha?: string
   reused_from_job?: number
   input_digest?: string
+  source_run_id?: string
+  source_provider?: string
+  source_model?: string
   id?: string | number
   flow?: string
   label?: string
@@ -163,6 +166,8 @@ function EvidenceLinks({ sources, platform }: { sources?: RelatedReference[]; pl
 
 interface CoverageManifest {
   strategy_revision?: string
+  audit_generation?: number
+  review_version?: string
   id: string
   repository: string
   platform?: string
@@ -263,7 +268,13 @@ export function ReviewCoveragePage() {
       {manifest && (
         <>
           <div className="space-y-2 rounded-lg border bg-card p-3">
-            <p className="font-medium">{manifest.repository} #{manifest.pr_number}{manifest.strategy_revision === "v4" ? " · V4" : manifest.strategy_revision === "bounded" ? " · Protected batches" : ""}</p>
+            <p className="font-medium">
+              {manifest.repository} #{manifest.pr_number}
+              {manifest.review_version && <span title={manifest.strategy_revision}> · MIRA {manifest.review_version.toUpperCase()}</span>}
+              {!!manifest.audit_generation && <span> · Manual audit {manifest.audit_generation}</span>}
+              {!manifest.review_version && manifest.strategy_revision === "bounded" && " · Protected batches"}
+              {!manifest.review_version && manifest.strategy_revision === "v4" && " · Strategy revision v4"}
+            </p>
             {manifest.validation?.kind === "historical_replay" && (
               <p className="text-sm">
                 Retrospective validation with MIRA <code>{manifest.validation.app_revision.slice(0, 12)}</code>
@@ -323,7 +334,9 @@ export function ReviewCoveragePage() {
                     <span className="text-muted-foreground">Batch {index + 1}</span>
                     {group.status === "reviewed" && <span>Reviewed</span>}
                     {group.status === "failed" && <span>Failed</span>}
-                    {group.models?.length ? <span>{group.models.join(", ")}</span> : null}
+                    {group.reused && group.source_model
+                      ? <span title={[group.source_provider, group.source_run_id].filter(Boolean).join(" · ")}>Original model · {group.source_model}</span>
+                      : group.models?.length ? <span>{group.models.join(", ")}</span> : null}
                     {group.duration_ms != null && <span>{formatDuration(group.duration_ms)}</span>}
                     <Usage measurement={group} />
                     {group.input_tokens == null && group.output_tokens == null && group.estimated_input_tokens != null && (

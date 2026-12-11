@@ -168,6 +168,27 @@ async def test_saved_inventory_and_all_166_candidates_resume_as_one_group(tmp_pa
     )
     assert changed["id"] != first["id"]
 
+    async def save_generation(generation, revision="v4-hybrid-1"):
+        return await save_coverage_manifest(
+            {
+                **report,
+                "review_version": "v4",
+                "strategy_revision": revision,
+                "audit_generation": generation,
+            },
+            candidates=queue_records([draft(title="New claim")]),
+            verification_context=context,
+        )
+
+    one = await save_generation(1)
+    two = await save_generation(2)
+    assert (
+        len({changed["id"], one["id"], two["id"], (await save_generation(2, "later"))["id"]}) == 4
+    )
+    assert (await save_generation(2))["id"] == two["id"]
+    assert store.review_coverage(one["id"])["audit_generation"] == 1
+    assert store.review_coverage(two["id"])["audit_generation"] == 2
+
 
 def test_file_level_human_reply_keeps_verified_source_anchor_for_learning():
     from mira.analysis.thread_learning import _anchor
@@ -307,3 +328,25 @@ def test_recovered_candidate_keeps_its_own_missing_source_request():
     by_title = {item["title"]: item for item in record.values()}
     assert "retry guard" in by_title[a.title]["evidence_request"]
     assert not by_title[b.title].get("evidence_request")
+
+
+def test_recovery_uses_only_checkpoints_named_by_the_v4_manifest():
+    from mira.core.finding_recovery import checkpoint_comments
+
+    prefix = "v4:revision:github:7:owner/repo:3:base:head:"
+    checkpoints = {
+        prefix + "review:old": {"comments": [{"title": "Prior audit"}]},
+        prefix + "review:current": {"comments": [{"title": "Current audit"}]},
+        prefix + "security:sec": {"comments": [{"title": "Security finding"}]},
+        prefix + "security:other": {"comments": [{"title": "Prior security pass"}]},
+    }
+    manifest = {
+        "review_version": "v4",
+        "groups": [{"batch_digest": "current"}],
+        "pass_batches": [{"stage": "security", "batch_digest": "sec"}],
+    }
+    assert [c["title"] for c in checkpoint_comments(manifest, prefix, checkpoints)] == [
+        "Current audit",
+        "Security finding",
+    ]
+    assert checkpoint_comments({"review_version": "v4"}, prefix, checkpoints) == []

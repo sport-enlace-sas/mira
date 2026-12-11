@@ -8,6 +8,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, TypeVar
 
 if TYPE_CHECKING:
@@ -15,8 +16,9 @@ if TYPE_CHECKING:
 
 from mira.ai.audit import ReviewTrace
 from mira.analysis.severity import classify_severity
-from mira.config import MiraConfig
+from mira.config import MiraConfig, RelatedReviewContract
 from mira.core import review_evidence
+from mira.core.batch_checkpoints import V4_REVISION, BatchCheckpoints, checkpoint_prefix
 from mira.core.chunker import chunk_files
 from mira.core.context import expand_context
 from mira.core.diff_parser import parse_diff
@@ -75,6 +77,7 @@ from mira.llm.response_parser import (
     parse_llm_response,
     parse_walkthrough_response,
 )
+from mira.llm.tool_schemas import SUBMIT_REVIEW_TOOL
 from mira.models import (
     PR_SUMMARY_END,
     PR_SUMMARY_START,
@@ -198,6 +201,58 @@ class _ChunkOutcome:
     summary: str = ""
     failure: ChunkFailure | None = None
     behavior: str = ""
+
+
+def _consumer_scope(
+    files: list[FileDiff], pr: PRInfo, contracts: dict[str, RelatedReviewContract]
+) -> tuple[list[FileDiff], dict[str, RelatedReviewContract]]:
+    """Choose business-critical changes and the declared packages actually touched."""
+    repository = f"{pr.owner}/{pr.repo}".casefold()
+    declarations = {}
+    affected = set()
+    for library, contract in contracts.items():
+        if library.casefold() == repository:
+            root = PurePosixPath(contract.path).parent
+            paths = {
+                f.path
+                for f in files
+                if any(PurePosixPath(p).is_relative_to(root) for p in (f.path, f.old_path) if p)
+            }
+        else:
+            dependency_files = next(
+                (
+                    paths
+                    for name, paths in contract.consumers.items()
+                    if name.casefold() == repository
+                ),
+                (),
+            )
+            if not dependency_files:
+                continue
+            paths = {
+                f.path
+                for f in files
+                if f.path in dependency_files or any(contract.package in h.content for h in f.hunks)
+            }
+        if paths:
+            affected.update(paths)
+            declarations[library] = contract
+    definitions = [
+        f
+        for f in files
+        if f.path in affected
+        or f.change_type == FileChangeType.DELETED
+        or any(
+            domain_for_path(path) in {"payments", "authorization", "identity"}
+            or bool(
+                set(path.lower().split("/"))
+                & {"common", "shared", "libs", "contracts", "migrations", "security"}
+            )
+            for path in (f.path, f.old_path)
+            if path
+        )
+    ]
+    return definitions, declarations
 
 
 def _initial_behavior_summary(notes: dict[int, dict], groups: list[dict]) -> str:
@@ -724,6 +779,7 @@ class ReviewEngine:
         self.trial_arm = ""
         self.restore_private_report = False
         self.review_job_id = 0
+        self.audit_generation = 0
         self._prior_threads: list[BotThreadRecord] = []
         self._deferred_walkthrough: Callable[[], list[dict[str, str]]] | None = None
         self._initial_product_summary = ""
@@ -1060,6 +1116,50 @@ class ReviewEngine:
                 report_url = f"{repo_url}/runs/{run_id}"
                 report_kind = "check"
 
+        version_fields = {}
+        v4 = self.trial_arm == "v4"
+        shared = getattr(self.llm, "shared", None) or {}
+        if v4 or (check_finished and shared.get("live_trial") in {"v1", "v2", "v3"}):
+            manifest = (result.coverage_manifest or {}) if result else {}
+            verified = bool(
+                result
+                and manifest.get("complete") is True
+                and not (
+                    result.skipped_reason
+                    or result.all_chunks_failed
+                    or result.failed_chunks
+                    or result.security_failures
+                    or result.dependency_failures
+                    or result.verification_pending
+                    or manifest.get("related_pending")
+                )
+            )
+            version_fields = {
+                "strategy_revision": V4_REVISION
+                if v4
+                else ("v6" if self.trial_arm == "v3" else "bounded"),
+                "reviewed_base_sha": pr_info.base_sha,
+                "reviewed_head_sha": pr_info.head_sha,
+                "narrative_expected": self.config.review.walkthrough,
+                "inline_narrative": bool(
+                    result
+                    and result.walkthrough
+                    and result.walkthrough.summary
+                    and self._published_walkthrough_id
+                ),
+                "recovered_batches": len(manifest.get("recoveries") or []),
+            }
+            if check_finished:
+                version_fields["published_check_at"] = time.time()
+            if v4:
+                version_fields.update(
+                    review_version="v4",
+                    review_verified=verified,
+                    audit_generation=self.audit_generation,
+                )
+            else:
+                version_fields["trial_verified"] = verified
+
         self.trace.record_result(
             {
                 "conclusion": "skipped"
@@ -1070,43 +1170,7 @@ class ReviewEngine:
                 if result is not None and result.total_paths
                 else None,
                 "findings_count": len(result.comments) if result is not None else None,
-                **(
-                    {
-                        "published_check_at": time.time(),
-                        "narrative_expected": self.config.review.walkthrough,
-                        "inline_narrative": bool(
-                            result
-                            and result.walkthrough
-                            and result.walkthrough.summary
-                            and self._published_walkthrough_id
-                        ),
-                        "recovered_batches": len(
-                            (result.coverage_manifest or {}).get("recoveries") or []
-                        )
-                        if result
-                        else 0,
-                        "strategy_revision": "v6" if self.trial_arm == "v3" else "bounded",
-                        "reviewed_base_sha": pr_info.base_sha,
-                        "reviewed_head_sha": pr_info.head_sha,
-                        "trial_verified": bool(
-                            result
-                            and not (
-                                result.skipped_reason
-                                or result.all_chunks_failed
-                                or result.failed_chunks
-                                or result.security_failures
-                                or result.dependency_failures
-                                or result.verification_pending
-                                or (result.coverage_manifest or {}).get("related_pending")
-                            )
-                            and (result.coverage_manifest or {}).get("complete") is True
-                        ),
-                    }
-                    if check_finished
-                    and (getattr(self.llm, "shared", None) or {}).get("live_trial")
-                    in ("v1", "v2", "v3")
-                    else {}
-                ),
+                **version_fields,
                 "report_url": report_url,
                 "report_kind": report_kind,
                 **(
@@ -1212,6 +1276,10 @@ class ReviewEngine:
         if pr_info is None:
             pr_info = await self.provider.get_pr_info(pr_url)
         self._pr_info = pr_info
+        if self.trial_arm == "v4" and not self.config.review.adaptive_audit:
+            self.config = self.config.model_copy(
+                update={"review": self.config.review.model_copy(update={"adaptive_audit": True})}
+            )
         self._published_walkthrough_id = None
         self._has_public_review = False
         self._review_snapshot = None
@@ -1385,7 +1453,7 @@ class ReviewEngine:
                     frozen_threads = await self.provider.get_all_bot_threads(
                         pr_info,
                         self.bot_name,
-                        **({"discussion": True} if self.trial_arm == "v3" else {}),
+                        **({"discussion": True} if self.trial_arm in {"v3", "v4"} else {}),
                     )
                 rejection_lookup = None
                 if self._defer_narrative and self._review_snapshot is not None:
@@ -1436,7 +1504,9 @@ class ReviewEngine:
                 )
                 self._review_snapshot = await fetch(pr_info, fallback_exclusions=defaults, **kwargs)
                 return self._review_snapshot.diff
-            if self._version_delivery_guarded and self.config.review.exact_push_history:
+            if self.trial_arm == "v4" or (
+                self._version_delivery_guarded and self.config.review.exact_push_history
+            ):
                 raise RuntimeError("An immutable GitHub snapshot is required for exact coverage")
             return await self.provider.get_pr_diff(pr_info)
 
@@ -1489,7 +1559,7 @@ class ReviewEngine:
                     else await self.provider.get_all_bot_threads(
                         pr_info,
                         self.bot_name,
-                        **({"discussion": True} if self.trial_arm == "v3" else {}),
+                        **({"discussion": True} if self.trial_arm in {"v3", "v4"} else {}),
                     )
                 )
                 prior_inventory_available = True
@@ -1501,7 +1571,7 @@ class ReviewEngine:
                         "path": t.path,
                         "line": t.line,
                         "description": review_evidence.claim_title(t.body)[:180]
-                        if self.trial_arm == "v3"
+                        if self.trial_arm in {"v3", "v4"}
                         else short_thread_description(t.body),
                     }
                     for t in all_bot_threads
@@ -2028,10 +2098,11 @@ class ReviewEngine:
             )
             narrative_url = narrative_report_url(self.trace.job_id)
 
-        # A successful V3 re-audit may repair a terminal, incomplete report
+        # A successful scoped re-audit may repair a terminal, incomplete report
         # in place. Keep the old text until the replacement has been verified.
         repair_report = bool(
-            self.trial_arm == "v3"
+            self.trial_arm in {"v3", "v4"}
+            and not self.restore_private_report
             and prior_delivery_exists
             and prior
             and prior.get("status") in {"partial", "failed"}
@@ -2040,7 +2111,9 @@ class ReviewEngine:
             and self._deferred_walkthrough
             and self.trace
             and self.trace.result
-            and self.trace.result.get("trial_verified")
+            and self.trace.result.get(
+                "review_verified" if self.trial_arm == "v4" else "trial_verified"
+            )
         )
         replace_finding_report = bool(
             result.verification_candidates
@@ -2203,6 +2276,25 @@ class ReviewEngine:
                     )
 
         if self._defer_narrative:
+            if (
+                self.restore_private_report
+                and prior_delivery_exists
+                and prior.get("publication") == "dashboard"
+                and self._can_publish()
+            ):
+                from mira.core.finding_work import rebind_narrative
+
+                comment_id = self._published_walkthrough_id
+                if not comment_id or not await _asyncio.to_thread(
+                    rebind_narrative,
+                    self.trace.writer.store,
+                    self.trace.job_id,
+                    pr_info,
+                    comment_id,
+                    result.coverage_manifest["id"],
+                    private_installation=self._installation_id,
+                ):
+                    raise RuntimeError("Could not bind the private narrative to its public audit")
             if result.verification_candidates and self.trace is not None:
                 # Both outputs belong to this immutable pair. Register only after
                 # the initial check and comment have finished writing their headers.
@@ -2245,7 +2337,7 @@ class ReviewEngine:
                 assert self.trace is not None
                 try:
                     if (
-                        self.trial_arm == "v3"
+                        self.trial_arm in {"v3", "v4"}
                         and technical_verdict
                         and technical_verdict.public_titles
                     ):
@@ -2279,7 +2371,8 @@ class ReviewEngine:
                             "bot_name": self.bot_name or "miracodeai",
                             "marker_base_sha": marker_base_sha,
                             "coverage_manifest_id": (result.coverage_manifest or {}).get("id"),
-                            "trial_arm": self.trial_arm,
+                            "trial_arm": "" if self.trial_arm == "v4" else self.trial_arm,
+                            **({"review_version": "v4"} if self.trial_arm == "v4" else {}),
                             **(
                                 {"repair_attempt": prior["attempts"]}
                                 if repair_report and prior
@@ -2314,7 +2407,7 @@ class ReviewEngine:
                             else "",
                             "technical_duration_ms": self._technical_duration_ms,
                             "diagram_requested": self.config.review.walkthrough_sequence_diagram,
-                            "compact_report": self.trial_arm == "v3"
+                            "compact_report": self.trial_arm in {"v3", "v4"}
                             and self._review_snapshot is not None,
                             "messages": messages,
                             "summary_status": "pending",
@@ -2462,7 +2555,7 @@ class ReviewEngine:
                     pr_info.number,
                     platform=pr_info.platform,
                 )
-                if self.trial_arm == "v3" and self._review_snapshot is not None:
+                if self.trial_arm in {"v3", "v4"} and self._review_snapshot is not None:
                     prior = None  # Exact coverage for this SHA supersedes all PR-level progress.
                 prior_reviewed = set(prior.reviewed_paths) if prior else set()
                 prior_skipped = set(prior.skipped_paths) if prior else set()
@@ -2592,7 +2685,8 @@ class ReviewEngine:
         inventory: dict[str, dict] = {}
         groups: list[dict] = []
         recoveries: list[dict] = []
-        v3 = self.trial_arm == "v3" and snapshot is not None
+        scoped_evidence = self.trial_arm in {"v3", "v4"} and snapshot is not None
+        v4 = self.trial_arm == "v4" and snapshot is not None
         estimate: dict = {}
         only_paths = getattr(self, "_review_only_paths", None)
         if snapshot is not None:
@@ -2645,6 +2739,15 @@ class ReviewEngine:
                 {
                     "files": list(inventory.values()),
                     "groups": [],
+                    **(
+                        {
+                            "review_version": "v4",
+                            "strategy_revision": V4_REVISION,
+                            "audit_generation": self.audit_generation,
+                        }
+                        if v4
+                        else {}
+                    ),
                     "inventory_complete": True,
                     "merge_base_sha": snapshot.merge_base,
                     "policy_source": snapshot.policy_source,
@@ -2752,7 +2855,17 @@ class ReviewEngine:
 
         documentation_in_rules = False
         related_contexts = []
-        contract_symbols = exported_symbols(filtered) if self.config.review.adaptive_audit else None
+        related_contracts = self.config.review.related_contracts
+        if v4 and self._pr_info is not None:
+            consumer_files, related_contracts = _consumer_scope(
+                filtered, self._pr_info, related_contracts
+            )
+        else:
+            consumer_files = filtered
+        contract_symbols = (
+            exported_symbols(consumer_files) if self.config.review.adaptive_audit else None
+        )
+        consumer_paths = {file.path for file in consumer_files}
 
         async def _build_context(scope: list[FileDiff], *, setup_agentic: bool = False) -> str:
             if not self.config.review.code_context:
@@ -2776,7 +2889,7 @@ class ReviewEngine:
                         source_fetcher=source_fetcher,
                     )
                     doc_context = store.get_all_review_context_text()
-                    if doc_context and not (v3 and documentation_in_rules):
+                    if doc_context and not (scoped_evidence and documentation_in_rules):
                         ctx = ctx + "\n\n" + doc_context
 
                     # `_jit_needed` and `_index_was_empty` aren't the same signal —
@@ -2872,7 +2985,7 @@ class ReviewEngine:
                         [behavior_notes[i] for i in sorted(behavior_notes)],
                         self.config.review.walkthrough_sequence_diagram,
                     )
-                    if v3
+                    if scoped_evidence
                     else build_walkthrough_prompt(
                         files=filtered,
                         config=self.config,
@@ -2919,26 +3032,32 @@ class ReviewEngine:
             from mira.core.related_review_context import RelatedContext
 
             lookup = getattr(self.provider, "find_consumer_uses", None)
-            if not self.config.review.adaptive_audit or not callable(lookup):
+            if not self.config.review.adaptive_audit:
                 return []
-            definitions = [
-                f
-                for f in filtered
-                if domain_for_path(f.path) in {"payments", "authorization", "identity"}
-                or (
-                    v3
-                    and (
-                        domain_for_path(f.path) == "shared"
-                        or set(f.path.lower().split("/"))
-                        & {"common", "shared", "libs", "contracts"}
+            definitions = (
+                consumer_files
+                if v4
+                else [
+                    f
+                    for f in filtered
+                    if domain_for_path(f.path) in {"payments", "authorization", "identity"}
+                    or (
+                        scoped_evidence
+                        and (
+                            domain_for_path(f.path) == "shared"
+                            or set(f.path.lower().split("/"))
+                            & {"common", "shared", "libs", "contracts"}
+                        )
                     )
-                )
-                or "/migrations/" in ("/" + f.path)
-            ]
+                    or "/migrations/" in ("/" + f.path)
+                ]
+            )
             symbols = exported_symbols(definitions)
             if not symbols:
                 return []
             own = f"{pr.owner}/{pr.repo}"
+            if not callable(lookup):
+                return [RelatedContext(own, pr.head_sha, "", "", kind="pending")] if v4 else []
             try:
                 matches = await lookup(pr.owner, pr.repo, pr.head_sha, "", symbols)
             except Exception as exc:
@@ -2959,18 +3078,37 @@ class ReviewEngine:
             pr_info = getattr(self, "_pr_info", None)
             if pr_info is None or self.provider is None:
                 return ""
+            if v4 and not contract_symbols and not related_contracts:
+                return ""
             repo = None
             denied_edges = set()
             try:
-                from mira.core.related_review_context import fetch_related_review_context
+                from mira.core.related_review_context import (
+                    RelatedContext,
+                    fetch_related_review_context,
+                )
                 from mira.dashboard.api import _app_db
                 from mira.index.relationships import RelationshipStore
 
+                if v4:
+                    related_contexts.extend(await _read_risk_consumers(pr_info))
                 repo = await _asyncio.to_thread(
                     _app_db.get_repo, pr_info.owner, pr_info.repo, platform=pr_info.platform
                 )
-                related_contexts.extend(await _read_risk_consumers(pr_info))
+                if not v4:
+                    related_contexts.extend(await _read_risk_consumers(pr_info))
                 if not repo or repo.private is not True:
+                    if v4 and related_contracts:
+                        # Do not expose the identity of an inaccessible dependency.
+                        related_contexts.append(
+                            RelatedContext(
+                                f"{pr_info.owner}/{pr_info.repo}",
+                                pr_info.head_sha,
+                                "",
+                                "",
+                                kind="pending",
+                            )
+                        )
                     return ""
 
                 def load_edges():
@@ -2992,7 +3130,7 @@ class ReviewEngine:
                             self.provider,
                             pr_info,
                             edges,
-                            contracts=self.config.review.related_contracts,
+                            contracts=related_contracts,
                             **(
                                 {"symbols": contract_symbols}
                                 if contract_symbols is not None
@@ -3003,10 +3141,18 @@ class ReviewEngine:
                     )
             except Exception as exc:
                 logger.debug("Review relationship context skipped: %s", type(exc).__name__)
-                if contract_symbols and repo and repo.private is True:
-                    from mira.core.related_review_context import RelatedContext
-
-                    for name, contract in self.config.review.related_contracts.items():
+                if v4 and related_contracts and not (repo and repo.private is True):
+                    related_contexts.append(
+                        RelatedContext(
+                            f"{pr_info.owner}/{pr_info.repo}",
+                            pr_info.head_sha,
+                            "",
+                            "",
+                            kind="pending",
+                        )
+                    )
+                elif contract_symbols and repo and repo.private is True:
+                    for name, contract in related_contracts.items():
                         if name.casefold() == f"{pr_info.owner}/{pr_info.repo}".casefold():
                             related_contexts.extend(
                                 RelatedContext(source, "", "", "", kind="pending")
@@ -3043,6 +3189,7 @@ class ReviewEngine:
                     r.symbol in group_symbols
                     if r.symbol
                     else domain_for_path(r.path) in {"shared", group}
+                    and (not v4 or any(f.path in consumer_paths for f in scope))
                 )
             ]
             # Keep every inspected reference in the immutable manifest. Give scarce
@@ -3055,11 +3202,20 @@ class ReviewEngine:
                 else None
             )
             notes = []
+            own_repo = f"{pr_info.owner}/{pr_info.repo}".casefold() if pr_info else ""
             for ref in references:
+                # A local consumer is read anew from every head. The prompt includes
+                # its exact source; the manifest retains the corresponding commit.
+                local = ref.repository.casefold() == own_repo
+                location = (
+                    f"{ref.repository} at reviewed head"
+                    if v4 and local and ref.sha == pr_info.head_sha
+                    else f"{ref.repository}@{ref.sha}"
+                )
                 note = (
-                    f"Verified {ref.kind} {ref.repository}@{ref.sha}: {ref.path}:{ref.line} {ref.symbol}\n{ref.excerpt}"
+                    f"Verified {ref.kind} {location}: {ref.path}:{ref.line} {ref.symbol}\n{ref.excerpt}"
                     if ref.line
-                    else f"Verified dependency {ref.repository}@{ref.sha}: {ref.path}\n{ref.excerpt}"
+                    else f"Verified dependency {location}: {ref.path}\n{ref.excerpt}"
                 )
                 if remaining is not None:
                     cost = self.llm.count_tokens(note)
@@ -3067,10 +3223,7 @@ class ReviewEngine:
                         continue
                     remaining -= cost
                 notes.append(note)
-                if (
-                    pr_info is None
-                    or ref.repository.casefold() != f"{pr_info.owner}/{pr_info.repo}".casefold()
-                ):
+                if not local:
                     private_note_groups.add(idx)
             if notes:
                 context += "\n\nRelated consumer context (private; do not quote externally):\n"
@@ -3095,7 +3248,7 @@ class ReviewEngine:
                     pr_info.owner, pr_info.repo, platform=pr_info.platform
                 )
 
-                if v3:
+                if scoped_evidence:
                     active_rules = _rules_store.list_active_learned_rules()
                     learned_rules = review_evidence.rules_for_files(active_rules, filtered)
                 else:
@@ -3159,32 +3312,36 @@ class ReviewEngine:
             )
             return failure
 
-        from mira.core.batch_checkpoints import BatchCheckpoints
-
         cache = None
         batch_keys: dict[int, str] = {}
         reused: set[int] = set()
         origins: dict[int, dict] = {}
+        model_sources: dict[int, dict] = {}
         if snapshot is not None and not self.dry_run and self.trace:
             try:
                 from mira.ai.api import get_store
                 from mira.dashboard.api import _app_db
 
                 pr_info = self._pr_info
-                checkpoint_prefix = (
-                    f"{'v3' if v3 else 'v1'}:{pr_info.owner}/{pr_info.repo}:{pr_info.number}:"
-                    f"{pr_info.base_sha}:{pr_info.head_sha}:"
+                prefix = checkpoint_prefix(
+                    self.trial_arm if scoped_evidence else "v1", pr_info, self._installation_id or 0
                 )
                 checkpoint_store = get_store(_app_db)
                 checkpoints = {}
                 if self._resume_checkpoints or only_paths is not None:
                     checkpoints = await _asyncio.to_thread(
-                        checkpoint_store.load_review_checkpoints, checkpoint_prefix
+                        checkpoint_store.load_review_checkpoints, prefix
                     )
+                policy = snapshot.policy_digest
+                if v4:
+                    policy = f"{snapshot.policy_source}:{policy}"
+                    if not self._reuse_previous_heads:
+                        # A requested fresh audit still owns its completed work after a restart.
+                        policy += f":manual-job:{self.trace.job_id}:{self.audit_generation}"
                 cache = BatchCheckpoints(
                     checkpoint_store,
-                    checkpoint_prefix,
-                    snapshot.policy_digest,
+                    prefix,
+                    policy,
                     self.config.llm.model,
                     getattr(self.llm, "snapshot", {}),
                     checkpoints,
@@ -3211,7 +3368,7 @@ class ReviewEngine:
                     if cache:
                         key = batch_keys[idx] = cache.key("review", chunk.files)
                         previous = cache.previous.get(key, {})
-                        saved = cache.comments(key)
+                        saved = None if v4 else cache.comments(key)
                         if saved is not None:
                             try:
                                 outcome = _ChunkOutcome(
@@ -3242,12 +3399,14 @@ class ReviewEngine:
                     )
                     discussion = (
                         review_evidence.discussion(self._prior_threads, chunk_valid_paths)
-                        if v3
+                        if scoped_evidence
                         else ""
                     )
                     extra_policy = ""
-                    if v3:
+                    if scoped_evidence:
                         extra_policy = "\n" + review_evidence.REVIEW_POLICY
+                        if v4:
+                            extra_policy += " Trace which branch runs for the claimed trigger on the current source. Check guards, precedence and caller invariants that can prevent the predicted failure."
                         if self._defer_narrative:
                             extra_policy += (
                                 " In behavior_delta write one short, plain English sentence about the "
@@ -3262,7 +3421,9 @@ class ReviewEngine:
                     messages = build_review_prompt(
                         files=chunk.files,
                         config=self.config,
-                        observation_flow=domains[idx] if v3 and self._defer_narrative else None,
+                        observation_flow=domains[idx]
+                        if scoped_evidence and self._defer_narrative
+                        else None,
                         pr_title=pr_title,
                         pr_description=pr_description,
                         existing_comments=(
@@ -3274,29 +3435,35 @@ class ReviewEngine:
                         code_context=scoped + discussion,
                         learned_rules=(
                             review_evidence.rules_for_files(active_rules, chunk.files)
-                            if v3
+                            if scoped_evidence
                             else learned_rules
                         )
                         or None,
                         custom_rules=custom_rules or None,
                         file_history=chunk_history or None,
-                        review_round=review_round,
+                        review_round=(
+                            1
+                            if v4
+                            and not discussion
+                            and not any(c.path in chunk_valid_paths for c in base_existing)
+                            else review_round
+                        ),
                         resolved_threads=[
                             t for t in (resolved_threads or []) if t["path"] in chunk_valid_paths
                         ]
-                        if v3
+                        if scoped_evidence
                         else resolved_threads,
                         team_conventions=(
                             team_conventions
                             + (
                                 "\nReview the flow identified in the user data and its contracts."
-                                if v3 and self._defer_narrative
+                                if scoped_evidence and self._defer_narrative
                                 else f"\nReview the assigned {domains[idx]} flow and its contracts."
                             )
                             + extra_policy
                             + (
                                 " For every significant finding identify the trigger, observable consequence, and evidence at the cited lines."
-                                if self.config.review.adaptive_audit
+                                if self.config.review.adaptive_audit and not v4
                                 else ""
                             )
                             if domains
@@ -3342,22 +3509,44 @@ class ReviewEngine:
                         and self._agentic_source_fetcher is not None
                     )
                     transfer = ""
+                    pending_consumers = {
+                        ref.repository
+                        for ref in related_contexts
+                        if ref.kind == "pending"
+                        and (not v4 or not chunk_valid_paths.isdisjoint(consumer_paths))
+                    }
+                    cross_head = (
+                        self._reuse_previous_heads and only_paths is None and not pending_consumers
+                    )
                     if (
                         cache
-                        and self._resume_checkpoints
-                        and self._reuse_previous_heads
                         and not use_agentic
                         and self.config.review.ensemble_runs == 1
                         and snapshot is not None
                         and self._pr_info
                         and self._defer_narrative
-                        and only_paths is None
-                        and not any(ref.kind == "pending" for ref in related_contexts)
+                        and (v4 or (self._resume_checkpoints and cross_head))
                     ):
+                        parameters = None
+                        if v4:
+                            parameters = {
+                                "temperature": self.config.llm.temperature,
+                                "max_tokens": self.config.llm.max_tokens,
+                                "tool": SUBMIT_REVIEW_TOOL,
+                                "pending_consumers": sorted(pending_consumers),
+                            }
                         transfer = cache.transfer_key(
-                            batch_keys[idx], messages, snapshot.merge_base
+                            batch_keys[idx], messages, snapshot.merge_base, parameters=parameters
                         )
-                        shared = await cache.transferred(transfer, self._pr_info.head_sha)
+                        shared = None
+                        if v4 and transfer:
+                            # Same-head retries must match the rendered input as well.
+                            batch_keys[idx] = cache.prefix + "review:" + transfer.rsplit(":", 1)[1]
+                            shared = cache.previous.get(batch_keys[idx])
+                        if shared is None and self._resume_checkpoints and cross_head:
+                            shared = await cache.transferred(transfer, self._pr_info.head_sha)
+                        if v4 and shared is not None and not cache.proven_result(shared, transfer):
+                            shared = None
                         if shared is not None:
                             try:
                                 restored = _ChunkOutcome(
@@ -3376,6 +3565,16 @@ class ReviewEngine:
                             else:
                                 reused.add(idx)
                                 origins[idx] = shared
+                                if v4:
+                                    model_sources[idx] = {
+                                        k: shared[k]
+                                        for k in (
+                                            "source_run_id",
+                                            "source_provider",
+                                            "source_model",
+                                            "source_node_id",
+                                        )
+                                    }
                                 await cache.save(batch_keys[idx], shared)
                                 return restored
                     if use_agentic:
@@ -3512,17 +3711,33 @@ class ReviewEngine:
                             "summary": summary_text,
                             "public_behavior_en": behavior,
                         }
-                        await cache.save(batch_keys[idx], payload)
+                        transfer_payload = None
                         if transfer and self._pr_info and self.trace:
-                            await cache.save(
-                                transfer,
-                                {
-                                    **payload,
-                                    "source_sha": self._pr_info.head_sha,
-                                    "source_job": self.trace.job_id,
-                                    "input_digest": transfer.rsplit(":", 1)[1],
-                                },
+                            origin = (
+                                cache.original_model(
+                                    self.trace.runs,
+                                    job_id=self.trace.job_id,
+                                    group=domains[idx],
+                                    batch=idx,
+                                )
+                                if v4
+                                else {}
                             )
+                            evidence = {
+                                **payload,
+                                **origin,
+                                "source_sha": self._pr_info.head_sha,
+                                "source_job": self.trace.job_id,
+                                "input_digest": transfer.rsplit(":", 1)[1],
+                            }
+                            if v4 and origin:
+                                model_sources[idx] = origin
+                                payload = evidence
+                            if cross_head and (not v4 or origin):
+                                transfer_payload = evidence
+                        await cache.save(batch_keys[idx], payload)
+                        if transfer_payload:
+                            await cache.save(transfer, transfer_payload)
                     return _ChunkOutcome(
                         comments=comments,
                         key_issues=key_issues,
@@ -3554,7 +3769,7 @@ class ReviewEngine:
                     )
                     reason = f"review failed ({type(exc).__name__})"
                     causes = {item["cause"] for item in getattr(exc, "causes", [])}
-                    if v3 or (
+                    if scoped_evidence or (
                         snapshot is not None
                         and causes.intersection({"input_too_large", "context_incompatible"})
                     ):
@@ -3587,7 +3802,7 @@ class ReviewEngine:
             started = time.monotonic()
             try:
                 outcome = await _review_chunk(idx, chunk)
-                if v3 and outcome.behavior and not outcome.failure:
+                if scoped_evidence and outcome.behavior and not outcome.failure:
                     behavior_notes[idx] = {"flow": domains[idx], "change": outcome.behavior}
                 groups.append(
                     {
@@ -3601,6 +3816,7 @@ class ReviewEngine:
                         "context_estimates": context_sizes.get(idx, {}),
                         "admission_wait_ms": admission_ms.get(idx, 0),
                         "reused": idx in reused,
+                        **model_sources.get(idx, {}),
                         **(
                             {
                                 "reused_from_sha": origins[idx]["source_sha"],
@@ -3675,7 +3891,7 @@ class ReviewEngine:
                     if (
                         not failure
                         or (
-                            not v3
+                            not scoped_evidence
                             and not (
                                 snapshot is not None
                                 and failure.reason.startswith("retryable batch:")
@@ -3707,7 +3923,7 @@ class ReviewEngine:
                     recoveries.append({**parent, "children": ids})
                     if cache and len(children) > 1:
                         await cache.save(
-                            batch_keys[i] + ":split",
+                            cache.key("review", chunks[i].files) + ":split",
                             {"children": [cache.key("review", child.files) for child in children]},
                         )
                     chunks.extend(children)
@@ -3928,11 +4144,11 @@ class ReviewEngine:
 
         # Dedupe against still-open threads before self-critique, so we don't
         # spend critique calls on comments we'd discard anyway.
-        if v3:
+        if scoped_evidence:
             final_comments = review_evidence.drop_repeated_claims(
                 final_comments, self._prior_threads, audit
             )
-        if existing_comments and not v3:
+        if existing_comments and not scoped_evidence:
             before_drop = final_comments
             final_comments = drop_already_posted(final_comments, existing_comments)
             _audit_stage(audit, "already_posted", before_drop, final_comments)
@@ -3988,7 +4204,9 @@ class ReviewEngine:
             )
             pr: PRInfo | None = getattr(self, "_pr_info", None)
             managed_pr = (
-                pr if (v3 or self._defer_narrative) and pr and pr.platform == "github" else None
+                pr
+                if (scoped_evidence or self._defer_narrative) and pr and pr.platform == "github"
+                else None
             )
             candidates = final_comments
             context_evidence = ""
@@ -4002,7 +4220,7 @@ class ReviewEngine:
                     c
                     for c in candidates
                     if (
-                        v3
+                        scoped_evidence
                         or self._defer_narrative
                         or c.severity >= Severity.WARNING
                         or c.source_pass != "main"
@@ -4026,7 +4244,7 @@ class ReviewEngine:
                             }
                         )
                 candidates = important
-                if candidates and (v3 or self._defer_narrative) and self._pr_info:
+                if candidates and (scoped_evidence or self._defer_narrative) and self._pr_info:
                     from mira.core.finding_context import finding_context
 
                     paths = list(dict.fromkeys(c.path for c in candidates))
@@ -4059,7 +4277,7 @@ class ReviewEngine:
                             for r in references
                         )[:8000]
                     )
-                if v3 or self._defer_narrative:
+                if scoped_evidence or self._defer_narrative:
                     context_evidence += review_evidence.comparison(
                         critique_files,
                         candidates,
@@ -4137,7 +4355,7 @@ class ReviewEngine:
                         held_back=held_back,
                         strict=strict_snapshot is not None,
                         supporting_evidence=context_evidence,
-                        audit_verdicts=v3 or self._defer_narrative,
+                        audit_verdicts=scoped_evidence or self._defer_narrative,
                     )
             except Exception as exc:
                 if strict_snapshot is not None:
@@ -4240,14 +4458,17 @@ class ReviewEngine:
                 {
                     "files": list(inventory.values()),
                     "groups": sorted(groups, key=lambda group: group["id"]),
-                    "strategy_revision": "v6" if v3 else "bounded",
+                    "strategy_revision": V4_REVISION
+                    if v4
+                    else ("v6" if scoped_evidence else "bounded"),
                     "pass_batches": sorted(
                         cache.passes, key=lambda item: (item["stage"], item["batch_digest"])
                     )
                     if cache
                     else [],
                     "recoveries": recoveries,
-                    **({"review_version": "v3"} if v3 else {}),
+                    **({"review_version": self.trial_arm} if scoped_evidence else {}),
+                    **({"audit_generation": self.audit_generation} if v4 else {}),
                     "estimate": estimate,
                     "inventory_complete": True,
                     "merge_base_sha": snapshot.merge_base,

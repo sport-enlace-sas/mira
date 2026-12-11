@@ -199,6 +199,7 @@ async def _run_cancellable_review(
                 is_private=bool(job.is_private),
                 platform=job.platform,
                 snapshot_data=json.dumps(asdict(current)),
+                review_strategy=policy.exact_review_strategy,
                 version_time=checked_at,
                 **(
                     {"trial_assignment": trial_assignment, "trial_base": current.base_sha}
@@ -323,6 +324,8 @@ async def _run_cancellable_review(
             resume_checkpoints=getattr(job, "attempts", 1) > 1
             or not getattr(job, "force_full_review", False),
             installation_id=job.installation_id,
+            admitted_strategy=(getattr(job, "review_strategy", "") or "v1") if captured else None,
+            audit_generation=getattr(job, "audit_generation", 0),
             **(
                 {
                     "adaptive_override": trial_assignment.arm in {"v2", "v3"},
@@ -566,7 +569,9 @@ def create_app(
                 "Live review trial %s enrollment timestamps %.0f to %.0f UTC", trial.id, start, end
             )
         policy = load_config().review
-        deliver_adaptive = app_auth is not None and (policy.adaptive_audit or trial is not None)
+        deliver_adaptive = app_auth is not None and (
+            policy.adaptive_audit or policy.retains_review_versions() or trial is not None
+        )
 
         # Backfill is a GitHub-installation concept; skip it on GitLab-only.
         backfill_task = (
@@ -594,7 +599,7 @@ def create_app(
 
         report_delivery_task = (
             asyncio.create_task(supervise_report_delivery(get_store(_app_db), app_auth))
-            if deliver_adaptive or (app_auth is not None and policy.retains_review_versions())
+            if deliver_adaptive
             else None
         )
 

@@ -265,6 +265,38 @@ async def test_four_workers_share_two_readonly_codex_slots_and_recover_cancellat
     assert "original" not in json.dumps(runs)
 
 
+async def test_v4_can_review_two_batches_on_one_codex_credential(store, monkeypatch):
+    from mira.ai.runtime import batch_limit
+
+    codex_session(store)  # Astra and Sol both reference this credential.
+    runtime = AIRuntime(store, codex_parallel_requests=2)
+    provider = runtime.provider(LLMConfig())
+    provider.shared.update(worker=1, job_id="42", pr_key="org/repo#1")
+    assert batch_limit(provider, 8) == 1
+    provider.shared["review_strategy"] = "v4"
+    assert batch_limit(provider, 8) == 2
+    assert batch_limit(provider, 1) == 1
+    started = asyncio.Queue()
+    finish = asyncio.Event()
+
+    async def infer(self, prompt):
+        started.put_nowait(True)
+        await finish.wait()
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
+    tasks = [asyncio.create_task(provider.complete([])) for _ in range(2)]
+    try:
+        for _ in tasks:
+            await asyncio.wait_for(started.get(), timeout=3)
+    finally:
+        finish.set()
+        await asyncio.gather(*tasks)
+    steps = [run["steps"][0] for run in store.runs()]
+    assert {step["session_slot"] for step in steps} == {1, 2}
+    assert all(step["review_strategy"] == "v4" for step in steps)
+
+
 @pytest.mark.parametrize("lifetime", [60, 7200])
 async def test_parallel_codex_refreshes_only_under_exclusive_lock(store, monkeypatch, lifetime):
     _, credential = codex_session(store, lifetime=lifetime)

@@ -588,7 +588,8 @@ async def dispatch_github_event(
                 bot_name,
                 defer_seconds=delay,
                 freeze=freeze,
-                **({"trial_assignment": assignment} if assignment else {}),
+                trial_assignment=assignment,
+                review_strategy=cfg.review.exact_review_strategy,
             )
             if snapshot:
                 background_tasks.add_task(
@@ -757,6 +758,7 @@ async def handle_pull_request(
     defer_seconds: int = 0,
     freeze: bool = False,
     trial_assignment: Assignment | None = None,
+    review_strategy: str = "",
 ) -> PRInfo | None:
     """Persist a PR review request for the native in-process worker."""
     try:
@@ -811,6 +813,7 @@ async def handle_pull_request(
             )
             request.update(
                 snapshot_data=json.dumps(asdict(info)),
+                review_strategy=review_strategy,
                 base_sha=info.base_sha,
                 version_time=_parse_iso(pr.get("updated_at") or ""),
                 previous_sha=payload.get("before") or "",

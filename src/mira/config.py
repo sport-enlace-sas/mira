@@ -241,6 +241,7 @@ class ReviewConfig(BaseModel):
     max_diff_size: int = 250_000
     exact_coverage: bool = False
     adaptive_audit: bool = False
+    exact_review_strategy: Literal["v1", "v4"] = "v1"
     coverage_defaults: dict[str, list[dict[str, str]]] = Field(default_factory=dict)
     related_contracts: dict[str, RelatedReviewContract] = Field(default_factory=dict)
     # Per-file size cap. A single huge file (lockfile, generated SDK, etc.)
@@ -399,7 +400,11 @@ class ReviewConfig(BaseModel):
         return self.exact_coverage and self.full_revalidation_on_synchronize
 
     def retains_review_versions(self, trial_arm: str = "") -> bool:
-        adaptive = trial_arm in {"v2", "v3"} if trial_arm else self.adaptive_audit
+        adaptive = (
+            trial_arm in {"v2", "v3"}
+            if trial_arm
+            else self.adaptive_audit or self.exact_review_strategy == "v4"
+        )
         return self.exact_push_history or (self.exact_coverage and adaptive)
 
     @field_validator("web_base_urls")
@@ -502,6 +507,7 @@ _DEPLOYMENT_ONLY_REVIEW_KEYS = frozenset(
         "codex_parallel_requests",
         "exact_coverage",
         "adaptive_audit",
+        "exact_review_strategy",
         "coverage_defaults",
         "related_contracts",
     }

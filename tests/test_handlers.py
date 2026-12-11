@@ -166,6 +166,67 @@ def _events(mock_dispatch: AsyncMock) -> list[str]:
     return [call.args[0] for call in mock_dispatch.await_args_list]
 
 
+@pytest.mark.parametrize(
+    ("arm", "exact", "platform", "frozen", "admitted", "expected"),
+    [
+        ("", True, "github", True, None, "v4"),
+        ("", True, "github", True, "v4", "v4"),
+        ("", True, "github", True, "v1", ""),
+        ("v1", True, "github", True, "v4", "v1"),
+        ("v3", True, "github", True, "v1", "v3"),
+        ("", False, "github", True, None, ""),
+        ("", True, "gitlab", True, None, ""),
+        ("", True, "github", False, None, ""),
+    ],
+)
+async def test_frozen_review_uses_deployed_strategy_or_persisted_trial(
+    monkeypatch, mock_pr_info, arm, exact, platform, frozen, admitted, expected
+):
+    from mira.ai.runtime import FlowProvider
+    from mira.config import ReviewConfig
+    from mira.platforms import handlers
+
+    config = MiraConfig(review=ReviewConfig(exact_coverage=exact, exact_review_strategy="v4"))
+    monkeypatch.setattr(handlers, "load_config", lambda: config)
+    provider = MagicMock(spec=FlowProvider)
+    provider.shared = {}
+    monkeypatch.setattr(handlers, "create_llm", lambda *a: provider)
+    engine = MagicMock()
+    engine.review_pr = AsyncMock(return_value=ReviewResult())
+    engine_factory = MagicMock(return_value=engine)
+    monkeypatch.setattr(handlers, "ReviewEngine", engine_factory)
+    monkeypatch.setattr("mira.dashboard.api._app_db", MagicMock())
+    mock_pr_info.base_sha = "b" * 40
+    mock_pr_info.head_sha = "a" * 40
+    generation = int(admitted == "v4")
+    assert await handlers.run_pr_review(
+        MagicMock(),
+        "testowner",
+        "testrepo",
+        42,
+        mock_pr_info.url,
+        True,
+        "mira",
+        platform=platform,
+        pr_info=mock_pr_info,
+        publish_guard=lambda: False,
+        private_delivery_guard=(lambda: True) if frozen else None,
+        trial_arm=arm,
+        admitted_strategy=admitted,
+        audit_generation=generation,
+        adaptive_override=(arm == "v3") if arm else None,
+    )
+    engine.review_pr.assert_awaited_once_with(mock_pr_info.url, pr_info=mock_pr_info)
+    assert engine.trial_arm == expected
+    assert engine.audit_generation == generation
+    assert engine_factory.call_args.kwargs["reuse_previous_heads"] is not (
+        expected == "v4" and bool(generation)
+    )
+    assert config.review.adaptive_audit is (expected in {"v3", "v4"})
+    assert provider.shared.get("live_trial", "") == arm
+    assert provider.shared.get("review_strategy", "") == expected
+
+
 def _data_for(mock_dispatch: AsyncMock, event: str) -> dict:
     return next(c.args[1] for c in mock_dispatch.await_args_list if c.args[0] == event)
 

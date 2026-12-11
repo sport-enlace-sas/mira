@@ -37,6 +37,7 @@ export interface ReviewJobModel {
   base_sha?: string
   historical?: boolean
   trial_arm?: "v1" | "v2" | "v3" | null
+  review_strategy?: string
   pr_url: string
   pr_title: string
   status:
@@ -549,6 +550,8 @@ export interface OpenPr {
 
 export interface ReviewAuditResult {
   conclusion: string
+  strategy_revision?: string | null
+  review_version?: string | null
   files_reviewed: number | null
   files_total: number | null
   findings_count: number | null

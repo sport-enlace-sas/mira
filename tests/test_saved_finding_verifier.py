@@ -770,6 +770,146 @@ async def test_filtered_anchor_cannot_be_confirmed_from_an_unrelated_match(froze
     assert "source" in row["question"].lower()
 
 
+@pytest.mark.parametrize("name,kind", [("test_dispatch", "test"), ("dispatch_invoice", "function")])
+@pytest.mark.parametrize("crowded", [False, True])
+async def test_first_grade_reads_whole_anchor_and_keeps_consumer_and_test(
+    tmp_path, monkeypatch, name, kind, crowded
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    secret = "ghp_" + "x" * 40
+    path = f"src/{name}.py"
+    lines = [
+        "@observe",
+        f"def {name}(invoice):",
+        "    prepared = validate(invoice)",
+        *[f"    # Check invoice transition {i}: " + "x" * 86 for i in range(94)],
+        f"    fixture = '{secret}'",
+        "    assert prepared.ready",
+    ]
+    sha = save_objects(
+        tmp_path,
+        OWN,
+        {
+            path: "\n".join(lines),
+            CALLER: "if validate(invoice):\n    dispatch_invoice(invoice)",
+            TEST: "assert dispatch_invoice(validated_invoice)",
+            **{
+                f"other/unit_{i}.py": "def dispatch_invoice(invoice):\n"
+                + ("    # Unrelated declaration details " + "x" * 232 + "\n") * 5
+                + "    return invoice"
+                for i in range(6 if crowded else 0)
+            },
+        },
+    )
+    finding = candidate(path, 46)
+    finding.title = f"Invoice validation in {name}"
+    finding.body += f" Inspect {CALLER}:2 and {TEST}:1."
+    expected = [f"{n}: {line.replace(secret, '[redacted]')}" for n, line in enumerate(lines, 1)]
+    model = AsyncMock()
+
+    async def grade(*, messages, **kwargs):
+        prompt = messages[0]["content"]
+        if all(row in prompt.split("\n") for row in expected):
+            return decision(cites=[(OWN, path, len(lines), "assert prepared.ready")])
+        return decision("plausible", "missing_context", f"Which assertion does {name} make?")
+
+    model.complete_with_tools.side_effect = grade
+    result = await verify(sha, finding, model)
+    prompt = model.complete_with_tools.await_args_list[0].kwargs["messages"][0]["content"]
+    assert all(row in prompt.split("\n") for row in expected)
+    assert "2:     dispatch_invoice(invoice)" in prompt
+    assert "1: assert dispatch_invoice(validated_invoice)" in prompt
+    assert secret not in prompt and secret not in json.dumps(result)
+    assert len(prompt) < 28_000 and model.complete_with_tools.await_count == 1
+    assert result["disposition"] == "rejected"
+    assert result["sources"] == [{"repository": OWN, "sha": sha, "path": path, "line": len(lines)}]
+    assert {
+        "repository": OWN,
+        "sha": sha,
+        "path": path,
+        "kind": kind,
+        "symbol": name,
+        "line": 1,
+        "end_line": len(lines),
+        "read_ranges": [[1, len(lines)]],
+        "complete": True,
+        "redacted": True,
+    } in result["inspected_sources"]
+
+
+@pytest.mark.parametrize("has_contract", [False, True])
+async def test_missing_context_searches_again_and_only_grades_new_pinned_evidence(
+    tmp_path, monkeypatch, has_contract
+):
+    from mira.core.pinned_finding_tree import PinnedFindingTree
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    contract = "rules/invoice.md"
+    rule = "InvoiceSignature is required before submission."
+    files = {ANCHOR: "def dispatch_invoice(invoice):\n    return publish(invoice)"}
+    if has_contract:
+        files[contract] = rule
+    sha = save_objects(tmp_path, OWN, files)
+    searches = []
+    matches = PinnedFindingTree.matches
+
+    def track_matches(self, terms, explicit):
+        searches.append(set(terms))
+        yield from matches(self, terms, explicit)
+
+    monkeypatch.setattr(PinnedFindingTree, "matches", track_matches)
+    model = AsyncMock()
+
+    async def grade(*, messages, **kwargs):
+        if f"1: {rule}" in messages[0]["content"]:
+            answer = json.loads(decision(cites=[(OWN, contract, 1, rule)]))
+            answer["verdicts"][0]["basis"] = "public_contract"
+            return json.dumps(answer)
+        return decision(
+            "plausible", "missing_context", f"Is InvoiceSignature required by {contract}:1?"
+        )
+
+    model.complete_with_tools.side_effect = grade
+    result = await verify(sha, candidate(), model)
+    assert "InvoiceSignature" not in searches[0]
+    assert any("InvoiceSignature" in search for search in searches[1:])
+    assert model.complete_with_tools.await_count == (2 if has_contract else 1)
+    assert result["disposition"] == ("rejected" if has_contract else "inconclusive")
+    assert any(
+        source.get("complete") and source["read_ranges"] == [[1, 2]]
+        for source in result["inspected_sources"]
+    )
+
+
+async def test_first_grade_of_oversized_anchor_records_only_lines_the_model_received(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    lines = [
+        "def dispatch_invoice(invoice):",
+        *[f"    # Invoice state {i}: " + "x" * 110 for i in range(180)],
+        "    return publish(invoice)",
+    ]
+    sha = save_objects(
+        tmp_path,
+        OWN,
+        {ANCHOR: "\n".join(lines), CALLER: "if validate(invoice): dispatch_invoice(invoice)"},
+    )
+    model = AsyncMock()
+    model.complete_with_tools.return_value = decision(
+        cites=[(OWN, CALLER, 1, "if validate(invoice)")]
+    )
+    result = await verify(sha, candidate(line=78), model)
+    assert result["disposition"] == "rejected" and model.complete_with_tools.await_count == 1
+    prompt = model.complete_with_tools.await_args.kwargs["messages"][0]["content"].split("\n")
+    receipt = next(r for r in result["inspected_sources"] if r.get("kind") == "function")
+    assert receipt["sha"] == sha and receipt["path"] == ANCHOR
+    assert (receipt["line"], receipt["end_line"], receipt["complete"]) == (1, len(lines), False)
+    actual = {n for n, line in enumerate(lines, 1) if f"{n}: {line}" in prompt}
+    assert 78 in actual and len(actual) < len(lines)
+    assert {n for start, end in receipt["read_ranges"] for n in range(start, end + 1)} == actual
+
+
 async def test_same_url_refresh_question_reads_the_complete_distant_tsx_test(tmp_path, monkeypatch):
     monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
     path = "tests/unit/tab-marker-runner.spec.tsx"
@@ -837,9 +977,10 @@ async def test_large_named_python_test_is_paged_and_carries_pinned_setup_into_fi
 ):
     monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
     path = "checks/test_checkout.py"
+    anchor_return = "    return prepare_order()  # " + "x" * 10_150
     lines = [
         "def create_order():",
-        "    return prepare_order()",
+        anchor_return,
         *[""] * 33,
         "@pytest.mark.regression",
         "async def test_reuses_checkout():",
@@ -871,6 +1012,7 @@ async def test_large_named_python_test_is_paged_and_carries_pinned_setup_into_fi
     model.complete_with_tools.side_effect = grade
     row = await verify(sha, candidate(path), model)
     assert row["disposition"] == "rejected"
+    assert "2: " + anchor_return in prompts[0].splitlines()
     assert {f"{n}: {lines[n - 1]}" for n in range(36, 980)} <= {
         line for prompt in prompts for line in prompt.splitlines()
     }
@@ -920,6 +1062,7 @@ async def test_long_javascript_line_is_read_in_verified_fragments_after_redactio
     ]
     assert "".join(parts) == lines[2]
     assert len(parts) >= 3 and max(map(len, prompts)) < 28_000
+    assert len(prompts) == 1 + len(parts)
     assert secret not in json.dumps(row) and all(secret not in p for p in prompts)
 
 
@@ -945,9 +1088,11 @@ async def test_evidence_policy_identifies_new_manifests_and_results_even_without
     from mira.core.saved_finding_verifier import build_finding_scope
 
     scope = build_finding_scope(MiraConfig(), pull(frozen), {}, ())
-    assert scope.get("evidence_policy") == "complete-units-v1"
-    row = await verify(frozen, candidate("missing.py"), AsyncMock(), scope={})
+    assert scope.get("evidence_policy") == "complete-units-v2"
+    legacy_scope = {"evidence_policy": "complete-units-v1"}
+    row = await verify(frozen, candidate("missing.py"), AsyncMock(), scope=legacy_scope)
     assert row.get("evidence_policy") == scope["evidence_policy"]
+    assert legacy_scope["evidence_policy"] == "complete-units-v1"
     assert row["disposition"] == "inconclusive"
     assert not any(s.get("complete") for s in row["inspected_sources"])
 
@@ -1001,7 +1146,7 @@ async def test_unicode_separator_inside_literal_preserves_git_lines_in_unit_and_
     async def grade(*, messages, **kwargs):
         prompt = messages[0]["content"]
         prompts.append(prompt)
-        if len(prompts) > 1 and "2: " + literal in prompt.split("\n"):
+        if "2: " + literal in prompt.split("\n"):
             return decision(cites=[(OWN, path, 3, quote)])
         return decision(
             "plausible", "missing_context", "Does the lookupLabel function guard the length?"
@@ -1014,6 +1159,7 @@ async def test_unicode_separator_inside_literal_preserves_git_lines_in_unit_and_
     assert row["sources"] == [{"repository": OWN, "sha": sha, "path": path, "line": 3}]
     unit = next(s for s in row["inspected_sources"] if s.get("kind") == "function")
     assert unit["read_ranges"] == [[1, 4]] and unit["complete"]
+    assert len(prompts) == 1
     assert not any("42: synthetic();`;" in p.split("\n") for p in prompts)
 
 
@@ -1068,6 +1214,38 @@ async def test_unanchorable_finding_requires_a_citation_inside_its_identified_lo
     assert row["disposition"] == "inconclusive"
     assert any(s.get("complete") and s["path"] == path for s in row["inspected_sources"])
     assert path in row["question"]
+
+
+async def test_followup_citation_in_a_sibling_function_cannot_settle_a_missing_anchor(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    lines = [
+        "def lookup_marker(state):",
+        "",
+        "    return state.marker",
+        *[""] * 84,
+        "def approve_shipment(shipment):",
+        "    if shipment: return shipment",
+    ]
+    sha = save_objects(tmp_path, OWN, {ANCHOR: "\n".join(lines)})
+    model = AsyncMock()
+
+    async def grade(*, messages, **kwargs):
+        if f"{len(lines)}: {lines[-1]}" in messages[0]["content"]:
+            return decision(cites=[(OWN, ANCHOR, len(lines), lines[-1].strip())])
+        return decision(
+            "plausible", "missing_context", f"Does approve_shipment guard {ANCHOR}:{len(lines)}?"
+        )
+
+    model.complete_with_tools.side_effect = grade
+    row = await verify(sha, candidate(line=2), model)
+    assert model.complete_with_tools.await_count == 2
+    assert any(
+        r.get("symbol") == "approve_shipment" and r.get("complete")
+        for r in row["inspected_sources"]
+    )
+    assert row["disposition"] == "inconclusive" and ANCHOR in row["question"]
 
 
 @pytest.mark.parametrize("scenario", ["progressing-pages", "stalled-page", "flow-session-turn"])

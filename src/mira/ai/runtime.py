@@ -58,8 +58,10 @@ def for_scenario(provider: Any, scenario: str) -> Any:
 
 
 def batch_limit(provider: Any, configured: int) -> int:
-    """Do not build eight competing prompts for a single active credential."""
+    """Limit prepared batches to the strategy's usable inference capacity."""
     if isinstance(provider, FlowProvider) and provider.shared.get("job_id"):
+        if provider.shared.get("review_strategy") == "v4":
+            return min(configured, provider.batch_slots)
         return min(configured, provider.batch_capacity)
     return configured
 
@@ -287,16 +289,14 @@ class FlowProvider:
         self.runtime, self.scenario, self.snapshot = runtime, scenario, snapshot
         nodes = self._nodes(snapshot[scenario]) if scenario in snapshot else []
         node_connections = [runtime.store.connection(node.connection_id) for node in nodes]
-        self.batch_capacity = max(
-            1,
-            len(
-                {
-                    c["active_credential"]
-                    for c in node_connections
-                    if c.get("enabled") and c.get("active_credential")
-                }
-            ),
-        )
+        # Fallback nodes can share the same credential and its two Codex slots.
+        capacities = {
+            connection["active_credential"]: runtime.inference_capacity(connection)
+            for connection in node_connections
+            if connection.get("enabled") and connection.get("active_credential")
+        }
+        self.batch_capacity = max(1, len(capacities))
+        self.batch_slots = max(1, sum(capacities.values()))
         api_only = bool(node_connections) and all(
             c["provider"] not in {"claude-cli", "codex-cli"} for c in node_connections
         )
@@ -499,6 +499,7 @@ class FlowProvider:
                                         background=background,
                                         rank=rank,
                                         phase=self.scenario,
+                                        parallel_batches=self.shared.get("review_strategy") == "v4",
                                     )
                                 )
                                 step["session_slot"] = slot
@@ -616,7 +617,7 @@ class FlowProvider:
         worker = self.shared.get("worker") if mode == "real" else None
         node_order = list(enumerate(nodes))
         timed_out_sessions: set[str] = set()
-        v3 = self.shared.get("live_trial") == "v3"
+        strategy = self.shared.get("review_strategy") or self.shared.get("live_trial")
         try:
             for position, (index, node) in enumerate(node_order):
                 connection = self.runtime.store.connection(node.connection_id)
@@ -669,6 +670,7 @@ class FlowProvider:
                 for attempt in range(node.retries + 1):
                     step = {
                         "scenario": self.scenario,
+                        **({"review_strategy": strategy} if strategy else {}),
                         "node_id": node.id,
                         "node_name": node.name,
                         "provider": connection["provider"],
@@ -835,7 +837,7 @@ class FlowProvider:
                                         "cause": "quota",
                                     },
                                 )
-                        if v3 and cause == "session_timeout":
+                        if strategy in {"v3", "v4"} and cause == "session_timeout":
                             timed_out_sessions.add(active_id)
                             break
                         if cause in {"auth", "quota", "access"}:

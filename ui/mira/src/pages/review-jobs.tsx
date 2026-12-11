@@ -270,6 +270,7 @@ function JobCard({
     }
   }
   const title = job.pr_title || "Pull request #" + job.pr_number
+  const strategy = job.trial_arm || job.review_strategy
   const queue = job.finding_queue
   const conclusion = queue
     ? queue.counts.queued || queue.counts.running ? "Verifying findings" : queue.counts.inconclusive ? "Possible findings to review" : "Findings verified"
@@ -297,7 +298,7 @@ function JobCard({
                     <span title={job.owner + "/" + job.repo + " #" + job.pr_number} className="truncate text-sky-800 dark:text-sky-300">
                       {job.repo} #{job.pr_number}
                     </span>
-                    {job.trial_arm && <span className="shrink-0 rounded border px-1.5" title="Version assigned in the 48-hour pilot">{job.trial_arm.toUpperCase()}</span>}
+                    {strategy && <span className="shrink-0 rounded border px-1.5" title={job.trial_arm ? "Version assigned in the 48-hour pilot" : "Review version assigned to this SHA"}>{strategy.toUpperCase()}</span>}
                     <code title={job.head_sha} className="hidden shrink-0 font-mono @sm:inline">{job.head_sha.slice(0, 8)}</code>
                     {job.status !== "pending" && summary?.worker != null && (
                       <span className="hidden shrink-0 @md:inline">Worker {summary.worker}</span>

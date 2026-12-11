@@ -33,6 +33,7 @@ review:
   # checked for regressions outside their newest hunk.
   full_revalidation_on_synchronize: true
   exact_coverage: true
+  exact_review_strategy: v4
   # Apply only when the base branch has not yet adopted a coverage policy.
   coverage_defaults:
     sport-enlace-sas/gannar-monorepo:

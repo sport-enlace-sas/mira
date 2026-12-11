@@ -526,6 +526,33 @@ async def test_one_ready_request_per_pr_phase_alternates_even_after_cancellation
     assert turns.owner is None
 
 
+async def test_v4_gives_the_next_free_slot_to_a_waiting_pr():
+    turns = ReviewTurns(capacity=2)
+    order = []
+    first = asyncio.Event()
+    second = asyncio.Event()
+
+    async def review(pr, release=None):
+        async with turns.acquire(pr, phase="review", background=False, parallel_batches=True):
+            order.append(pr)
+            if release is not None:
+                await release.wait()
+
+    async with asyncio.TaskGroup() as workers:
+        workers.create_task(review("A", first))
+        workers.create_task(review("A", second))
+        await asyncio.sleep(0)
+        assert order == ["A", "A"]
+        workers.create_task(review("A"))
+        workers.create_task(review("B"))
+        await asyncio.sleep(0)
+        first.set()
+        await asyncio.sleep(0)
+        second.set()
+    assert order == ["A", "A", "B", "A"]
+    assert not turns._admission and not turns.foreground and turns.owner is None
+
+
 async def test_reachability_critic_holds_speculation_but_preserves_security_and_proven():
     from dataclasses import replace
     from unittest.mock import AsyncMock

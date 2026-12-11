@@ -46,6 +46,117 @@ def _render(manifest: dict) -> str:
     )
 
 
+@pytest.mark.parametrize(("version", "revision"), [("v3", "v4"), ("v4", "v4-hybrid-1")])
+def test_immutable_manifest_keeps_review_version_distinct_from_implementation(version, revision):
+    manifest = build_coverage_manifest(
+        _pr(),
+        {
+            "files": [{"path": "api.py", "status": "failed"}],
+            "review_version": version,
+            "strategy_revision": revision,
+            "audit_generation": 2,
+            "inventory_complete": True,
+        },
+    )
+    assert manifest.get("review_version") == version
+    assert manifest["strategy_revision"] == revision
+    assert manifest.get("audit_generation") == (2 if version == "v4" else None)
+    assert not manifest["complete"] and manifest["counts"]["failed"] == 1
+
+
+def test_checkpoint_namespace_recovers_the_recorded_revision_and_installation():
+    from mira.core.batch_checkpoints import checkpoint_prefix
+
+    pr = _pr()
+    pair = f"example/repo:23:{pr.base_sha}:{pr.head_sha}:"
+    assert checkpoint_prefix("v3", pr, 7, revision="v4") == f"v3:{pair}"
+    assert checkpoint_prefix("v4", pr, 7) == f"v4:v4-hybrid-1:github:7:{pair}"
+    assert checkpoint_prefix("v4", pr, 9, revision="older") == f"v4:older:github:9:{pair}"
+
+
+def test_exact_queue_pins_strategy_across_redelivery_and_worker_restart(tmp_path):
+    import json
+    from dataclasses import asdict
+
+    db = AppDatabase(str(tmp_path / "queue.db"))
+    pr = _pr()
+    request = {
+        "owner": pr.owner,
+        "repo": pr.repo,
+        "pr_number": pr.number,
+        "pr_url": pr.url,
+        "pr_title": pr.title,
+        "installation_id": 7,
+        "is_private": True,
+    }
+
+    def enqueue(strategy):
+        return db.enqueue_review_job(
+            **request,
+            head_sha=pr.head_sha,
+            snapshot_data=json.dumps(asdict(pr)),
+            version_time=time.time(),
+            review_strategy=strategy,
+        )
+
+    assert enqueue("")
+    old = db.claim_next_review_job()
+    assert not enqueue("v4")
+    assert db.get_review_job_request(old.id).review_strategy == ""
+    db.finish_review_job(old.id)
+    pr.head_sha = "d" * 40
+    assert enqueue("v4")
+    current = db.claim_next_review_job()
+    assert current.review_strategy == "v4"
+    assert not enqueue("v1")
+    restarted = AppDatabase(str(tmp_path / "queue.db"))
+    assert restarted.recover_interrupted_review_jobs() == 1
+    resumed = restarted.claim_next_review_job()
+    assert (resumed.id, resumed.review_strategy) == (current.id, "v4")
+    assert restarted.get_review_job_request(current.id).review_strategy == "v4"
+    assert restarted.list_review_jobs()[0].review_strategy == "v4"
+
+
+def test_fresh_reaudits_have_distinct_generations_on_the_same_job(tmp_path):
+    import json
+    from dataclasses import asdict
+
+    db = AppDatabase(str(tmp_path / "audits.db"))
+    pr = _pr()
+    request = {
+        "owner": pr.owner,
+        "repo": pr.repo,
+        "pr_number": pr.number,
+        "head_sha": pr.head_sha,
+        "pr_url": pr.url,
+        "pr_title": pr.title,
+        "installation_id": 7,
+        "is_private": True,
+        "snapshot_data": json.dumps(asdict(pr)),
+        "review_strategy": "v4",
+    }
+    assert db.enqueue_review_job(**request)
+    initial = db.claim_next_review_job()
+    assert initial.audit_generation == 0
+    db.finish_review_job(initial.id)
+    for generation in (1, 2):
+        assert db.enqueue_review_job(**request, manual_since=time.time(), reaudit=True)
+        assert not db.enqueue_review_job(**request, manual_since=time.time(), reaudit=True)
+        fresh = db.claim_next_review_job()
+        assert (fresh.id, fresh.audit_generation, fresh.attempts) == (initial.id, generation, 1)
+        assert db.recover_interrupted_review_jobs() == 1
+        resumed = db.claim_next_review_job()
+        assert (resumed.id, resumed.audit_generation, resumed.attempts) == (
+            initial.id,
+            generation,
+            2,
+        )
+        db.finish_review_job(resumed.id)
+        assert db.enqueue_review_job(**request, manual_since=time.time(), reaudit=True, resume=True)
+        assert db.claim_next_review_job().audit_generation == generation
+        db.finish_review_job(initial.id)
+
+
 def test_manifest_preserves_every_file_and_distinguishes_failing_lots(tmp_path, monkeypatch):
     monkeypatch.setenv("MIRA_PUBLIC_ORIGIN", "https://mira.example.com/")
     pr = _pr()
