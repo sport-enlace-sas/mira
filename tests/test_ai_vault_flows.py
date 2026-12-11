@@ -2442,3 +2442,140 @@ async def test_unavailable_session_quota_keeps_recorded_tokens_and_credential_he
         result
     )
     assert store.credential_metadata(cred) == before
+
+
+async def test_finding_workers_borrow_an_available_fallback_while_claude_is_busy(
+    store, monkeypatch
+):
+    from dataclasses import asdict
+
+    from mira.core import finding_work
+    from mira.models import PRInfo
+
+    claude, _ = connection(store)
+    codex, _ = connection(store, "codex-cli", secret="separate-test-account")
+    fid = chain(store, claude, ("claude-test", "codex-test"))
+    flow = store.flow(fid)
+    flow["nodes"][1]["connection_id"] = codex
+    store.publish(
+        FlowInput(name="Verifier", nodes=flow["nodes"], edges=flow["edges"], expected_version=1),
+        1,
+        fid,
+    )
+
+    runtime = AIRuntime(store)
+    monkeypatch.setattr("mira.ai.runtime.current", lambda: runtime)
+    monkeypatch.setattr("mira.llm.create_llm", runtime.provider)
+    monkeypatch.setattr(store, "finding_group_is_current", lambda _: True)
+    started, release = asyncio.Event(), asyncio.Event()
+    original_busy = runtime.worker_connection_busy
+    decisions = []
+
+    def is_busy(cid, worker):
+        busy = original_busy(cid, worker)
+        decisions.append((worker, busy))
+        return busy
+
+    monkeypatch.setattr(runtime, "worker_connection_busy", is_busy)
+    calls = []
+
+    async def invoke(config):
+        calls.append(config.provider)
+        if config.provider == "claude-cli":
+            started.set()
+            await release.wait()
+        return '{"ok":true}'
+
+    async def process(_store, _claim, verify, *, meter):
+        await verify()
+
+    async def verify(*args, llm, **kwargs):
+        await llm.complete([])
+        return {}
+
+    mock_broker(runtime, invoke)
+    monkeypatch.setattr(finding_work, "process_claim", process)
+    monkeypatch.setattr("mira.core.saved_finding_verifier.verify_saved_finding", verify)
+    auth = SimpleNamespace(get_installation_token=AsyncMock())
+
+    def claim(worker, pr_number):
+        pr = PRInfo(
+            "Review",
+            "",
+            "main",
+            "head",
+            f"https://github.com/acme/jobs/pull/{pr_number}",
+            pr_number,
+            "acme",
+            "jobs",
+            "a" * 40,
+            "b" * 40,
+        )
+        return {
+            "job_id": pr_number,
+            "manifest_id": str(pr_number),
+            "foreground": True,
+            "verifier_worker": worker,
+            "context": {"pr": asdict(pr), "scope": {}, "installation_id": 1},
+            "candidate": {
+                "severity": "WARNING",
+                "category": "bug",
+                "path": "src/jobs.py",
+                "line": 1,
+                "title": "Review evidence",
+                "body": "Check the code.",
+                "confidence": 0.95,
+            },
+        }
+
+    first = asyncio.create_task(finding_work._consume_finding(store, auth, claim(1, 15)))
+    try:
+        second = asyncio.create_task(finding_work._consume_finding(store, auth, claim(2, 16)))
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(second, 2)
+        assert calls == ["claude-cli", "codex-cli"]
+        assert (6, True) in decisions
+    finally:
+        release.set()
+        await first
+        await runtime.audit_writer.close()
+
+
+async def test_verifier_waiting_for_a_fair_turn_does_not_hold_the_technical_session(store):
+    from mira.ai.review_turns import ReviewTurns
+
+    claude, credential = connection(store)
+    chain(store, claude, ("claude-test",))
+    runtime = AIRuntime(store)
+    turns = runtime._review_turns[credential] = ReviewTurns()
+    verifier = runtime.provider(LLMConfig(ai_scenario="self_critique"))
+    loop = asyncio.get_running_loop()
+    checking_priority = asyncio.Event()
+
+    def is_historical():
+        loop.call_soon_threadsafe(checking_priority.set)
+        return False
+
+    verifier.shared.update(
+        worker=5, job_id=16, finding_verification=True, is_historical=is_historical
+    )
+
+    async def infer(_):
+        return '{"ok":true}'
+
+    mock_broker(runtime, infer)
+    task = None
+    try:
+        async with turns.acquire("technical-pr", background=False):
+            task = asyncio.create_task(verifier.complete([]))
+            await asyncio.wait_for(checking_priority.wait(), 2)
+            assert runtime.worker_connection_busy(claude, 1)
+            async with asyncio.timeout(0.5), runtime.worker_connection(claude, 1):
+                assert not task.done()
+        assert await asyncio.wait_for(task, 2) == '{"ok":true}'
+        assert runtime.worker_connection_free(claude)
+    finally:
+        if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await runtime.audit_writer.close()

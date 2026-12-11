@@ -1301,6 +1301,8 @@ async def test_worker_deadlines_follow_external_operations_without_restarting_pa
 
     if scenario == "flow-session-turn":
         model = MagicMock(spec=FlowProvider)
+        # A managed adapter without a scenario uses the default verification flow.
+        assert not hasattr(model, "scenario")
         model.shared = {}
         model.for_scenario.return_value = model
     else:
@@ -1324,3 +1326,24 @@ async def test_worker_deadlines_follow_external_operations_without_restarting_pa
             s.get("complete") and s["end_line"] == len(lines) for s in result["inspected_sources"]
         )
     store.renew_finding_claim.assert_called()
+
+
+async def test_saved_finding_does_not_change_the_assigned_deep_verification_flow(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from mira.ai.runtime import FlowProvider
+    from mira.core import saved_finding_verifier as verifier
+
+    llm = MagicMock(spec=FlowProvider)
+    llm.scenario = "fix_verification"
+    submit = AsyncMock(return_value={})
+    monkeypatch.setattr(verifier, "_critique_verdicts", submit)
+    finding = ReviewComment(ANCHOR, 1, None, Severity.BLOCKER, "bug", "Claim", "Trace it", 0.95)
+
+    with pytest.raises(verifier.FindingVerificationUnavailable):
+        await verifier._grade(llm, llm, finding, [], "", [])
+    assert submit.await_args.kwargs["scenario"] == "fix_verification"
+    directions = submit.await_args.kwargs["supporting_evidence"]
+    assert "triggering input or state" in directions
+    assert "observable consequence" in directions
+    assert "smallest supported correction" in directions

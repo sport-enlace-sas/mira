@@ -218,7 +218,10 @@ def finding_thread_body(
             )
             if allow_suggestion:
                 patch = _verified_suggestion(pr, candidate, verdict)
-        body = f"**Confirmed finding** — {body}"
+        first, *rest = re.split(r"(?<=[.!?])\s+", body, maxsplit=1)
+        if first.rstrip(".!?").casefold() == title.rstrip(".!?").casefold():
+            body = " ".join(rest)
+        body = f"**Confirmed finding** — {body}" if body else "**Confirmed finding**"
     else:
         concern = _finding_title(candidate, verdict, restricted)
         title = "Possible finding" if restricted else f"Possible finding · {concern}"
