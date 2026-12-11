@@ -329,7 +329,11 @@ def effective_capacity(
         (rank[0], window)
         for rank, window, fresh in latest.values()
         if window["resets_at"] is None or window["resets_at"] > now
-        if fresh or (window["resets_at"] and window["remaining_percent"] <= reserve_percent)
+        if fresh
+        or (
+            window["remaining_percent"] <= reserve_percent
+            and (window["resets_at"] or rank[0] + CACHE_SECONDS) > now
+        )
     ]
     limiting = min(
         (window for _, window in applicable),
@@ -383,7 +387,7 @@ def _retain_missing_limits(current: dict, previous: dict) -> list[dict]:
             scope = key(window)
             if (
                 scope not in reported
-                and (window["resets_at"] or 0) > now
+                and (window["resets_at"] or checked + CACHE_SECONDS) > now
                 and window["remaining_percent"] <= ROUTING_RESERVE_PERCENT
                 and checked >= retained.get(scope, {}).get("checked_at", 0)
             ):

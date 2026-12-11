@@ -518,7 +518,7 @@ class FlowProvider:
         self.runtime.account_router.record_quota(
             route, node.model, signal, account_wide=account_wide
         )
-        if not route.adaptive or not account_wide:
+        if not route.adaptive:
             self._record_access(route.credential_id, node, "quota")
         step.update(retry_at=signal["until"], reset_at=reset_at)
 

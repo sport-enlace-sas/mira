@@ -67,6 +67,8 @@ const selectionDetails = new Map([
   ["previous_account_unavailable", "Previous account unavailable"],
   ["preferred_account_unavailable", "Preferred account unavailable"],
   ["preferred_account_quota", "Preferred account on cooldown"],
+  ["preferred_account_quota_reserve", "Preferred account reached its quota reserve"],
+  ["preferred_account_expiring", "Preferred session needs renewal"],
   ["preferred_account_busy", "Preferred account busy"],
   ["model_access", "Model access took priority"],
   ["available_capacity", "Available capacity"],
@@ -1683,6 +1685,7 @@ export function AIPage() {
                 disabled={
                   !can("ai.diagnostics.run") ||
                   !flow?.id ||
+                  busy ||
                   diagnostic?.status === "running"
                 }
                 onClick={() =>

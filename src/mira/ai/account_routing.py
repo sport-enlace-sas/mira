@@ -242,6 +242,8 @@ class AccountRouter:
             and now - checked >= CODEX_CATALOG_TTL
         ):
             return None
+        if adaptive and status == "quota":
+            return None  # A rate limit is not proof of model entitlement.
         return status
 
     @staticmethod
@@ -373,18 +375,19 @@ class AccountRouter:
                 return "credential_changed"
             if route.adaptive and self.session_expiring(current, node, time.time()):
                 return "session_expiring" if current.get("renewable") else "auth"
-            if (
-                route.adaptive
-                and self._access_status(
+            if route.adaptive:
+                now = time.time()
+                access = self._access_status(
                     self.store.state(
                         f"access:{route.credential_id}:{node.model}:{node.reasoning_effort}", {}
                     ),
                     adaptive=True,
-                    now=time.time(),
+                    now=now,
                 )
-                == "denied"
-            ):
-                return "access"
+                catalog = self.store.state(f"catalog:{route.credential_id}", {})
+                rank = self._access_rank(node, access, catalog, now)
+                if rank is None or (rank == 2 and route.reason == "alternate_account"):
+                    return "access"
         if self.cooldown(route, node.model).get("until", 0) > time.time():
             return "quota"
         return None
@@ -492,7 +495,13 @@ class AccountRouter:
                 elif primary is None:
                     route.detail = "preferred_account_unavailable"
                 elif primary.signal.get("until", 0) > now:
-                    route.detail = "preferred_account_quota"
+                    route.detail = (
+                        "preferred_account_quota_reserve"
+                        if primary.signal.get("cause") == "quota_reserve"
+                        else "preferred_account_quota"
+                    )
+                elif adaptive and self.session_expiring(primary.credential, node, now):
+                    route.detail = "preferred_account_expiring"
                 elif self.demand.get(primary.capacity_key, 0) >= self.slots(primary):
                     route.detail = "preferred_account_busy"
                 elif route.access_rank < primary.access_rank:
