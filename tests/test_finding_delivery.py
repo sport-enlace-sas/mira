@@ -1,6 +1,6 @@
 """Exact-revision publication of the durable candidate decisions."""
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -222,6 +222,30 @@ def test_compact_candidate_keeps_base_anchor_and_protects_private_evidence():
     assert f"[View base code](https://github.com/acme/service/blob/{BASE}/guards.py#L12)" in body
     assert "additional decisions" not in body
     assert "private ledger" not in body.lower() and "acme/private-ledger" not in body
+
+
+def test_short_risks_and_legacy_evidence_fit_before_extended_details():
+    from mira.core.finding_delivery import project_finding_verification
+    from mira.core.review_reports import finding_check_lines
+
+    manifest, detail, _ = sample(["queued"] * 38, new_format=True)
+    for entry in detail["items"]:
+        entry["candidate"]["body"] = "Check the balance before settlement."
+    projected, verdict = project_finding_verification(manifest, detail)
+    entry = verdict.groups["pending"][0]
+    source = f"[Prior evidence](https://github.com/acme/service/blob/{BASE}/evidence.py#L3)"
+    verdict.groups["discarded"].append(
+        replace(
+            entry,
+            title="Prior guard",
+            reason="The evidence clears this risk. " * 8,
+            sources=(source,),
+        )
+    )
+    body = "\n".join(finding_check_lines(projected, verdict, byte_budget=10700))
+    assert body.count("**Reported risk** · Check the balance before settlement.") == 38
+    assert source in body
+    assert len(body.encode()) <= 10700
 
 
 def test_clean_candidate_check_requires_completed_coverage_and_no_human_work():
