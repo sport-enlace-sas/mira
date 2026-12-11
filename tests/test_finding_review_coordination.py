@@ -16,9 +16,20 @@ from mira.core.finding_work import queue_records
 from mira.dashboard.db import AppDatabase
 from mira.models import PRInfo, ReviewComment, Severity
 from tests import test_finding_queue as queue_fixtures
+from tests import test_review_admission as admission_fixtures
 
 # The queue fixture creates and drops one schema on the disposable CI PostgreSQL service.
 postgres_outboxes = queue_fixtures.stores
+version_db = admission_fixtures.version_db
+
+
+@pytest.fixture
+def version_stores(version_db, tmp_path):
+    return (
+        version_db,
+        AIStore(version_db, tmp_path / "private"),
+        AIStore(version_db, tmp_path / "private"),
+    )
 
 
 @pytest.fixture
@@ -81,6 +92,135 @@ def verify_next(store, disposition, **details):
             **details,
         },
     )
+
+
+@pytest.mark.parametrize("submitted", [True, False], ids=["posted", "retargeted-before-post"])
+@pytest.mark.parametrize("observation_lag", [False, True], ids=["observed-base", "admitted-base"])
+def test_late_historical_verdict_preserves_the_current_pair_finding(
+    version_stores, submitted, observation_lag
+):
+    import json
+    from dataclasses import replace
+
+    db, store, restarted = version_stores
+    first = PRInfo("Review", "", "main", "feature", "", 7, "acme", "jobs", "a" * 40, "b" * 40)
+    second = replace(first, base_sha="c" * 40)
+
+    def ready(pr):
+        assert db.observe_review_version(
+            pr.owner,
+            pr.repo,
+            pr.number,
+            head=pr.head_sha,
+            base=pr.base_sha,
+            eligible=True,
+            checked_at=time.time(),
+        )
+
+    for pr in (first, second):
+        assert db.enqueue_review_job(
+            owner=pr.owner,
+            repo=pr.repo,
+            pr_number=pr.number,
+            pr_url=pr.url,
+            pr_title=pr.title,
+            head_sha=pr.head_sha,
+            base_sha=pr.base_sha,
+            installation_id=42,
+            is_private=True,
+            snapshot_data=json.dumps(asdict(pr)),
+            authoritative=True,
+            version_time=time.time(),
+        )
+        if pr == first or not observation_lag:
+            ready(pr)
+    records = queue_records(
+        [
+            ReviewComment(
+                "src/main.py",
+                1,
+                None,
+                Severity.WARNING,
+                "bug",
+                "missing guard",
+                "missing guard",
+                0.95,
+            )
+        ]
+    )
+    (key,) = records
+
+    # The newer base's technical review completes first. Both snapshots verified the same claim.
+    for index, (pr, mid) in enumerate([(second, "current"), (first, "earlier")]):
+        job = store.rows("SELECT id FROM mira_review_jobs WHERE base_sha=?", (pr.base_sha,))[0][0]
+        manifest = {
+            "id": mid,
+            "created_at": 100 + index,
+            "job_id": job,
+            "repository": "acme/jobs",
+            "pr_number": 7,
+            "base_sha": pr.base_sha,
+            "head_sha": pr.head_sha,
+        }
+        store.enqueue_finding_verifications(
+            manifest, {"pr": asdict(pr), "job_id": job, "installation_id": 42}, records
+        )
+        store.attach_finding_delivery(mid, comment_id=40 + index)
+        verify_next(store, "confirmed")
+
+    claim = restarted.claim_finding_review()
+    assert claim["manifest_id"] == "current"
+    if submitted:
+        assert restarted.finish_finding_review(
+            "current", claim["claim_token"], {key: {"status": "posted", "review_id": 81}}
+        )
+    ready(first)
+    if not submitted:
+        assert restarted.finish_finding_review(
+            "current", claim["claim_token"], {key: {"status": "superseded"}}
+        )
+        returned = restarted.claim_finding_review()
+        assert returned["manifest_id"] == "earlier"
+        assert restarted.finish_finding_review(
+            "earlier", returned["claim_token"], {key: {"status": "posted", "review_id": 82}}
+        )
+    ready(second)
+    assert restarted.claim_finding_review() is None
+    assert restarted.finding_thread_deliveries("current")[key]["review_id"] == (
+        81 if submitted else 82
+    )
+
+
+def test_ready_observation_during_a_superseded_send_releases_the_same_pair_once(
+    version_stores, monkeypatch
+):
+    db, store, _ = version_stores
+    now = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    (key,) = admit(version_stores, "ready-again", ["guard"])
+    verify_next(store, "confirmed")
+    sending = store.claim_finding_review()
+    for eligible in [False, True]:
+        now[0] += 1
+        assert db.observe_review_version(
+            "acme",
+            "jobs",
+            7,
+            head=sending["head_sha"],
+            base=sending["base_sha"],
+            eligible=eligible,
+            checked_at=now[0],
+        )
+    now[0] += 1
+    assert store.finish_finding_review(
+        "ready-again", sending["claim_token"], {key: {"status": "superseded"}}
+    )
+    resumed = store.claim_finding_review()
+    assert resumed and resumed["review_marker"] == sending["review_marker"]
+    assert store.finish_finding_review(
+        "ready-again", resumed["claim_token"], {key: {"status": "superseded"}}
+    )
+    assert store.claim_finding_review() is None
 
 
 def test_ready_findings_publish_in_batches_while_siblings_are_still_verifying(stores):

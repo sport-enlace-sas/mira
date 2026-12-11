@@ -8,7 +8,7 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from mira.ai.finding_queue import _NOT_CANCELLED, FindingVerificationQueue, _seconds
+from mira.ai.finding_queue import _NOT_CANCELLED, _PARENT_SCOPE, FindingVerificationQueue, _seconds
 
 FINDING_THREAD_SCHEMA = """
 CREATE TABLE IF NOT EXISTS ai_finding_threads (
@@ -60,10 +60,47 @@ class FindingThreadOutbox(FindingVerificationQueue):
                 "manifest_id=excluded.manifest_id,source_created_at=excluded.source_created_at,status='queued',"
                 "claim_token='',lease_until=0,available_at=0,finished_at=NULL,error='',delivery=NULL "
                 "WHERE ai_finding_threads.status NOT IN ('posted','existing') AND "
-                "(excluded.source_created_at>ai_finding_threads.source_created_at OR "
+                "NOT EXISTS (SELECT 1 FROM ai_finding_groups g JOIN mira_review_jobs j ON "
+                + _PARENT_SCOPE
+                + " WHERE g.manifest_id=excluded.manifest_id AND j.historical=1) AND "
+                "(EXISTS (SELECT 1 FROM ai_finding_groups g JOIN mira_review_jobs j ON "
+                + _PARENT_SCOPE
+                + " WHERE g.manifest_id=ai_finding_threads.manifest_id AND j.historical=1) OR "
+                "excluded.source_created_at>ai_finding_threads.source_created_at OR "
                 "(excluded.source_created_at=ai_finding_threads.source_created_at AND excluded.manifest_id>ai_finding_threads.manifest_id))"
             ),
             (manifest_id, key) if key is not None else (manifest_id,),
+        )
+
+    def _restore_current_finding_threads(self, cur, now: float) -> None:
+        """A retarget can make an already verified, unsent candidate current again."""
+        cur.execute(
+            self.sql(
+                "WITH ready AS (SELECT g.manifest_id,g.created_at,t.manifest_id AS previous,"
+                "t.repository,t.pr_number,t.head_sha,t.candidate_key,ROW_NUMBER() OVER (PARTITION BY "
+                "t.repository,t.pr_number,t.head_sha,t.candidate_key "
+                "ORDER BY g.created_at DESC,g.manifest_id DESC) AS precedence "
+                "FROM mira_review_pr_observations o JOIN ai_finding_groups g ON "
+                "g.repository=o.owner || '/' || o.repo AND g.pr_number=o.pr_number "
+                "AND g.base_sha=o.base_sha AND g.head_sha=o.head_sha "
+                "JOIN ai_finding_candidates c ON c.manifest_id=g.manifest_id "
+                "JOIN ai_finding_threads t ON t.repository=LOWER(g.repository) AND t.pr_number=g.pr_number "
+                "AND t.head_sha=g.head_sha AND t.candidate_key=c.candidate_key "
+                "JOIN ai_finding_groups owner ON owner.manifest_id=t.manifest_id "
+                "WHERE o.platform='github' AND o.eligible=1 AND g.attached=1 AND g.superseded_by='' "
+                "AND NOT EXISTS (SELECT 1 FROM mira_review_jobs j WHERE "
+                + _PARENT_SCOPE
+                + " AND (j.historical=1 OR j.error='cancelled_by_user')) "
+                "AND c.status IN ('confirmed','inconclusive') "
+                "AND (t.status IN ('queued','superseded') OR (t.status='running' AND t.lease_until<=?)) "
+                "AND (owner.base_sha<>o.base_sha OR (t.status='superseded' AND t.started_at<o.checked_at))) "
+                "UPDATE ai_finding_threads AS t SET manifest_id=r.manifest_id,source_created_at=r.created_at,"
+                "status='queued',claim_token='',lease_until=0,available_at=0,finished_at=NULL,error='',delivery=NULL "
+                "FROM ready r WHERE r.precedence=1 AND t.repository=r.repository AND t.pr_number=r.pr_number "
+                "AND t.head_sha=r.head_sha AND t.candidate_key=r.candidate_key AND t.manifest_id=r.previous "
+                "AND (t.status IN ('queued','superseded') OR (t.status='running' AND t.lease_until<=?))"
+            ),
+            (now, now),
         )
 
     def _seed_finding_threads(self, cur: Any) -> None:
@@ -114,6 +151,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
         duration = _seconds(lease_seconds, positive=True)
         with self.transaction(write=True) as cur:
             now = time.time()
+            self._restore_current_finding_threads(cur, now)
             cur.execute(
                 self.sql(
                     "SELECT g.manifest_id,g.job_id,g.repository,g.pr_number,g.base_sha,g.head_sha,g.context_data,g.comment_id,"
@@ -191,6 +229,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
         duration = _seconds(lease_seconds, positive=True)
         with self.transaction(write=True) as cur:
             now = time.time()
+            self._restore_current_finding_threads(cur, now)
             cur.execute(
                 self.sql(
                     "SELECT g.manifest_id,g.job_id,g.repository,g.pr_number,g.base_sha,g.head_sha,g.context_data,b.review_marker,t.attempt "

@@ -11,7 +11,7 @@ import httpx
 from mira.core.evidence_sources import valid_pin
 from mira.core.pinned_finding_tree import redact_evidence
 from mira.models import PRInfo, ReviewComment
-from mira.providers.github import _finding_id
+from mira.providers.github import _finding_id, finding_pull_is_current
 
 _MARKER = re.compile(r"<!-- mira-finding-thread:([0-9a-f]{64}) -->")
 _APP = re.compile(r"[a-zA-Z0-9-]{1,100}")
@@ -145,13 +145,7 @@ async def deliver_thread(
     async def active():
         response = await client.get(pull)
         response.raise_for_status()
-        target = response.json()
-        return (
-            target.get("state") == "open"
-            and (target.get("head") or {}).get("sha") == pr.head_sha
-            and (target.get("base") or {}).get("sha") == pr.base_sha
-            and await can_publish()
-        )
+        return finding_pull_is_current(pr, response.json()) and await can_publish()
 
     if existing := await find_existing():
         return existing
@@ -566,17 +560,12 @@ async def _deliver_review_page(
     reviews = pull + "/reviews"
     revision = f"<!-- mira-thread-revision:{pr.base_sha}:{pr.head_sha} -->"
     superseded = {k: {"status": "superseded"} for k in by_key}
+    same_head = re.compile(rf"<!-- mira-thread-revision:[a-f0-9]{{40}}:{pr.head_sha} -->")
 
     async def active():
         response = await client.get(pull)
         response.raise_for_status()
-        row = response.json()
-        return (
-            row.get("state") == "open"
-            and (row.get("head") or {}).get("sha") == pr.head_sha
-            and (row.get("base") or {}).get("sha") == pr.base_sha
-            and await can_publish()
-        )
+        return finding_pull_is_current(pr, response.json()) and await can_publish()
 
     previous = {}
     known_reviews = {}
@@ -585,13 +574,13 @@ async def _deliver_review_page(
     same_series = {review_marker}
     parent_identity = page[0] if page else review_marker.split(":")[1][:64]
 
-    def authenticated_marker(row):
+    def authenticated_marker(row, *, any_base=False):
         lines = (row.get("body") or "").splitlines()
         if (
             _app_authored(row, app)
             and row.get("commit_id") == pr.head_sha
             and len(lines) >= 2
-            and lines[1] == revision
+            and (same_head.fullmatch(lines[1]) if any_base else lines[1] == revision)
             and _REVIEW_MARKER.fullmatch(lines[0])
             and type(row.get("id")) is int
             and row["id"] > 0
@@ -626,6 +615,13 @@ async def _deliver_review_page(
         nonlocal reported_limit, last_page
         async for row in _review_pages(client, reviews):
             marker = authenticated_marker(row)
+            if not marker and row.get("state") == "COMMENTED":
+                # A retarget can transfer an unacknowledged delivery to another manifest.
+                # Recover submitted receipts by their head-scoped candidate identities.
+                if previous_marker := authenticated_marker(row, any_base=True):
+                    known_reviews[row["id"]] = review_location(row, previous_marker)
+                    previous.update(summary_receipts(row, previous_marker, "existing"))
+                continue
             if marker and row.get("state") == "COMMENTED":
                 known_reviews[row["id"]] = review_location(row, marker)
                 for line in (row.get("body") or "").splitlines()[2:]:
@@ -651,7 +647,7 @@ async def _deliver_review_page(
                 continue
             content = (row.get("body") or "").splitlines()
             key = by_marker.get(content[0]) if content else None
-            if key is None or len(content) < 2 or content[1] != revision:
+            if key is None or len(content) < 2 or not same_head.fullmatch(content[1]):
                 key = (
                     legacy.get((content[-1], row.get("path")))
                     if content and not issue and not review

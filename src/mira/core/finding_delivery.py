@@ -432,11 +432,12 @@ async def publish_finding_verification(
                     )
 
                 try:
-                    if not await provider.edit_audit_comment(
-                        pr, comment_id, rewrite, expected_author=expected_app
-                    ):
+                    edited = await provider.edit_audit_comment(
+                        pr, comment_id, rewrite, expected_author=expected_app, can_publish=allowed
+                    )
+                    if edited is False:
                         errors.append("audit_comment_mismatch")
-                    else:
+                    elif edited:
                         from mira.core.finding_work import rebind_narrative
 
                         await asyncio.to_thread(
@@ -453,6 +454,7 @@ async def publish_finding_verification(
                     current["check_run_id"],
                     expected_app=expected_app,
                     can_publish=allowed,
+                    finding_progress=True,
                     **output,
                 ):
                     errors.append("audit_check_mismatch")

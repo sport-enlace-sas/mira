@@ -1055,3 +1055,196 @@ async def test_abandoned_check_closes_after_restart_without_touching_adopted_or_
     else:
         assert state["conclusion"] == "success" and calls == ["GET"]
     db.close()
+
+
+@pytest.mark.parametrize("mode", ["individual", "grouped"])
+@pytest.mark.parametrize("transition", ["draft", "merged", "fork"])
+async def test_native_finding_delivery_rechecks_pull_before_every_write(mode, transition):
+    import httpx
+
+    from tests import test_finding_threads as individual
+    from tests import test_github_finding_review as grouped
+
+    remote = grouped.GitHub()
+    pr = grouped.PR if mode == "grouped" else individual.PR
+    moved = False
+    writes_after_transition = []
+
+    def github(request):
+        nonlocal moved
+        path = request.url.path
+        if request.method == "GET" and path.endswith("/pulls/7"):
+            repo = {"full_name": f"{pr.owner}/{pr.repo}", "id": 4, "fork": False}
+            source = (
+                {"full_name": "contributor/fork", "id": 6, "fork": True}
+                if moved and transition == "fork"
+                else repo
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "state": "open",
+                    "draft": moved and transition == "draft",
+                    "merged": moved and transition == "merged",
+                    "head": {"sha": HEAD, "repo": source},
+                    "base": {"sha": BASE, "repo": repo},
+                },
+            )
+        if request.method == "GET":
+            # The grouped sender already checked the PR. It changes while fetching diff anchors.
+            if path.endswith("/files"):
+                moved = True
+            return remote(request)
+        if mode == "individual" and not moved:
+            # GitHub rejected the first anchor. The PR changes before the file-level fallback.
+            moved = True
+            return httpx.Response(422, json={"errors": [{"field": "line"}]})
+        writes_after_transition.append(path)
+        return remote(request) if mode == "grouped" else httpx.Response(201, json={"id": 98})
+
+    if mode == "individual":
+        receipt = await individual.deliver(github)
+    else:
+        receipt = (await grouped.deliver(github, [grouped.entry("guard")]))["guard"]
+
+    assert moved
+    assert writes_after_transition == []
+    assert receipt["status"] == "superseded"
+
+
+async def test_retarget_reconciles_lost_native_receipts_on_the_same_head():
+    from dataclasses import replace
+
+    import httpx
+
+    from mira.providers.github_finding_threads import deliver_finding_review
+    from tests import test_github_finding_review as grouped
+
+    remote = grouped.GitHub()
+    entries = [grouped.entry("inline"), grouped.entry("summary", line=100)]
+    before = await grouped.deliver(remote, entries)
+    # The response was lost before the receipts were saved. The same candidate keys
+    # are subsequently confirmed by the new base, which now owns the delivery.
+    remote.base = "c" * 40
+    pr = replace(grouped.PR, base_sha=remote.base)
+    async with httpx.AsyncClient(
+        base_url="https://api.github.com", transport=httpx.MockTransport(remote)
+    ) as client:
+        after = await deliver_finding_review(
+            client,
+            pr,
+            entries,
+            expected_app="reviewer",
+            can_publish=AsyncMock(return_value=True),
+            review_marker="<!-- mira-finding-review:" + "e" * 64 + " -->",
+            summary="New base",
+        )
+    assert len(remote.posts) == 1
+    assert after["inline"]["comment_id"] == before["inline"]["comment_id"]
+    assert after["summary"]["review_id"] == before["summary"]["review_id"]
+    assert all(receipt["status"] == "existing" for receipt in after.values())
+
+
+@pytest.mark.parametrize("transition", ["ready", "draft", "merged", "fork", "retarget"])
+@pytest.mark.parametrize("completed", [False, True], ids=["open-check", "settled-check"])
+async def test_finding_progress_and_owned_check_follow_the_live_pull(
+    tmp_path, monkeypatch, transition, completed
+):
+    import json
+    from unittest.mock import Mock
+
+    import httpx
+
+    from mira.ai.store import AIStore
+    from mira.core.finding_delivery import publish_finding_verification
+    from mira.dashboard.db import AppDatabase
+    from mira.providers.github import GitHubProvider
+
+    manifest, detail, body = sample(["running"], new_format=True)
+    db = AppDatabase(str(tmp_path / "review.db"), admin_password="test-password")
+    store = AIStore(db)
+    monkeypatch.setattr(store, "finding_verification_detail", lambda _: detail)
+    monkeypatch.setattr(store, "review_coverage", lambda _: manifest)
+    monkeypatch.setattr(store, "is_finding_publication_current", lambda *_: True)
+    monkeypatch.setattr(store, "review_report_delivery_allowed", lambda *_: True)
+    comments, patches = [], []
+    comment = SimpleNamespace(
+        id=60,
+        issue_url=PR.url,
+        user=SimpleNamespace(type="Bot", login="mira[bot]"),
+        body=body,
+        edit=comments.append,
+    )
+    moved = False
+
+    def read_comment(comment_id):
+        nonlocal moved
+        assert comment_id == 60
+        moved = True
+        return comment
+
+    def pull():
+        repo = {"full_name": "acme/service", "fork": False, "id": 4}
+        source = (
+            {"full_name": "contributor/fork", "fork": True, "id": 6}
+            if moved and transition == "fork"
+            else repo
+        )
+        return {
+            "state": "open",
+            "draft": moved and transition == "draft",
+            "merged": moved and transition == "merged",
+            "head": {"sha": HEAD, "repo": source},
+            "base": {"sha": "c" * 40 if moved and transition == "retarget" else BASE, "repo": repo},
+        }
+
+    check = {
+        "id": 19,
+        "name": "Inlaze Advisory Reviewer",
+        "head_sha": HEAD,
+        "app": {"slug": "mira"},
+        "status": "completed" if completed else "in_progress",
+        "conclusion": "success" if completed else None,
+    }
+
+    def github(request):
+        if request.url.path.endswith("/pulls/14"):
+            return httpx.Response(200, json=pull())
+        assert request.url.path == "/repos/acme/service/check-runs/19"
+        if request.method == "PATCH":
+            patches.append(json.loads(request.content))
+            check.update(patches[-1])
+        return httpx.Response(200, json=check)
+
+    provider = GitHubProvider("fixture")
+    issue = SimpleNamespace(number=14, url=PR.url, get_comment=read_comment)
+    repo_api = SimpleNamespace(
+        get_issue=lambda _: issue, get_pull=lambda _: SimpleNamespace(raw_data=pull())
+    )
+    monkeypatch.setattr(
+        provider, "_make_client", Mock(return_value=SimpleNamespace(get_repo=lambda _: repo_api))
+    )
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(github), **kw)
+    )
+    try:
+        await publish_finding_verification(store, detail, provider, "mira")
+        assert moved
+        if transition == "ready":
+            assert len(comments) == 1 and comments[0] != body
+            assert len(patches) == 1 and check["output"]["title"] == "Verifying findings"
+            assert check["conclusion"] == ("success" if completed else None)
+        elif completed:
+            assert comments == []
+            assert patches == [] and check["conclusion"] == "success"
+        else:
+            assert comments == []
+            assert len(patches) == 1 and (check["status"], check["conclusion"]) == (
+                "completed",
+                "neutral",
+            )
+            assert "historical" in check["output"]["title"].lower()
+            assert not check["output"]["text"]
+    finally:
+        db.close()

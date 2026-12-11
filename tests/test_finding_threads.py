@@ -57,7 +57,14 @@ async def deliver(handler, *, guard=None):
 
 
 def remote(sha=HEAD):
-    return {"state": "open", "head": {"sha": sha}, "base": {"sha": BASE}}
+    repo = {"full_name": "acme/jobs", "id": 4, "fork": False}
+    return {
+        "state": "open",
+        "draft": False,
+        "merged": False,
+        "head": {"sha": sha, "repo": repo},
+        "base": {"sha": BASE, "repo": repo},
+    }
 
 
 def posted(body, *, author="audit-bot[bot]", sha=HEAD):

@@ -626,6 +626,84 @@ class TestPostComment:
 
 
 class TestCheckRuns:
+    @pytest.mark.parametrize("surface", ["check", "new-comment", "existing-comment"])
+    @pytest.mark.parametrize("change", ["retarget", "draft", "queue", "current"])
+    async def test_frozen_review_checks_eligibility_at_the_initial_write(
+        self, monkeypatch, surface, change
+    ):
+        from mira.config import MiraConfig
+        from mira.core.engine import ReviewEngine
+        from mira.core.review_reports import audit_comment_marker
+
+        provider = GitHubProvider("test-token")
+        pr = replace(_make_pr_info(), head_sha="a" * 40, base_sha="b" * 40)
+        marker = audit_comment_marker(pr.head_sha, pr.base_sha)
+        repo = {"id": 1, "full_name": "o/r", "fork": False}
+        current = True
+        writes = []
+        monkeypatch.setattr(
+            provider,
+            "find_bot_comment",
+            AsyncMock(return_value=23 if surface == "existing-comment" else None),
+        )
+        legacy_create = AsyncMock(return_value=73)
+        legacy_edit = AsyncMock()
+        monkeypatch.setattr(provider, "post_comment", legacy_create)
+        monkeypatch.setattr(provider, "update_comment", legacy_edit)
+
+        async def request(client, method, url, **kwargs):
+            nonlocal current
+            if method == "GET":
+                assert url.endswith("/repos/o/r/pulls/1")
+                if change == "queue":
+                    current = False
+                data = {
+                    "state": "open",
+                    "draft": change == "draft",
+                    "merged": False,
+                    "head": {"sha": pr.head_sha, "repo": repo},
+                    "base": {
+                        "sha": "c" * 40 if change == "retarget" else pr.base_sha,
+                        "repo": repo,
+                    },
+                }
+                return httpx.Response(200, json=data, request=httpx.Request(method, url))
+            writes.append((method, url, kwargs["json"]))
+            return httpx.Response(
+                200 if method == "PATCH" else 201,
+                json={"id": 23 if method == "PATCH" else 73},
+                request=httpx.Request(method, url),
+            )
+
+        monkeypatch.setattr(httpx.AsyncClient, "request", request)
+        engine = ReviewEngine(
+            MiraConfig(),
+            MagicMock(),
+            provider,
+            can_publish=lambda: current,
+            private_delivery_guard=lambda: True,
+        )
+        if surface == "check":
+            result = await engine._start_check(pr)
+        else:
+            result = await engine._post_placeholder_comment(pr, marker)
+        legacy_create.assert_not_awaited()
+        legacy_edit.assert_not_awaited()
+        if change != "current":
+            assert result is None and not writes
+            return
+        method, url, payload = writes[0]
+        assert len(writes) == 1
+        if surface == "check":
+            assert result == 73 and method == "POST" and url.endswith("/check-runs")
+            assert payload["head_sha"] == pr.head_sha
+        elif surface == "existing-comment":
+            assert result == 23 and method == "PATCH" and url.endswith("/issues/comments/23")
+            assert payload["body"].splitlines()[0] == marker
+        else:
+            assert result == 73 and method == "POST" and url.endswith("/issues/1/comments")
+            assert payload["body"].splitlines()[0] == marker
+
     @pytest.mark.asyncio
     async def test_start_creates_in_progress_run(self):
         provider = GitHubProvider.__new__(GitHubProvider)
