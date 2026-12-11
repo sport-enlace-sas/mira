@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { Loader2, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { aiApi, type SessionUsage } from "@/lib/api/ai"
+import { aiApi, type SessionAccount, type SessionUsage } from "@/lib/api/ai"
 
 const number = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 })
 const scopeNames = new Map([
@@ -50,6 +50,13 @@ const statusText: Record<SessionUsage["status"], string> = {
   busy: "The session is busy. MIRA will check again in 30 seconds.",
   api_key: "This credential has no provider-reported subscription limits.",
   unavailable: "Provider limits unavailable",
+}
+
+export function accountFromUsage(usage: SessionUsage): SessionAccount {
+  return { name: usage.account_name ?? null, email: usage.email, plan: usage.plan ?? null,
+    billing: usage.status === "api_key" ? "api_key" : null,
+    checked: ["ready", "partial", "api_key"].includes(usage.status),
+    checked_at: usage.account_checked_at ?? usage.checked_at }
 }
 
 export function SessionUsageDetails({
@@ -182,9 +189,11 @@ export function SessionUsageDetails({
 export function SessionUsagePanel({
   connectionId,
   credentialId,
+  onAccount,
 }: {
   connectionId: string
   credentialId: string
+  onAccount: (account: SessionAccount) => void
 }) {
   const [usage, setUsage] = useState<SessionUsage | null>(null)
   const [loading, setLoading] = useState(true)
@@ -205,6 +214,7 @@ export function SessionUsagePanel({
         const result = await aiApi.sessionUsage(connectionId, credentialId)
         if (stale) return
         setUsage(result)
+        if (result.status !== "busy") onAccount(accountFromUsage(result))
         setFailed(false)
         if (result.status === "busy") delay = 30_000
         else if (
@@ -241,7 +251,7 @@ export function SessionUsagePanel({
       document.removeEventListener("visibilitychange", read)
       window.clearTimeout(timer)
     }
-  }, [connectionId, credentialId, attempt])
+  }, [connectionId, credentialId, attempt, onAccount])
 
   return (
     <section

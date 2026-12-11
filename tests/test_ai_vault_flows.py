@@ -1290,6 +1290,71 @@ def test_delete_connection_requires_permissions_and_removes_only_owned_sessions(
         store.connection(cid)
 
 
+def test_explicit_preference_can_select_an_older_ready_session_and_preserves_the_others(store):
+    cid, older = connection(store)
+    newer = Vault(store).stage(cid, "oauth_token", "newer-token", 1)
+    secret, revision = Vault(store).read(newer)
+    Vault(store).update(newer, revision, secret, {"status": "ready"})
+    Vault(store).activate(cid, newer, 1)
+    path = f"/api/ai/connections/{cid}/credentials/{older}/activate"
+    store.grant(2, ["ai.view"], 1)
+    with api_client(store, SimpleNamespace(id=2, is_admin=False)) as client:
+        assert client.post(path).status_code == 403
+    with api_client(store, SimpleNamespace(id=1, is_admin=True)) as client:
+        assert client.post(path).status_code == 200
+        store.execute(
+            "UPDATE ai_credentials SET data=? WHERE id=?",
+            (json.dumps({"status": "ready", "expires_at": 1, "renewable": False}), newer),
+        )
+        assert client.post(path.replace(older, newer)).status_code == 400
+    assert store.connection(cid)["active_credential"] == older
+    assert {item["status"] for item in store.credentials(cid)} == {"ready"}
+    assert ("credential.preferred",) in store.rows(
+        "SELECT action FROM ai_audit WHERE resource=?", (older,)
+    )
+
+
+def test_connection_list_shows_saved_account_profile_and_only_operators_edit_the_price(store):
+    cid, session = connection(store)
+    other, _ = connection(store)
+    store.set_state(
+        f"account-usage:{session}",
+        {
+            "status": "ready",
+            "email": "owner@example.org",
+            "account_name": "Example owner",
+            "plan": "max",
+            "access_token": "provider-private-field",
+        },
+    )
+    path = f"/api/ai/connections/{cid}/credentials/{session}/settings"
+    body = {"monthly_amount": "200.00", "currency": "USD"}
+    store.grant(2, ["ai.view"], 1)
+    with api_client(store, SimpleNamespace(id=2, is_admin=False)) as viewer:
+        assert viewer.put(path, json=body).status_code == 403
+    with api_client(store, SimpleNamespace(id=1, is_admin=True)) as admin:
+        assert admin.put(path.replace(cid, other), json=body).status_code == 400
+        assert admin.put(path, json={**body, "monthly_amount": "-1"}).status_code == 422
+        assert admin.put(path, json=body).status_code == 200
+    with api_client(store, SimpleNamespace(id=2, is_admin=False)) as viewer:
+        response = viewer.get("/api/ai/connections")
+        assert "no-store" in response.headers["cache-control"]
+        chosen = next(c for c in response.json() if c["id"] == cid)["credentials"][0]
+        assert chosen["account"] == {
+            "email": "owner@example.org",
+            "name": "Example owner",
+            "plan": "max",
+            "billing": None,
+            "checked": True,
+            "checked_at": None,
+        }
+        assert chosen["settings"] == body
+        assert "provider-private-field" not in response.text
+        store.set_state(f"account-usage:{session}", {"status": "unavailable", "plan": None})
+        retryable = next(c for c in viewer.get("/api/ai/connections").json() if c["id"] == cid)
+        assert retryable["credentials"][0]["account"]["checked"] is False
+
+
 def test_session_message_targets_saved_credential_without_persisting_message(store):
     from mira.ai.runtime import current
 
@@ -2225,7 +2290,8 @@ for line in sys.stdin:
     assert msg["type"] == "control_request"
     request = msg["request"]
     if request["subtype"] == "initialize":
-        result = {"account": {"email": "candidate@example.org", "private": "internal-only"}}
+        result = {"account": {"email": "candidate@example.org", "displayName": "Test account",
+                              "subscriptionType": "max", "private": "internal-only"}}
     else:
         assert request == {"subtype": "get_usage", "skip_behaviors": True}
         auth["claudeAiOauth"].update(accessToken="renewed-access", refreshToken="renewed-refresh")
@@ -2250,6 +2316,7 @@ for line in sys.stdin:
         assert response.status_code == 200 and "no-store" in response.headers["cache-control"]
         result = response.json()
         assert result["email"] == "candidate@example.org" and result["status"] == "ready"
+        assert result["account_name"] == "Test account" and result["plan"] == "max"
         assert result["weekly"]["remaining_percent"] == 75.5
         assert result["weekly"]["resets_at"] > time.time()
         assert all(
@@ -2302,7 +2369,7 @@ for line in sys.stdin:
         result = {}
     elif msg["method"] == "account/read":
         assert msg["params"]["refreshToken"] is False
-        result = {"account": {"type": "chatgpt", "email": "codex@example.org"}}
+        result = {"account": {"type": "chatgpt", "email": "codex@example.org", "planType": "pro"}}
     else:
         assert msg["method"] == "account/rateLimits/read"
         result = {"accountId":"workspace", "rateLimits":{"secondary":{"usedPercent":1,"windowDurationMins":10080}},
@@ -2318,6 +2385,7 @@ for line in sys.stdin:
     async with store.session_lock(candidate, shared=True):
         result = await session_usage(store, cid, candidate)
     assert result["email"] == "codex@example.org" and result["weekly"]["remaining_percent"] == 0
+    assert result["plan"] == "pro"
     assert Vault(store).read(candidate) == before
     assert (await session_usage(store, cid, key))["status"] == "api_key"
 

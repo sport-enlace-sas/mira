@@ -29,6 +29,8 @@ ROUTING_RESERVE_PERCENT = 5
 @dataclass
 class _Account:
     email: str | None = None
+    name: str | None = None
+    plan: str | None = None
     workspace: str | None = None
     windows: list[dict] = field(default_factory=list)
 
@@ -42,6 +44,29 @@ def _email(value: object) -> str | None:
     ):
         return value
     return None
+
+
+def _name(value: object) -> str | None:
+    if isinstance(value, str) and value.isprintable() and 1 <= len(value.strip()) <= 120:
+        return value.strip()
+    return None
+
+
+def _plan(value: object) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9._ -]{0,39}", value):
+        return value.strip()
+    return None
+
+
+def account_summary(snapshot: dict) -> dict:
+    return {
+        "name": _name(snapshot.get("account_name")),
+        "email": _email(snapshot.get("email")),
+        "plan": _plan(snapshot.get("plan")),
+        "billing": "api_key" if snapshot.get("status") == "api_key" else None,
+        "checked": "plan" in snapshot and snapshot.get("status") in {"ready", "partial", "api_key"},
+        "checked_at": snapshot.get("account_checked_at") or snapshot.get("checked_at"),
+    }
 
 
 def _weekly(used: object, reset: object) -> dict | None:
@@ -148,6 +173,8 @@ async def _codex_account(auth: dict, persist: Callable[[dict], None] | None) -> 
             if account.get("type") != "chatgpt":
                 return result
             result.email = _email(account.get("email"))
+            result.name = _name(account.get("displayName") or account.get("name"))
+            result.plan = _plan(account.get("planType"))
             with suppress(ValueError):
                 limits = await request("account/rateLimits/read", {})
                 expected_account = auth.get("tokens", {}).get("account_id")
@@ -203,6 +230,8 @@ async def _claude_account(secret: dict, persist: Callable[[dict], None]) -> _Acc
                 initial = await control("initialize")
                 profile = initial.get("account") or {}
                 result.email = _email(profile.get("email"))
+                result.name = _name(profile.get("displayName") or profile.get("accountName"))
+                result.plan = _plan(profile.get("subscriptionType"))
                 # The SDK's "organization" is a display label. Only an explicitly
                 # scoped ID can distinguish members with the same email across tenants.
                 result.workspace = _scope(
@@ -428,18 +457,22 @@ async def _read_account(store: AIStore, provider: str, credential_id: str, reado
             # Native output and upstream errors may contain private account data.
             pass
         status = "unavailable"
-        if account.email or account.windows:
+        if account.email or account.name or account.plan or account.windows:
             status = "ready" if account.email and account.windows else "partial"
         if account.email and account.workspace:
             vault.remember_account(
                 credential_id, provider, account.workspace, account.email.casefold()
             )
+    checked_at = time.time()
     return {
         "status": status,
         "email": account.email,
+        "account_name": account.name,
+        "plan": account.plan,
+        "account_checked_at": checked_at,
         "weekly": _weekly_from(account.windows),
         "windows": account.windows,
-        "checked_at": time.time(),
+        "checked_at": checked_at,
         "stale": False,
     }
 
@@ -448,13 +481,13 @@ async def _provider_snapshot(store: AIStore, provider: str, credential: dict) ->
     credential_id = credential["id"]
     key = f"account-usage:{credential_id}"
     cached = store.state(key, {})
-    if _fresh(cached, time.time()):
+    if "plan" in cached and _fresh(cached, time.time()):
         return {"stale": False, **cached, "windows": _stored_windows(cached)}
     # Coalesce dashboard reads across workers. The credential lease also protects
     # native token renewal and cache writes against rotation or deletion.
     async with store.session_lock(key):
         cached = store.state(key, {})
-        if _fresh(cached, time.time()):
+        if "plan" in cached and _fresh(cached, time.time()):
             return {"stale": False, **cached, "windows": _stored_windows(cached)}
         readonly = (
             provider == "codex-cli" and (credential.get("expires_at") or 0) > time.time() + 300
@@ -469,6 +502,8 @@ async def _provider_snapshot(store: AIStore, provider: str, credential: dict) ->
                 return {
                     "status": "busy",
                     "email": cached.get("email"),
+                    "account_name": cached.get("account_name"),
+                    "plan": cached.get("plan"),
                     "weekly": cached.get("weekly"),
                     "windows": _stored_windows(cached),
                     "checked_at": cached.get("checked_at"),
@@ -499,6 +534,10 @@ async def _provider_snapshot(store: AIStore, provider: str, credential: dict) ->
             )
             if result["status"] != "api_key" and same_profile:
                 result["email"] = result["email"] or previous_email
+                result["account_name"] = _name(result.get("account_name")) or _name(
+                    cached.get("account_name")
+                )
+                result["plan"] = _plan(result.get("plan")) or _plan(cached.get("plan"))
                 if retained := _retain_missing_limits(result, cached):
                     result["retained_limits"] = retained
                 previous = _stored_windows(cached)

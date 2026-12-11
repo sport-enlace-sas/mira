@@ -9,9 +9,26 @@ export type Credential = {
   renewable: boolean
   checked_at: number | null
   expires_at?: number | null
+  account?: SessionAccount
+  settings?: SessionSettings | null
+}
+export type SessionAccount = {
+  name: string | null
+  email: string | null
+  plan: string | null
+  billing: "api_key" | null
+  checked: boolean
+  checked_at: number | null
+}
+export type SessionSettings = {
+  monthly_amount: string | null
+  currency: string
 }
 export type SessionUsage = {
   email: string | null
+  account_name?: string | null
+  account_checked_at?: number | null
+  plan?: string | null
   weekly: { remaining_percent: number; resets_at: number | null } | null
   windows?: {
     scope: string
@@ -172,6 +189,8 @@ export const aiApi = {
       `/api/ai/connections/${connection}/credentials/${credential}/activate`,
       {}
     ),
+  saveSessionSettings: (connection: string, credential: string, settings: SessionSettings) =>
+    putJson(`/api/ai/connections/${connection}/credentials/${credential}/settings`, settings),
   deleteCredential: (connection: string, credential: string) =>
     deleteJson(`/api/ai/connections/${connection}/credentials/${credential}`),
   models: (id: string, credential?: string) =>
