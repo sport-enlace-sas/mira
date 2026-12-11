@@ -5,23 +5,30 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import AsyncExitStack, suppress
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-import httpx
-
 from mira.ai.catalog import codex_app_server
 from mira.ai.credentials import ManagedClaude
-from mira.ai.store import AIStore, ConflictError, Vault
+from mira.ai.store import AIStore, ConflictError, CredentialNotFound, Vault
 from mira.config import LLMConfig
 
 WEEK_MINUTES = 7 * 24 * 60
 CACHE_SECONDS = 300
 CLIENT_TIMEOUT = 20
+
+
+@dataclass
+class _Account:
+    email: str | None = None
+    workspace: str | None = None
+    windows: list[dict] = field(default_factory=list)
 
 
 def _email(value: object) -> str | None:
@@ -51,10 +58,83 @@ def _weekly(used: object, reset: object) -> dict | None:
     return {"remaining_percent": round(100 - used, 2), "resets_at": reset}
 
 
-async def _codex_account(
-    auth: dict, persist: Callable[[dict], None] | None
-) -> tuple[str | None, dict | None]:
-    email, weekly = None, None
+def _window(scope: str, duration: object, used: object, reset: object) -> dict | None:
+    normalized = _weekly(used, reset)
+    if not normalized:
+        return None
+    return {
+        "scope": scope,
+        "window_minutes": duration if type(duration) is int and duration > 0 else None,
+        "used_percent": used,
+        **normalized,
+    }
+
+
+def _scope(value: object) -> str | None:
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ /:+-]{0,95}", value):
+        return value
+    return None
+
+
+def _codex_windows(limits: dict) -> list[dict]:
+    buckets = limits.get("rateLimitsByLimitId")
+    if not isinstance(buckets, dict) or not buckets:
+        single = limits.get("rateLimits")
+        buckets = {single.get("limitId") or "codex": single} if isinstance(single, dict) else {}
+    windows = []
+    for bucket, snapshot in buckets.items():
+        if not isinstance(snapshot, dict) or snapshot.get("limitId") not in (None, bucket):
+            continue
+        scope = "account" if bucket == "codex" else _scope(bucket)
+        if not scope or (scope.casefold() == "account" and bucket != "codex"):
+            continue
+        for name in ("primary", "secondary"):
+            value = snapshot.get(name)
+            if isinstance(value, dict) and (
+                window := _window(
+                    scope,
+                    value.get("windowDurationMins"),
+                    value.get("usedPercent"),
+                    value.get("resetsAt"),
+                )
+            ):
+                windows.append(window)
+    return windows
+
+
+def _claude_windows(usage: dict) -> list[dict]:
+    limits = usage.get("rate_limits")
+    if usage.get("rate_limits_available") is not True or not isinstance(limits, dict):
+        return []
+    windows = []
+    for key, scope, duration in (
+        ("five_hour", "account", 300),
+        ("seven_day", "account", WEEK_MINUTES),
+        ("seven_day_opus", "opus", WEEK_MINUTES),
+        ("seven_day_sonnet", "sonnet", WEEK_MINUTES),
+        ("seven_day_oauth_apps", "OAuth apps", WEEK_MINUTES),
+    ):
+        value = limits.get(key)
+        if isinstance(value, dict) and (
+            window := _window(scope, duration, value.get("utilization"), value.get("resets_at"))
+        ):
+            windows.append(window)
+    models = limits.get("model_scoped")
+    for value in models if isinstance(models, list) else []:
+        if not isinstance(value, dict):
+            continue
+        scope = _scope(value.get("display_name"))
+        if (
+            scope
+            and scope.casefold() != "account"
+            and (window := _window(scope, None, value.get("utilization"), value.get("resets_at")))
+        ):
+            windows.append(window)
+    return windows
+
+
+async def _codex_account(auth: dict, persist: Callable[[dict], None] | None) -> _Account:
+    result = _Account()
     if persist is None:
         # The shared lease allows concurrent inference. This private copy cannot renew.
         auth["tokens"]["refresh_token"] = ""
@@ -62,34 +142,24 @@ async def _codex_account(
         async with codex_app_server(auth, persist, timeout=CLIENT_TIMEOUT) as request:
             account = (await request("account/read", {"refreshToken": False})).get("account") or {}
             if account.get("type") != "chatgpt":
-                return None, None
-            email = _email(account.get("email"))
+                return result
+            result.email = _email(account.get("email"))
             with suppress(ValueError):
                 limits = await request("account/rateLimits/read", {})
                 expected_account = auth.get("tokens", {}).get("account_id")
                 if expected_account and limits.get("accountId") not in (None, expected_account):
-                    return email, None
-                buckets = limits.get("rateLimitsByLimitId") or {}
-                snapshot = buckets.get("codex") if buckets else limits.get("rateLimits")
-                snapshot = snapshot or {}
-                if snapshot.get("limitId") in (None, "codex"):
-                    for key in ("primary", "secondary"):
-                        window = snapshot.get(key) or {}
-                        if window.get("windowDurationMins") == WEEK_MINUTES:
-                            weekly = _weekly(window.get("usedPercent"), window.get("resetsAt"))
-                            break
-
-    return email, weekly
+                    return result
+                result.workspace = _scope(limits.get("accountId"))
+                result.windows = _codex_windows(limits)
+    return result
 
 
-async def _claude_account(
-    secret: dict, persist: Callable[[dict], None]
-) -> tuple[str | None, dict | None]:
+async def _claude_account(secret: dict, persist: Callable[[dict], None]) -> _Account:
     client = ManagedClaude(LLMConfig(model="default"), secret, persist)
     command = client._command()
     command[command.index("--output-format") + 1] = "stream-json"
     command.extend(["--input-format", "stream-json", "--verbose"])
-    email, weekly = None, None
+    result = _Account()
     with tempfile.TemporaryDirectory(prefix="mira-claude-usage-") as temporary:
         path = Path(temporary) / ".credentials.json"
         if secret.get("auth"):
@@ -127,11 +197,14 @@ async def _claude_account(
         try:
             async with asyncio.timeout(CLIENT_TIMEOUT):
                 initial = await control("initialize")
-                email = _email((initial.get("account") or {}).get("email"))
-                usage = await control("get_usage", skip_behaviors=True)
-                if usage.get("rate_limits_available"):
-                    window = (usage.get("rate_limits") or {}).get("seven_day") or {}
-                    weekly = _weekly(window.get("utilization"), window.get("resets_at"))
+                profile = initial.get("account") or {}
+                result.email = _email(profile.get("email"))
+                # The SDK's "organization" is a display label. Only an explicitly
+                # scoped ID can distinguish members with the same email across tenants.
+                result.workspace = _scope(
+                    profile.get("organizationUuid") or profile.get("organizationId")
+                )
+                result.windows = _claude_windows(await control("get_usage", skip_behaviors=True))
                 # Let the client finish any in-flight credential writes on normal exit.
                 assert process.stdin is not None
                 process.stdin.close()
@@ -147,40 +220,135 @@ async def _claude_account(
                 oauth = refreshed.get("claudeAiOauth") or {}
                 if oauth.get("accessToken"):
                     persist(refreshed)
-                    secret = {**secret, "auth": refreshed}
-    # A newly isolated CLI home may not yet have a cached account profile.
-    if not email:
-        token = secret.get("oauth_token") or secret.get("auth", {}).get("claudeAiOauth", {}).get(
-            "accessToken"
-        )
-        if token:
-            with suppress(httpx.HTTPError, ValueError):
-                async with httpx.AsyncClient(timeout=5, trust_env=False) as http:
-                    profile = await http.get(
-                        "https://api.anthropic.com/api/oauth/profile",
-                        headers={
-                            "Authorization": f"Bearer {token}",
-                            "anthropic-beta": "oauth-2025-04-20",
-                        },
-                    )
-                    profile.raise_for_status()
-                    account = profile.json().get("account") or {}
-                    email = _email(account.get("email"))
-    return email, weekly
+    return result
 
 
 def _fresh(snapshot: dict, now: float) -> bool:
     ttl = CACHE_SECONDS if snapshot.get("status") in {"ready", "api_key"} else 60
-    reset = (snapshot.get("weekly") or {}).get("resets_at")
-    return bool(snapshot) and now < snapshot["checked_at"] + ttl and (reset is None or now < reset)
+    checked = snapshot.get("last_attempt_at") or snapshot.get("checked_at")
+    if not _recent(checked, now, ttl):
+        return False
+    return snapshot.get("stale", False) or all(
+        window["resets_at"] is None or now < window["resets_at"]
+        for window in _stored_windows(snapshot)
+    )
+
+
+def _recent(value: object, now: float, ttl: int) -> bool:
+    return type(value) in (float, int) and 0 <= now - value < ttl
+
+
+def _stored_windows(snapshot: dict) -> list[dict]:
+    windows = snapshot.get("windows")
+    if windows is None:
+        # Preserve weekly observations written by older workers during rollout.
+        previous = snapshot.get("weekly")
+        if not isinstance(previous, dict):
+            return []
+        remaining = previous.get("remaining_percent")
+        if type(remaining) not in (float, int) or not 0 <= remaining <= 100:
+            return []
+        windows = [
+            {
+                "scope": "account",
+                "window_minutes": WEEK_MINUTES,
+                "used_percent": 100 - remaining,
+                "resets_at": previous.get("resets_at"),
+            }
+        ]
+    if not isinstance(windows, list):
+        return []
+    normalized = []
+    for value in windows:
+        if not isinstance(value, dict):
+            continue
+        scope, used, reset = (
+            _scope(value.get("scope")),
+            value.get("used_percent"),
+            value.get("resets_at"),
+        )
+        if not scope or type(used) not in (float, int) or not 0 <= used <= 100:
+            continue
+        duration = value.get("window_minutes")
+        normalized.append(
+            {
+                "scope": scope,
+                "window_minutes": duration if type(duration) is int and duration > 0 else None,
+                "used_percent": used,
+                "remaining_percent": round(100 - used, 2),
+                "resets_at": reset
+                if type(reset) in (float, int) and math.isfinite(reset)
+                else None,
+            }
+        )
+    return normalized
+
+
+def effective_capacity(snapshots: Iterable[dict], model: str, now: float) -> dict:
+    """Use the latest fresh observation of each applicable provider window."""
+    model_name = model.casefold()
+    model_parts = re.split(r"[-./:\[\]]+", model_name)
+    latest = {}
+    for report in snapshots:
+        if (
+            not isinstance(report, dict)
+            or report.get("stale")
+            or report.get("status") not in {"ready", "partial"}
+        ):
+            continue
+        checked = report.get("checked_at")
+        if not _recent(checked, now, CACHE_SECONDS):
+            continue
+        for window in _stored_windows(report):
+            scope = window["scope"].casefold()
+            if scope not in {"account", model_name} and not (
+                scope in {"fable", "opus", "sonnet", "haiku"} and scope in model_parts
+            ):
+                continue
+            key = scope, window["window_minutes"]
+            rank = checked, window["used_percent"], window["resets_at"] or 0
+            if key not in latest or rank > latest[key][0]:
+                latest[key] = rank, window
+    applicable = [
+        (rank[0], window)
+        for rank, window in latest.values()
+        if window["resets_at"] is None or window["resets_at"] > now
+    ]
+    limiting = min(
+        (window for _, window in applicable),
+        key=lambda w: (100 - w["used_percent"], -(w["resets_at"] or 0)),
+        default={},
+    )
+    return {
+        "remaining_percent": limiting.get("remaining_percent"),
+        "resets_at": limiting.get("resets_at"),
+        "blocked_until": max(
+            (
+                w["resets_at"] or checked + CACHE_SECONDS
+                for checked, w in applicable
+                if w["used_percent"] == 100
+            ),
+            default=None,
+        ),
+    }
+
+
+def _weekly_from(windows: list[dict]) -> dict | None:
+    for window in windows:
+        if window["scope"] == "account" and window["window_minutes"] == WEEK_MINUTES:
+            return {
+                "remaining_percent": window["remaining_percent"],
+                "resets_at": window["resets_at"],
+            }
+    return None
 
 
 async def _read_account(store: AIStore, provider: str, credential_id: str, readonly: bool) -> dict:
     vault = Vault(store)
     secret, revision = vault.read(credential_id)
-    email, weekly = None, None
+    account = _Account()
     status = "api_key"
-    if not secret.get("api_key"):
+    if provider in {"codex-cli", "claude-cli"} and not secret.get("api_key"):
 
         def persist(auth: dict) -> None:
             if provider == "codex-cli":
@@ -194,18 +362,29 @@ async def _read_account(store: AIStore, provider: str, credential_id: str, reado
 
         try:
             if provider == "codex-cli":
-                email, weekly = await _codex_account(secret["auth"], None if readonly else persist)
+                account = await _codex_account(secret["auth"], None if readonly else persist)
             else:
-                email, weekly = await _claude_account(secret, persist)
+                account = await _claude_account(secret, persist)
         except ConflictError:
             raise
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             # Native output and upstream errors may contain private account data.
             pass
         status = "unavailable"
-        if email is not None or weekly is not None:
-            status = "ready" if email is not None and weekly is not None else "partial"
-    return {"status": status, "email": email, "weekly": weekly, "checked_at": time.time()}
+        if account.email or account.windows:
+            status = "ready" if account.email and account.windows else "partial"
+        if account.email and account.workspace:
+            vault.remember_account(
+                credential_id, provider, account.workspace, account.email.casefold()
+            )
+    return {
+        "status": status,
+        "email": account.email,
+        "weekly": _weekly_from(account.windows),
+        "windows": account.windows,
+        "checked_at": time.time(),
+        "stale": False,
+    }
 
 
 async def _provider_snapshot(store: AIStore, provider: str, credential: dict) -> dict:
@@ -213,13 +392,13 @@ async def _provider_snapshot(store: AIStore, provider: str, credential: dict) ->
     key = f"account-usage:{credential_id}"
     cached = store.state(key, {})
     if _fresh(cached, time.time()):
-        return cached
+        return {"stale": False, **cached, "windows": _stored_windows(cached)}
     # Coalesce dashboard reads across workers. The credential lease also protects
     # native token renewal and cache writes against rotation or deletion.
     async with store.session_lock(key):
         cached = store.state(key, {})
         if _fresh(cached, time.time()):
-            return cached
+            return {"stale": False, **cached, "windows": _stored_windows(cached)}
         readonly = (
             provider == "codex-cli" and (credential.get("expires_at") or 0) > time.time() + 300
         )
@@ -233,10 +412,45 @@ async def _provider_snapshot(store: AIStore, provider: str, credential: dict) ->
                 return {
                     "status": "busy",
                     "email": cached.get("email"),
-                    "weekly": None,
+                    "weekly": cached.get("weekly"),
+                    "windows": _stored_windows(cached),
                     "checked_at": cached.get("checked_at"),
+                    "stale": bool(_stored_windows(cached)),
                 }
-            result = await _read_account(store, provider, credential_id, readonly)
+            try:
+                result = await _read_account(store, provider, credential_id, readonly)
+            except (ConflictError, CredentialNotFound):
+                raise
+            except (OSError, ValueError):
+                # The local metering ledger remains usable during a vault outage.
+                result = {
+                    "status": "unavailable",
+                    "email": None,
+                    "windows": [],
+                    "weekly": None,
+                    "stale": False,
+                    "checked_at": time.time(),
+                }
+            # Account replacement during a managed refresh invalidates its snapshot.
+            if cached:
+                cached = store.state(key, {})
+            previous_email = _email(cached.get("email"))
+            same_profile = (
+                not result["email"]
+                or not previous_email
+                or result["email"].casefold() == previous_email.casefold()
+            )
+            if result["status"] != "api_key" and same_profile:
+                result["email"] = result["email"] or previous_email
+                previous = _stored_windows(cached)
+                if not result["windows"] and previous:
+                    result.update(
+                        windows=previous,
+                        weekly=_weekly_from(previous),
+                        stale=True,
+                        last_attempt_at=result["checked_at"],
+                        checked_at=cached.get("checked_at"),
+                    )
             store.set_state(key, result)
             return result
 
@@ -246,9 +460,17 @@ async def session_usage(store: AIStore, connection_id: str, credential_id: str) 
     if credential["connection_id"] != connection_id:
         raise ValueError("This session does not belong to this connection")
     provider = store.connection(connection_id)["provider"]
-    if provider not in {"claude-cli", "codex-cli"}:
-        raise ValueError("Account lookup requires Claude or Codex")
-    snapshot = await _provider_snapshot(store, provider, credential)
+    if provider in {"claude-cli", "codex-cli"}:
+        snapshot = await _provider_snapshot(store, provider, credential)
+    else:
+        snapshot = {
+            "status": "api_key",
+            "email": None,
+            "weekly": None,
+            "windows": [],
+            "stale": False,
+            "checked_at": time.time(),
+        }
     now = time.time()
     tokens = await asyncio.to_thread(
         store.recorded_tokens, credential_id, now - WEEK_MINUTES * 60, now
