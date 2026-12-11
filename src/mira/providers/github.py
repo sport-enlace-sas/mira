@@ -379,7 +379,9 @@ class GitHubProvider(BaseProvider):
 
         return await pin_consumer_head(pr_info, owner, repo, self.get_default_head)
 
-    async def find_consumer_uses(self, owner, repo, sha, package, symbols, *, exclude=()):
+    async def find_consumer_uses(
+        self, owner, repo, sha, package, symbols, *, exclude=(), ignored_path=None
+    ):
         from mira.core.symbol_consumers import consumer_uses
 
         return await asyncio.to_thread(
@@ -391,6 +393,7 @@ class GitHubProvider(BaseProvider):
             package,
             symbols,
             exclude=exclude,
+            ignored_path=ignored_path,
         )
 
     async def get_review_snapshot(

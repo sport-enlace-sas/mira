@@ -4319,8 +4319,13 @@ def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
         expected_failed_paths=(),
         private=False,
         restore_private=False,
+        publish_guard=None,
     ):
-        pr = replace(mock_provider.get_pr_info.return_value, head_sha=head * 40, base_sha=base * 40)
+        pr = replace(
+            mock_provider.get_pr_info.return_value,
+            head_sha=head if len(head) == 40 else head * 40,
+            base_sha=base * 40,
+        )
         mock_provider.find_bot_comment.return_value = 1000 + job
         mock_provider.start_check_run.return_value = 2000 + job
         mock_provider.get_review_snapshot.return_value = ReviewSnapshot(
@@ -4340,13 +4345,14 @@ def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
             installation_id=91,
             resume_checkpoints=not fresh or retry,
             reuse_previous_heads=not fresh,
-            can_publish=lambda: not private,
+            can_publish=publish_guard or (lambda: not private),
             private_delivery_guard=lambda: private,
         )
         engine.trial_arm = "v4"
         engine.audit_generation = generation
         engine.restore_private_report = restore_private
         result = await engine.review_pr(pr.url, pr_info=pr)
+        run.last_result = result
         trace.finish("completed")
         assert result.coverage_manifest and set(result.failed_paths) == set(expected_failed_paths)
         return result.coverage_manifest, trace.result
@@ -4432,6 +4438,44 @@ async def test_v4_redelivery_publishes_the_saved_private_narrative_once(
     assert store.claim_review_report() is None
     narrative.complete_with_tools.assert_awaited_once()
     mock_provider.edit_audit_comment.assert_awaited_once()
+
+
+@pytest.mark.parametrize("move_after", ["check", "comment"])
+async def test_v4_redelivery_handles_a_new_head_during_publication(
+    v4_review_job, mock_provider, move_after
+):
+    from mira.ai.api import get_store
+    from mira.core.review_reports import _AUDIT_RECORD_BOUNDARY
+    from mira.dashboard import api
+
+    v4_review_job.config.review.walkthrough = True
+    job = 715
+    await v4_review_job("a", job, private=True)
+    current = True
+
+    async def finish_check(*args, **kwargs):
+        nonlocal current
+        if move_after == "check":
+            current = False
+
+    async def update(pr, comment_id, markdown):
+        nonlocal current
+        if move_after == "comment" and _AUDIT_RECORD_BOUNDARY in markdown:
+            current = False
+
+    mock_provider.finish_check_run.side_effect = finish_check
+    mock_provider.update_comment.side_effect = update
+    manifest, _ = await v4_review_job("a", job, restore_private=True, publish_guard=lambda: current)
+    assert not current
+    assert v4_review_job.last_result.needs_publication_on_return is (move_after == "check")
+    _, _, outbox = get_store(api._app_db).claim_review_report()
+    if move_after == "comment":
+        assert (outbox["comment_id"], outbox["coverage_manifest_id"]) == (
+            1000 + job,
+            manifest["id"],
+        )
+    else:
+        assert outbox["comment_id"] is None
 
 
 @pytest.mark.asyncio
@@ -4733,3 +4777,104 @@ async def test_v4_requires_a_snapshot_before_it_can_infer(mock_llm, mock_provide
     with pytest.raises(RuntimeError, match="immutable GitHub snapshot"):
         await engine.review_pr(mock_provider.get_pr_info.return_value.url)
     mock_llm.review.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_v4_filters_unchanged_consumers_before_ranking_on_the_frozen_head(
+    v4_review_job, mock_provider, mock_llm, tmp_path
+):
+    import hashlib
+    import os
+    import subprocess
+    from functools import partial
+    from pathlib import Path
+
+    from mira.providers.github import GitHubProvider
+
+    ignored = "src/generated/payments.ts"
+    allowed = "src/generated/nested/invoice.ts"
+    definition = "src/payments/formatter.ts"
+    repo = tmp_path / "source"
+    repo.mkdir()
+    for path, code in (
+        (ignored, "export const generated = formatLabel();"),
+        (allowed, "export const invoice = formatLabel();"),
+        (definition, 'export const formatLabel = () => "ready";'),
+    ):
+        target = repo / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(code + "\n")
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Mira", "-c", "user.email=mira@example.invalid", *args],
+            cwd=repo,
+            text=True,
+        ).strip()
+
+    git("init", "--quiet")
+    git("add", ".")
+    git("commit", "--quiet", "-m", "Pinned consumer fixture")
+    head = git("rev-parse", "HEAD")
+    key = hashlib.sha256(f"test/repo@{head}".encode()).hexdigest()
+    cache = Path(os.environ["MIRA_INDEX_DIR"]) / "_consumer_objects" / key
+    cache.parent.mkdir(parents=True)
+    git("clone", "--bare", "--quiet", ".", str(cache))
+
+    lookup = partial(GitHubProvider.find_consumer_uses, mock_provider)
+    assert [r["path"] for r in await lookup("test", "repo", head, "", ["formatLabel"])] == [ignored]
+    mock_provider.find_consumer_uses.side_effect = lookup
+    report, _ = await v4_review_job(
+        head,
+        101,
+        patch=_V4_PATCH.replace("src/labels/formatter.ts", definition),
+        exclusions=(("src/generated/*.ts", "Generated"),),
+    )
+    assert {r["path"] for r in report["related_context"] if r.get("symbol") == "formatLabel"} == {
+        allowed
+    }
+    assert allowed in str(mock_llm.review.await_args.args[0]) and ignored not in str(
+        mock_llm.review.await_args.args[0]
+    )
+
+
+@pytest.mark.asyncio
+async def test_v4_applies_frozen_policy_only_to_local_contract_files_before_the_read_limit(
+    v4_review_job, mock_provider, monkeypatch
+):
+    ignored = ["generated/a.ts", "generated/b.ts"]
+    allowed = "src/contract.ts"
+    repo = "test/repo"
+    remote = "test/consumer"
+    monkeypatch.setattr(
+        "mira.dashboard.api._app_db.get_repo",
+        lambda *_a, **_kw: SimpleNamespace(private=True, status="ready", conventions=""),
+    )
+    edges = [
+        SimpleNamespace(
+            target_repo=repo,
+            source_repo=source,
+            refs=[SimpleNamespace(file_path=path) for path in [*ignored, allowed]],
+        )
+        for source in (repo, remote)
+    ]
+    monkeypatch.setattr(
+        "mira.index.relationships.RelationshipStore",
+        lambda: SimpleNamespace(
+            resolve_edges=lambda: edges, list_overrides=lambda: (), close=lambda: None
+        ),
+    )
+    mock_provider.get_pinned_consumer_head.return_value = "f" * 40
+    mock_provider.get_file_content.return_value = "pinned contract source"
+    report, _ = await v4_review_job(
+        "a",
+        101,
+        patch=_V4_PATCH.replace("src/labels", "src/payments"),
+        exclusions=(("generated/*.ts", "Generated"),),
+    )
+    locations = {(ref["repository"], ref["path"], ref["sha"]) for ref in report["related_context"]}
+    assert locations == {(repo, allowed, "a" * 40), *((remote, path, "f" * 40) for path in ignored)}
+    assert not any(
+        call.args[0].repo == "repo" and call.args[1] in ignored
+        for call in mock_provider.get_file_content.await_args_list
+    )

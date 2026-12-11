@@ -1347,7 +1347,7 @@ class ReviewEngine:
         if not self._technical_check_recorded:
             status = self._check_status_key(pr_info, result) if self._can_publish() else "cancelled"
             await self._finish_check(pr_info, run_id, status, result)
-        result.needs_publication_on_return = bool(
+        result.needs_publication_on_return |= bool(
             self._version_delivery_guarded
             and result.coverage_manifest
             and run_id is None
@@ -2279,22 +2279,32 @@ class ReviewEngine:
             if (
                 self.restore_private_report
                 and prior_delivery_exists
+                and prior
                 and prior.get("publication") == "dashboard"
-                and self._can_publish()
             ):
                 from mira.core.finding_work import rebind_narrative
 
                 comment_id = self._published_walkthrough_id
-                if not comment_id or not await _asyncio.to_thread(
-                    rebind_narrative,
-                    self.trace.writer.store,
-                    self.trace.job_id,
-                    pr_info,
-                    comment_id,
-                    result.coverage_manifest["id"],
-                    private_installation=self._installation_id,
-                ):
-                    raise RuntimeError("Could not bind the private narrative to its public audit")
+                if comment_id is not None:
+                    # The comment was published under the live guard. A later push
+                    # may archive it, but this destination still belongs to its pair.
+                    assert self.trace and result.coverage_manifest
+                    if not await _asyncio.to_thread(
+                        rebind_narrative,
+                        self.trace.writer.store,
+                        self.trace.job_id,
+                        pr_info,
+                        comment_id,
+                        result.coverage_manifest["id"],
+                        private_installation=self._installation_id,
+                    ):
+                        raise RuntimeError(
+                            "Could not bind the private narrative to its public audit"
+                        )
+                elif self._can_publish():
+                    raise RuntimeError("The private narrative has no public audit comment")
+                else:
+                    result.needs_publication_on_return = True
             if result.verification_candidates and self.trace is not None:
                 # Both outputs belong to this immutable pair. Register only after
                 # the initial check and comment have finished writing their headers.
@@ -3058,8 +3068,16 @@ class ReviewEngine:
             own = f"{pr.owner}/{pr.repo}"
             if not callable(lookup):
                 return [RelatedContext(own, pr.head_sha, "", "", kind="pending")] if v4 else []
+            ignored_path = snapshot.ignored_reason if v4 and snapshot.exclusions else None
             try:
-                matches = await lookup(pr.owner, pr.repo, pr.head_sha, "", symbols)
+                matches = await lookup(
+                    pr.owner,
+                    pr.repo,
+                    pr.head_sha,
+                    "",
+                    symbols,
+                    **({"ignored_path": ignored_path} if ignored_path else {}),
+                )
             except Exception as exc:
                 logger.warning(
                     "Could not verify affected symbols in %s (%s)", own, type(exc).__name__
@@ -3070,6 +3088,7 @@ class ReviewEngine:
                     own, pr.head_sha, m["path"], m["excerpt"], m["kind"], m["symbol"], m["line"]
                 )
                 for m in matches
+                if not (ignored_path and ignored_path(m["path"]))
             ]
 
         async def _prepare_context() -> str:
@@ -3131,6 +3150,7 @@ class ReviewEngine:
                             pr_info,
                             edges,
                             contracts=related_contracts,
+                            **({"ignored_local_path": snapshot.ignored_reason} if v4 else {}),
                             **(
                                 {"symbols": contract_symbols}
                                 if contract_symbols is not None

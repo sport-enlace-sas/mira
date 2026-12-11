@@ -829,3 +829,57 @@ async def test_deferred_overlap_skips_newer_head(tmp_path, monkeypatch):
     await report_delivery._deliver_overlap(report, pr, provider, object())
     assert report["overlap_status"] == "superseded"
     compare.assert_not_awaited()
+
+
+async def test_frozen_provider_completes_an_author_checked_persisted_narrative(
+    tmp_path, monkeypatch
+):
+    import time
+
+    from scripts import run_review_pilot
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path / "indexes"))
+    store, pr, payload, markdown = _setup(tmp_path)
+    pin = {
+        "repository": f"{pr.owner}/{pr.repo}",
+        "head": pr.head_sha,
+        "base": pr.base_sha,
+        "base_ref": pr.base_branch,
+        "pr": pr.number,
+        "consumer_heads": {},
+    }
+    monkeypatch.setattr(run_review_pilot, "git", lambda *_: b"Pinned subject")
+    provider = run_review_pilot.local_provider(pin, tmp_path, time.monotonic())
+    comment = await provider.post_comment(pr, markdown)
+    summary = "Operators can download the statement."
+    payload.update(
+        comment_id=comment,
+        bot_name="MirAcodeAI[bot]",
+        review_version="v4",
+        summary=summary,
+        diagram_requested=False,
+    )
+    store.enqueue_review_report(907, payload)
+    await attempt_report_delivery(store, *store.claim_review_report(), provider, None)
+    result = store.review_report_summaries([907])[907]
+    assert (result["status"], result["summary_status"], result["publication"]) == (
+        "completed",
+        "completed",
+        "github",
+    )
+    finished = provider.comments[comment]
+    assert summary in finished
+
+    def edit(_):
+        return "unrelated change"
+
+    assert await provider.edit_audit_comment(pr, comment, edit, expected_author="someone") is False
+    assert await provider.edit_audit_comment(replace(pr, number=2), comment, edit) is False
+    assert await provider.edit_audit_comment(pr, comment, edit, can_publish=lambda: False) is False
+    assert (
+        await provider.edit_audit_comment(
+            replace(pr, head_sha="f" * 40), comment, edit, can_publish=lambda: True
+        )
+        is None
+    )
+    assert provider.comments[comment] == finished

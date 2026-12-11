@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from mira.config import RelatedReviewContract
@@ -52,6 +53,7 @@ async def fetch_related_review_context(
     contracts: dict[str, RelatedReviewContract],
     denied: set[tuple[str, str]],
     symbols: list[str] | None = None,
+    ignored_local_path: Callable[[str], object] | None = None,
 ) -> list[RelatedContext]:
     from mira.dashboard.api import _app_db
 
@@ -95,13 +97,18 @@ async def fetch_related_review_context(
         if record is None or record.status != "ready":
             return pending()
         other_pr = replace(pr, owner=owner, repo=repo)
+        local_policy = ignored_local_path if source.casefold() == target else None
         try:
             pin = getattr(provider, "get_pinned_consumer_head", None)
-            sha = (
-                await pin(pr, owner, repo)
-                if symbols and callable(pin)
-                else await get_head(owner, repo)
-            )
+            if local_policy is not None:
+                sha = pr.head_sha
+                paths = [path for path in paths if not local_policy(path)]
+            else:
+                sha = (
+                    await pin(pr, owner, repo)
+                    if symbols and callable(pin)
+                    else await get_head(owner, repo)
+                )
         except Exception as exc:
             logger.debug("Related repository head unavailable: %s", type(exc).__name__)
             return pending()
@@ -118,7 +125,16 @@ async def fetch_related_review_context(
         contexts = [context for context in results if context is not None]
         if required:
             try:
-                uses = await provider.find_consumer_uses(owner, repo, sha, package, symbols)
+                uses = await provider.find_consumer_uses(
+                    owner,
+                    repo,
+                    sha,
+                    package,
+                    symbols,
+                    **({"ignored_path": local_policy} if local_policy else {}),
+                )
+                if local_policy:
+                    uses = [use for use in uses if not local_policy(use["path"])]
             except Exception as exc:
                 logger.warning(
                     "Consumer evidence unavailable for %s (%s)", source, type(exc).__name__
