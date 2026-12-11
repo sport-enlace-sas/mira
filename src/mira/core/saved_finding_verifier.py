@@ -739,7 +739,8 @@ async def _grade(llm, indexing_llm, finding, refs, request, history, unit_contex
             sources_by_finding=[refs],
             **(
                 {"scenario": "fix_verification"}
-                if isinstance(critic, FlowProvider) and critic.scenario == "fix_verification"
+                if isinstance(critic, FlowProvider)
+                and getattr(critic, "scenario", None) == "fix_verification"
                 else {}
             ),
         )

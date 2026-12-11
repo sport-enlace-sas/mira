@@ -1301,6 +1301,8 @@ async def test_worker_deadlines_follow_external_operations_without_restarting_pa
 
     if scenario == "flow-session-turn":
         model = MagicMock(spec=FlowProvider)
+        # A managed adapter without a scenario uses the default verification flow.
+        assert not hasattr(model, "scenario")
         model.shared = {}
         model.for_scenario.return_value = model
     else:
