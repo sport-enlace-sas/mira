@@ -82,6 +82,7 @@ const CANCELLATION_REASON: Record<string, string> = {
   "worker restarted": "Job recovered after worker restart",
   "review already running": "Another audit of this PR was already running",
   coverage_retry_pending: "Incomplete coverage will resume when an AI account is available",
+  coverage_waiting_capacity: "Waiting for an eligible AI account. Saved coverage will resume automatically.",
   coverage_incomplete: "Coverage is incomplete after the scheduled retries",
   history_handoff: "This revision will resume in the historical queue",
 }

@@ -261,7 +261,7 @@ async def _run_cancellable_review(
             return False
         if policy.exact_coverage and info.base_sha != current.base_sha:
             db.finish_review_job(
-                job.id, error="PR base changed during review", retry=job.attempts < 3
+                job.id, error="PR base changed during review", retry=job.chargeable_attempts < 3
             )
             return False
         return True
@@ -319,6 +319,11 @@ async def _run_cancellable_review(
             trace=trace,
             snapshot_guard=snapshot_guard,
             force_full_review=getattr(job, "force_full_review", False),
+            **(
+                {"resume_after_capacity": True}
+                if getattr(job, "blocked_coverage_stages", 0)
+                else {}
+            ),
             # The queue resets attempts to zero on review-rest for both arms.
             # Only an explicit fresh audit bypasses an immutable batch result.
             resume_checkpoints=getattr(job, "attempts", 1) > 1
@@ -413,21 +418,30 @@ async def _consume_review_jobs(
     trial = configured_trial()
     current_only = _current_only(config.review, worker)
     while True:
-        if worker > 1:
-            if not _app_db.has_claimable_review_jobs(current_only=current_only):
-                await asyncio.sleep(1)
-                continue
-            runtime = current()
+        if worker > 1 and not _app_db.has_claimable_review_jobs(current_only=current_only):
+            await asyncio.sleep(1)
+            continue
+        capacity_waits = _app_db.has_claimable_review_jobs(
+            current_only=current_only, waiting_for_capacity=True
+        )
+        available_stages = 0
+        runtime = current()
+        if worker > 1 or capacity_waits:
+            available = False
             try:
-                available = (
-                    runtime is not None
-                    and runtime.managed()
-                    and await asyncio.to_thread(runtime.review_capacity) > 0
-                )
+                if runtime is not None and runtime.managed():
+                    if capacity_waits:
+                        available_stages = await asyncio.to_thread(
+                            runtime.available_coverage_stages
+                        )
+                    if worker > 1:
+                        available = bool(available_stages) or (
+                            await asyncio.to_thread(runtime.review_capacity) > 0
+                        )
             except ValueError:
                 # Configuration can change between the assignment and credential reads.
-                available = False
-            if not available:
+                available_stages = 0
+            if worker > 1 and not available:
                 if not waiting_for_capacity:
                     logger.info(
                         "Review worker %s waiting for an available managed AI connection", worker
@@ -447,7 +461,9 @@ async def _consume_review_jobs(
             and (claimed + 1) % 5 == 0
         )
         job = _app_db.claim_next_review_job(
-            prefer_history=prefer_history, current_only=current_only
+            prefer_history=prefer_history,
+            current_only=current_only,
+            available_stages=available_stages,
         )
         if job is None:
             await asyncio.sleep(1)
@@ -456,7 +472,6 @@ async def _consume_review_jobs(
         if not _app_db.is_review_job_current(job.id):
             # A synchronize event superseded it after it was claimed.
             continue
-        runtime = current()
         trace = ReviewTrace(runtime.audit_writer, job.id, job.attempts, worker) if runtime else None
         outcome = "failed"
         try:
@@ -513,13 +528,18 @@ async def _consume_review_jobs(
             outcome = "cancelled"
             raise
         except ReviewCoverageRetry as exc:
-            retry = job.attempts < 3
-            outcome = "retrying_coverage" if retry else "failed"
+            retry = exc.waiting_for_capacity or job.chargeable_attempts < 3
+            if exc.waiting_for_capacity:
+                outcome = error = "coverage_waiting_capacity"
+            else:
+                outcome = "retrying_coverage" if retry else "failed"
+                error = "coverage_retry_pending" if retry else "coverage_incomplete"
             _app_db.finish_review_job(
                 job.id,
-                error="coverage_retry_pending" if retry else "coverage_incomplete",
+                error=error,
                 retry=retry,
                 retry_at=exc.retry_at,
+                blocked_stages=exc.blocked_stages,
             )
         except NonRetriableLLMError as exc:
             _app_db.finish_review_job(job.id, error=f"{exc.code}: {exc.safe_message}")
@@ -528,7 +548,7 @@ async def _consume_review_jobs(
             _app_db.finish_review_job(
                 job.id,
                 error=f"{exc.code}: {exc.safe_message}",
-                retry=job.attempts < 3,
+                retry=job.chargeable_attempts < 3,
             )
             logger.warning(
                 "Review job %s failed (attempt %s): %s",
@@ -537,7 +557,9 @@ async def _consume_review_jobs(
                 exc.code,
             )
         except Exception as exc:  # transient host/provider failure; bounded retry
-            _app_db.finish_review_job(job.id, error=type(exc).__name__, retry=job.attempts < 3)
+            _app_db.finish_review_job(
+                job.id, error=type(exc).__name__, retry=job.chargeable_attempts < 3
+            )
             logger.warning(
                 "Review job %s failed (attempt %s): %s", job.id, job.attempts, type(exc).__name__
             )
