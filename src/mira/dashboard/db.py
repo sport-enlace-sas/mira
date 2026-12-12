@@ -1,6 +1,6 @@
 """Application database for auth (users, sessions).
 
-Supports PostgreSQL via DATABASE_URL or SQLite fallback for local dev.
+Supports PostgreSQL via DATABASE_URL or SQLite for local development.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC
 from typing import Any
@@ -1030,32 +1030,39 @@ class AppDatabase:
                     "PRIMARY KEY (platform, owner, repo, pr_number); END IF; END $$;"
                 )
             logger.info("App database: PostgreSQL")
-        except ImportError:
-            logger.warning(
-                "psycopg not installed, falling back to SQLite. "
-                "Install with: pip install 'psycopg[binary]>=3.1'"
-            )
-            self._init_sqlite("")
-        except Exception as exc:
-            logger.warning("PostgreSQL connection failed (%s), falling back to SQLite", exc)
-            self._init_sqlite("")
+        except Exception:
+            if self._pg_conn is not None:
+                with suppress(Exception):
+                    self._pg_conn.close()
+                self._pg_conn = None
+            raise
 
     @contextmanager
-    def _pg_cursor(self) -> Iterator[Any]:
-        """Yield a Postgres cursor that reconnects once on stale-connection errors."""
+    def _pg_cursor(self, *, retry_queries: bool = True) -> Iterator[Any]:
+        """Open a usable cursor and, where allowed, retry a stale query once."""
+        from psycopg import OperationalError
+
         from mira.db.postgres import ReconnectingCursor, connect, reconnect
 
         def refresh() -> Any:
-            with self._pg_lock:
-                self._pg_conn = reconnect(self._url, self._pg_conn)
-                return self._pg_conn
+            self._pg_conn = reconnect(self._url, self._pg_conn)
+            return self._pg_conn
 
+        # A request cannot close the shared socket while another one is using
+        # it for an execute/fetch pair. No liveness query is needed here.
         with self._pg_lock:
             if self._pg_conn is None:
                 self._pg_conn = connect(self._url)
-            conn = self._pg_conn
-        with ReconnectingCursor(conn.cursor(), on_reconnect=refresh) as cur:
-            yield cur
+            try:
+                raw = self._pg_conn.cursor()
+            except OperationalError:
+                raw = refresh().cursor()
+            if retry_queries:
+                with ReconnectingCursor(raw, on_reconnect=refresh) as cur:
+                    yield cur
+            else:
+                with raw as cur:
+                    yield cur
 
     def _pg_commit(self) -> None:
         with self._pg_lock:
@@ -3128,8 +3135,7 @@ class AppDatabase:
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
             return self._sqlite_conn.execute(sql, params).fetchall()
-        assert self._pg_conn is not None
-        with self._pg_conn.cursor() as cur:
+        with self._pg_cursor() as cur:
             cur.execute(sql.replace("?", "%s"), params)
             return cur.fetchall()
 
@@ -3141,10 +3147,11 @@ class AppDatabase:
             self._sqlite_conn.execute(sql, params)
             self._sqlite_conn.commit()
             return
-        assert self._pg_conn is not None
-        with self._pg_conn.cursor() as cur:
+        # An arbitrary write might have committed before a transport failure.
+        # Refresh before sending it, but do not replay a statement on error.
+        with self._pg_cursor(retry_queries=False) as cur:
             cur.execute(sql.replace("?", "%s"), params)
-        self._pg_conn.commit()
+        self._pg_commit()
 
     def upsert_contributor(
         self,
@@ -3186,8 +3193,7 @@ class AppDatabase:
             )
             self._sqlite_conn.commit()
         else:
-            assert self._pg_conn is not None
-            with self._pg_conn.cursor() as cur:
+            with self._pg_cursor(retry_queries=False) as cur:
                 cur.execute(
                     "INSERT INTO contributors "
                     "(provider, external_login, external_id, display_name, avatar_url, is_bot, created_at, updated_at) "
@@ -3331,15 +3337,14 @@ class AppDatabase:
                 self._sqlite_conn.execute(update_sql.format(p="?"), upd)
             self._sqlite_conn.commit()
             return inserted
-        assert self._pg_conn is not None
-        with self._pg_conn.cursor() as cur:
+        with self._pg_cursor(retry_queries=False) as cur:
             cur.execute(insert_sql.format(p="%s"), insert_params)
             inserted = cur.rowcount == 1
             if inserted:
                 cur.execute(rollup_sql.format(p="%s"), (contributor_id, day))
             else:
                 cur.execute(update_sql.format(p="%s"), update_params)
-        self._pg_conn.commit()
+        self._pg_commit()
         return inserted
 
     def record_contribution_for_login(

@@ -16,7 +16,7 @@ import os
 import re
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
@@ -44,12 +44,17 @@ _SAFE_BOT_NAME = re.compile(r"^[a-zA-Z0-9_-]+$")
 _REVIEW_CANCEL_POLL_SECONDS = 1.0
 _REVIEW_PR_POLL_SECONDS = 30.0
 _REVIEW_WORKER_RESTART_SECONDS = 5.0
+_REVIEW_WORKER_FAILURE_LIMIT = 60.0
 
 
-async def _supervise_review_worker(app_auth: GitHubAppAuth, bot_name: str) -> None:
+async def _supervise_review_worker(
+    app_auth: GitHubAppAuth, bot_name: str, unavailable: asyncio.Event
+) -> None:
+    failed_since = None
     while True:
+        started = time.monotonic()
         try:
-            await _run_review_worker(app_auth, bot_name)
+            await _run_review_worker(app_auth, bot_name, unavailable)
         except asyncio.CancelledError:
             current = asyncio.current_task()
             if current is not None and current.cancelling():
@@ -57,6 +62,16 @@ async def _supervise_review_worker(app_auth: GitHubAppAuth, bot_name: str) -> No
             logger.warning("Review worker was cancelled unexpectedly; recovering queue")
         except Exception as exc:
             logger.warning("Review worker stopped (%s); recovering queue", type(exc).__name__)
+        now = time.monotonic()
+        ran_healthy = not unavailable.is_set() and now - started >= _REVIEW_WORKER_RESTART_SECONDS
+        unavailable.set()
+        if failed_since is None or ran_healthy:
+            failed_since = now
+        if now - failed_since >= _REVIEW_WORKER_FAILURE_LIMIT:
+            # Railway health checks only run during deployment. Exit with an
+            # error to let the platform replace this permanently degraded process.
+            logger.critical("Review queue recovery timed out; restarting the service")
+            os._exit(1)
         await asyncio.sleep(_REVIEW_WORKER_RESTART_SECONDS)
 
 
@@ -374,7 +389,9 @@ async def _run_cancellable_review(
         db.complete_review_job_cancellation(job.id)
 
 
-async def _run_review_worker(app_auth: GitHubAppAuth, bot_name: str) -> None:
+async def _run_review_worker(
+    app_auth: GitHubAppAuth, bot_name: str, unavailable: asyncio.Event
+) -> None:
     """Own queue recovery once and then run its consumers under the same lease."""
     from mira.ai.api import get_store
     from mira.dashboard.api import _app_db
@@ -384,6 +401,7 @@ async def _run_review_worker(app_auth: GitHubAppAuth, bot_name: str) -> None:
         if config.review.retains_review_versions():
             _app_db._enable_review_version_keys()
         recovered = _app_db.recover_interrupted_review_jobs()
+        unavailable.clear()
         if recovered:
             logger.info("Requeued %s interrupted review job(s)", recovered)
         logger.info(
@@ -578,6 +596,8 @@ def create_app(
     if not _SAFE_BOT_NAME.match(bot_name):
         raise ValueError(f"Invalid bot_name {bot_name!r}: must match [a-zA-Z0-9_-]+")
 
+    review_worker_unavailable = asyncio.Event()
+
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from mira.ai.api import get_store
@@ -615,7 +635,9 @@ def create_app(
             )
 
         review_worker_task = (
-            asyncio.create_task(_supervise_review_worker(app_auth, bot_name))
+            asyncio.create_task(
+                _supervise_review_worker(app_auth, bot_name, review_worker_unavailable)
+            )
             if app_auth is not None
             else None
         )
@@ -732,25 +754,19 @@ def create_app(
             vuln_task.cancel()
 
     app = FastAPI(title="Mira", lifespan=lifespan)
+    app.state.review_worker_unavailable = review_worker_unavailable
 
     @app.get("/health")
     async def health() -> dict[str, str]:
-        db_url = os.environ.get("DATABASE_URL", "")
-        if db_url.startswith("postgresql://") or db_url.startswith("postgres://"):
-            from mira.db.postgres import connect
+        from mira.dashboard.api import _app_db
 
-            conn = None
-            try:
-                conn = connect(db_url)
-                with conn.cursor() as cur:
-                    cur.execute("SELECT 1")
-            except Exception:
-                logger.exception("Health check: database unavailable")
-                raise HTTPException(status_code=503, detail="database unavailable") from None
-            finally:
-                if conn is not None:
-                    with suppress(Exception):
-                        conn.close()
+        if review_worker_unavailable.is_set():
+            raise HTTPException(status_code=503, detail="review queue unavailable")
+        try:
+            await asyncio.to_thread(_app_db.has_claimable_review_jobs)
+        except Exception:
+            logger.exception("Health check: database unavailable")
+            raise HTTPException(status_code=503, detail="database unavailable") from None
         return {"status": "ok"}
 
     # `/webhook` is a deprecated alias from before the `/github/webhook` rename.

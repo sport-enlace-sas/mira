@@ -641,22 +641,52 @@ async def test_review_worker_recovers_unexpected_exit_and_honors_shutdown(monkey
     restarted = asyncio.Event()
     calls = 0
 
+    unavailable = asyncio.Event()
+
     async def worker(*args):
         nonlocal calls
         calls += 1
         if calls == 1:
             raise failure()
+        assert unavailable.is_set()
+        unavailable.clear()
         restarted.set()
         await asyncio.Event().wait()
 
     monkeypatch.setattr(server, "_run_review_worker", worker)
     monkeypatch.setattr(server, "_REVIEW_WORKER_RESTART_SECONDS", 0.005)
-    task = asyncio.create_task(server._supervise_review_worker(SimpleNamespace(), "mira"))
+    task = asyncio.create_task(
+        server._supervise_review_worker(SimpleNamespace(), "mira", unavailable)
+    )
     await asyncio.wait_for(restarted.wait(), 1)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert calls == 2
+
+
+async def test_review_worker_exits_process_after_sustained_recovery_failures(monkeypatch):
+    unavailable = asyncio.Event()
+
+    class RestartProcess(Exception):
+        pass
+
+    async def worker(*args):
+        raise RuntimeError("queue unavailable")
+
+    def restart(code):
+        assert code == 1
+        raise RestartProcess()
+
+    monkeypatch.setattr(server, "_run_review_worker", worker)
+    monkeypatch.setattr(server, "_REVIEW_WORKER_RESTART_SECONDS", 0.001)
+    monkeypatch.setattr(server, "_REVIEW_WORKER_FAILURE_LIMIT", 0.002)
+    monkeypatch.setattr(server.os, "_exit", restart)
+    with pytest.raises(RestartProcess):
+        await asyncio.wait_for(
+            server._supervise_review_worker(SimpleNamespace(), "mira", unavailable), 1
+        )
+    assert unavailable.is_set()
 
 
 async def test_child_cancellation_does_not_cancel_the_worker(queue_db, monkeypatch):

@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from unittest.mock import patch
 
 import psycopg
+import pytest
 
 from mira.dashboard.db import AppDatabase, _hash_password
 from mira.index import pg_store
@@ -22,6 +23,7 @@ _ADMIN_HASH = _hash_password("admin")
 class _FakeCursor:
     def __init__(self, conn: _FakeConnection) -> None:
         self._conn = conn
+        self.rowcount = 0
 
     def __enter__(self) -> _FakeCursor:
         return self
@@ -144,6 +146,33 @@ def test_app_database_recovers_after_idle_drop_without_restart() -> None:
     assert user is not None
     assert user.username == "admin"
     assert len(connections) == 2
+
+
+@pytest.mark.parametrize("operation", ["admission", "settings", "worker"])
+def test_review_paths_reopen_a_client_closed_postgres_connection(operation) -> None:
+    with _fake_connections() as connections:
+        with patch.object(AppDatabase, "_ensure_default_admin", lambda self: None):
+            db = AppDatabase("postgresql://example/db", admin_password="admin")
+
+        connections[0].close()
+        if operation == "admission":
+            assert db._rows("SELECT arm FROM mira_live_trial_prs") == []
+        elif operation == "settings":
+            assert db.get_setting("bot_name") is None
+        else:
+            assert db.recover_interrupted_review_jobs() == 0
+
+    assert len(connections) == 2 and not connections[1].closed
+
+
+def test_missing_configured_postgres_fails_startup() -> None:
+    with (
+        patch(
+            "mira.db.postgres.connect", side_effect=psycopg.OperationalError("database unavailable")
+        ),
+        pytest.raises(psycopg.OperationalError, match="database unavailable"),
+    ):
+        AppDatabase("postgresql://example/db", admin_password="admin")
 
 
 def test_org_wide_query_recovers_after_idle_drop() -> None:

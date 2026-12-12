@@ -103,10 +103,10 @@ async def test_health_returns_503_when_postgres_unreachable(
 ) -> None:
     monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
 
-    def failing_connect(_url: str) -> None:
+    def failing_queue_probe() -> bool:
         raise psycopg.OperationalError("connection refused")
 
-    with patch("mira.db.postgres.connect", failing_connect):
+    with patch("mira.dashboard.api._app_db.has_claimable_review_jobs", failing_queue_probe):
         app = create_app(app_auth=app_auth, webhook_secret=WEBHOOK_SECRET, bot_name=BOT_NAME)
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://test") as c:
@@ -116,34 +116,16 @@ async def test_health_returns_503_when_postgres_unreachable(
     assert resp.json()["detail"] == "database unavailable"
 
 
-async def test_health_closes_postgres_probe_connection(
-    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("DATABASE_URL", "postgresql://example/db")
-    closed: list[int] = []
-
-    class _ProbeCursor:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args: object) -> None:
-            return None
-
-        def execute(self, sql: str, params: tuple = ()) -> None:
-            return None
-
-    class _ProbeConnection:
-        def cursor(self) -> _ProbeCursor:
-            return _ProbeCursor()
-
-        def close(self) -> None:
-            closed.append(1)
-
-    with patch("mira.db.postgres.connect", side_effect=lambda _url: _ProbeConnection()):
-        await client.get("/health")
-        await client.get("/health")
-
-    assert len(closed) == 2
+async def test_health_reports_a_failed_review_supervisor(app_auth: GitHubAppAuth) -> None:
+    app = create_app(app_auth=app_auth, webhook_secret=WEBHOOK_SECRET, bot_name=BOT_NAME)
+    app.state.review_worker_unavailable.set()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/health")
+        assert response.status_code == 503
+        assert response.json()["detail"] == "review queue unavailable"
+        app.state.review_worker_unavailable.clear()
+        assert (await client.get("/health")).status_code == 200
 
 
 async def test_invalid_signature(client: AsyncClient) -> None:
