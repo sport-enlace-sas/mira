@@ -14,9 +14,10 @@ import json
 import logging
 import os
 import re
+import threading
 import time
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path
@@ -47,14 +48,54 @@ _REVIEW_WORKER_RESTART_SECONDS = 5.0
 _REVIEW_WORKER_FAILURE_LIMIT = 60.0
 
 
+def _watch_review_loop(pulse: threading.Event, stopping: threading.Event) -> None:
+    while not stopping.is_set():
+        alive = pulse.wait(_REVIEW_WORKER_FAILURE_LIMIT)
+        if stopping.is_set():
+            return
+        if not alive:
+            logger.critical("Review event loop is unresponsive; restarting the service")
+            os._exit(1)
+        pulse.clear()
+
+
+@asynccontextmanager
+async def _review_loop_watchdog() -> AsyncIterator[None]:
+    pulse, stopping = threading.Event(), threading.Event()
+
+    async def heartbeat() -> None:
+        while True:
+            pulse.set()
+            await asyncio.sleep(_REVIEW_WORKER_RESTART_SECONDS)
+
+    task = asyncio.create_task(heartbeat())
+    threading.Thread(
+        target=_watch_review_loop, args=(pulse, stopping), name="mira-review-watchdog", daemon=True
+    ).start()
+    try:
+        yield
+    finally:
+        stopping.set()
+        pulse.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 async def _supervise_review_worker(
     app_auth: GitHubAppAuth, bot_name: str, unavailable: asyncio.Event
 ) -> None:
     failed_since = None
     while True:
-        started = time.monotonic()
+        first_poll = None
+
+        def queue_polled() -> None:
+            nonlocal first_poll
+            if first_poll is None:
+                first_poll = time.monotonic()
+            unavailable.clear()
+
         try:
-            await _run_review_worker(app_auth, bot_name, unavailable)
+            await _run_review_worker(app_auth, bot_name, queue_polled)
         except asyncio.CancelledError:
             current = asyncio.current_task()
             if current is not None and current.cancelling():
@@ -63,7 +104,7 @@ async def _supervise_review_worker(
         except Exception as exc:
             logger.warning("Review worker stopped (%s); recovering queue", type(exc).__name__)
         now = time.monotonic()
-        ran_healthy = not unavailable.is_set() and now - started >= _REVIEW_WORKER_RESTART_SECONDS
+        ran_healthy = first_poll is not None and now - first_poll >= _REVIEW_WORKER_RESTART_SECONDS
         unavailable.set()
         if failed_since is None or ran_healthy:
             failed_since = now
@@ -390,7 +431,7 @@ async def _run_cancellable_review(
 
 
 async def _run_review_worker(
-    app_auth: GitHubAppAuth, bot_name: str, unavailable: asyncio.Event
+    app_auth: GitHubAppAuth, bot_name: str, on_poll: Callable[[], None]
 ) -> None:
     """Own queue recovery once and then run its consumers under the same lease."""
     from mira.ai.api import get_store
@@ -401,7 +442,6 @@ async def _run_review_worker(
         if config.review.retains_review_versions():
             _app_db._enable_review_version_keys()
         recovered = _app_db.recover_interrupted_review_jobs()
-        unavailable.clear()
         if recovered:
             logger.info("Requeued %s interrupted review job(s)", recovered)
         logger.info(
@@ -411,7 +451,9 @@ async def _run_review_worker(
         )
         async with asyncio.TaskGroup() as tasks:
             for worker in range(1, config.review.queue_workers + 1):
-                tasks.create_task(_consume_review_jobs(app_auth, bot_name, config, worker=worker))
+                tasks.create_task(
+                    _consume_review_jobs(app_auth, bot_name, config, worker=worker, on_poll=on_poll)
+                )
 
 
 async def _consume_review_jobs(
@@ -420,6 +462,7 @@ async def _consume_review_jobs(
     config: MiraConfig,
     *,
     worker: int,
+    on_poll: Callable[[], None] | None = None,
 ) -> None:
     from mira.ai.runtime import current
     from mira.dashboard.api import _app_db
@@ -467,6 +510,8 @@ async def _consume_review_jobs(
         job = _app_db.claim_next_review_job(
             prefer_history=prefer_history, current_only=current_only
         )
+        if on_poll is not None:
+            on_poll()
         if job is None:
             await asyncio.sleep(1)
             continue
@@ -753,7 +798,15 @@ def create_app(
         if not vuln_task.done():
             vuln_task.cancel()
 
-    app = FastAPI(title="Mira", lifespan=lifespan)
+    @asynccontextmanager
+    async def watched_lifespan(app: FastAPI) -> AsyncIterator[None]:
+        async with AsyncExitStack() as stack:
+            if app_auth is not None:
+                await stack.enter_async_context(_review_loop_watchdog())
+            await stack.enter_async_context(lifespan(app))
+            yield
+
+    app = FastAPI(title="Mira", lifespan=watched_lifespan)
     app.state.review_worker_unavailable = review_worker_unavailable
 
     @app.get("/health")

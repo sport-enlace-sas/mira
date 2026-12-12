@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 def connect(url: str) -> Any:
     import psycopg
 
-    return psycopg.connect(url, autocommit=True)
+    return psycopg.connect(url, autocommit=True, connect_timeout=10)
 
 
 def reconnect(url: str, conn: Any | None) -> Any:

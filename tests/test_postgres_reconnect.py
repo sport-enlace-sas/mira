@@ -148,7 +148,7 @@ def test_app_database_recovers_after_idle_drop_without_restart() -> None:
     assert len(connections) == 2
 
 
-@pytest.mark.parametrize("operation", ["admission", "settings", "worker"])
+@pytest.mark.parametrize("operation", ["admission", "settings", "worker", "write"])
 def test_review_paths_reopen_a_client_closed_postgres_connection(operation) -> None:
     with _fake_connections() as connections:
         with patch.object(AppDatabase, "_ensure_default_admin", lambda self: None):
@@ -159,8 +159,10 @@ def test_review_paths_reopen_a_client_closed_postgres_connection(operation) -> N
             assert db._rows("SELECT arm FROM mira_live_trial_prs") == []
         elif operation == "settings":
             assert db.get_setting("bot_name") is None
-        else:
+        elif operation == "worker":
             assert db.recover_interrupted_review_jobs() == 0
+        else:
+            db._exec("UPDATE settings SET value=? WHERE key=?", ("false", "paused"))
 
     assert len(connections) == 2 and not connections[1].closed
 
@@ -173,6 +175,14 @@ def test_missing_configured_postgres_fails_startup() -> None:
         pytest.raises(psycopg.OperationalError, match="database unavailable"),
     ):
         AppDatabase("postgresql://example/db", admin_password="admin")
+
+
+def test_postgres_connection_attempt_has_a_deadline() -> None:
+    from mira.db.postgres import connect
+
+    with patch("psycopg.connect") as driver:
+        connect("postgresql://example/db")
+    assert 0 < driver.call_args.kwargs["connect_timeout"] <= 10
 
 
 def test_org_wide_query_recovers_after_idle_drop() -> None:

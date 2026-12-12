@@ -649,7 +649,7 @@ async def test_review_worker_recovers_unexpected_exit_and_honors_shutdown(monkey
         if calls == 1:
             raise failure()
         assert unavailable.is_set()
-        unavailable.clear()
+        args[-1]()
         restarted.set()
         await asyncio.Event().wait()
 
@@ -667,11 +667,15 @@ async def test_review_worker_recovers_unexpected_exit_and_honors_shutdown(monkey
 
 async def test_review_worker_exits_process_after_sustained_recovery_failures(monkeypatch):
     unavailable = asyncio.Event()
+    clock = 0.0
 
     class RestartProcess(Exception):
         pass
 
     async def worker(*args):
+        # A slow restart that never polls the queue is still unhealthy.
+        nonlocal clock
+        clock += 8
         raise RuntimeError("queue unavailable")
 
     def restart(code):
@@ -680,13 +684,30 @@ async def test_review_worker_exits_process_after_sustained_recovery_failures(mon
 
     monkeypatch.setattr(server, "_run_review_worker", worker)
     monkeypatch.setattr(server, "_REVIEW_WORKER_RESTART_SECONDS", 0.001)
-    monkeypatch.setattr(server, "_REVIEW_WORKER_FAILURE_LIMIT", 0.002)
+    monkeypatch.setattr(server, "_REVIEW_WORKER_FAILURE_LIMIT", 12)
+    monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: clock))
     monkeypatch.setattr(server.os, "_exit", restart)
     with pytest.raises(RestartProcess):
         await asyncio.wait_for(
             server._supervise_review_worker(SimpleNamespace(), "mira", unavailable), 1
         )
     assert unavailable.is_set()
+
+
+def test_review_watchdog_restarts_when_the_event_loop_cannot_pulse(monkeypatch):
+    from threading import Event
+
+    class RestartProcess(Exception):
+        pass
+
+    def restart(code):
+        assert code == 1
+        raise RestartProcess()
+
+    monkeypatch.setattr(server, "_REVIEW_WORKER_FAILURE_LIMIT", 0.002)
+    monkeypatch.setattr(server.os, "_exit", restart)
+    with pytest.raises(RestartProcess):
+        server._watch_review_loop(Event(), Event())
 
 
 async def test_child_cancellation_does_not_cancel_the_worker(queue_db, monkeypatch):
