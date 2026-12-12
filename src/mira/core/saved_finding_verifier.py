@@ -132,6 +132,10 @@ class FindingVerificationUnavailable(RuntimeError):
     """A technical read or inference failure. The same candidate may be retried."""
 
 
+class FindingCitationMismatch(FindingVerificationUnavailable):
+    """The verifier cited text outside the pinned evidence it was given."""
+
+
 def build_finding_scope(config, pr, manifest, exclusions, *, permitted_repositories=()) -> dict:
     """Intersect explicit contracts, installation authorization and the review's saved exact pins."""
     own = f"{pr.owner}/{pr.repo}".casefold()
@@ -763,7 +767,7 @@ async def _grade(llm, indexing_llm, finding, refs, request, history, unit_contex
         current = _cited_source(cite, [r for r in refs if not pin or r.sha == pin])
         old = _cited_source(cite, [r for r in history if not pin or r.sha == pin])
         if not (current or old) or "[redacted]" in cite["quote"]:
-            raise FindingVerificationUnavailable(
+            raise FindingCitationMismatch(
                 "The verifier returned a citation that did not match pinned source."
             )
         if current:
