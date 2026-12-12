@@ -1278,6 +1278,10 @@ class ReviewEngine:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def save_coverage_continuation(self) -> None:
+        if self._coverage_checkpoints is not None:
+            await self._coverage_checkpoints.save_continuation()
+
     async def review_pr(self, pr_url: str, *, pr_info: PRInfo | None = None) -> ReviewResult:
         """Fetch PR metadata, publish a check run, and run the review pipeline."""
         if not self.provider:
@@ -1301,6 +1305,7 @@ class ReviewEngine:
         self._initial_product_summary = ""
         self._technical_check_recorded = False
         self._technical_duration_ms = None
+        self._coverage_checkpoints: BatchCheckpoints | None = None
         self._defer_narrative = bool(
             # Older PRs and reviews admitted outside a live trial have no arm.
             # Delivery and evidence guarantees belong to every managed exact review.
@@ -2844,7 +2849,7 @@ class ReviewEngine:
                         prefix,
                         **(
                             {"job_id": self.trace.job_id}
-                            if self._handoff_requested is not None
+                            if self._version_delivery_guarded or self._handoff_requested is not None
                             else {}
                         ),
                     )
@@ -2863,9 +2868,10 @@ class ReviewEngine:
                     checkpoints,
                     handoff_requested=self._handoff_requested,
                     continuation=(self.trace.job_id, self.audit_generation, self.trace.attempt)
-                    if self._handoff_requested is not None
+                    if self._version_delivery_guarded or self._handoff_requested is not None
                     else None,
                 )
+                self._coverage_checkpoints = cache
             except Exception:
                 logger.debug("Review checkpoints unavailable", exc_info=True)
 

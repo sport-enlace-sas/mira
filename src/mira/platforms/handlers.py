@@ -20,7 +20,12 @@ from mira.config import load_config
 from mira.core.engine import ReviewEngine
 from mira.core.review_status import tracker as review_tracker
 from mira.dashboard.models_config import llm_config_for
-from mira.exceptions import ReviewBatchHandoff, ReviewCoverageRetry, ReviewSnapshotChanged
+from mira.exceptions import (
+    CoverageStage,
+    ReviewBatchHandoff,
+    ReviewCoverageRetry,
+    ReviewSnapshotChanged,
+)
 from mira.index.store import IndexStore
 from mira.llm import create_llm
 from mira.llm.prompts.review import build_conversation_prompt
@@ -161,7 +166,10 @@ def _coverage_retry(result: ReviewResult, runs: dict, *, now: float) -> ReviewCo
         # Recheck at a low rate so renewal or a newly enabled account can
         # recover the same SHA ahead of the advertised quota reset.
         retry_at = max(now + 120, min(now + 300, min(capacity_checks)))
-        return ReviewCoverageRetry(retry_at, waiting_for_capacity=True)
+        stages = CoverageStage(0)
+        for stage in blocked_stages:
+            stages |= CoverageStage[stage.upper()]
+        return ReviewCoverageRetry(retry_at, blocked_stages=stages)
     return ReviewCoverageRetry(max(now + 10, min(eligible))) if eligible else None
 
 
@@ -287,6 +295,8 @@ async def run_pr_review(
         if trace and private_delivery_guard is not None and result.coverage_manifest:
             retry = _coverage_retry(result, trace.runs, now=time.time())
             if retry is not None:
+                if retry.waiting_for_capacity:
+                    await engine.save_coverage_continuation()
                 raise retry
         if result.all_chunks_failed:
             from mira.exceptions import NonRetriableLLMError

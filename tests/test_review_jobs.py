@@ -6,6 +6,7 @@ import sqlite3
 
 from mira.dashboard import db as dashboard_db
 from mira.dashboard.db import AppDatabase
+from mira.exceptions import CoverageStage
 
 
 def test_new_sha_supersedes_pending_review_and_duplicate_is_idempotent(tmp_path) -> None:
@@ -101,12 +102,14 @@ def test_capacity_deferrals_preserve_audit_attempts_and_failure_budget(tmp_path,
             error="coverage_waiting_capacity",
             retry=True,
             retry_at=now + 120,
-            waiting_for_capacity=True,
+            blocked_stages=CoverageStage.SECURITY,
         )
         assert db.claim_next_review_job() is None
         now += 120
+        assert db.has_claimable_review_jobs(waiting_for_capacity=True)
+        assert db.claim_next_review_job(available_stages=CoverageStage.REVIEW) is None
 
-    job = db.claim_next_review_job()
+    job = db.claim_next_review_job(available_stages=CoverageStage.SECURITY)
     assert job.attempts == 5 and job.chargeable_attempts == 1
     assert job.head_sha == "c" * 40 and job.audit_generation == 0
     db.finish_review_job(job.id, error="provider timeout", retry=True)

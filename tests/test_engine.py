@@ -4323,6 +4323,7 @@ def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
         handoff_requested=None,
         description="",
         attempt=1,
+        pause_for_capacity=False,
     ):
         pr = replace(
             mock_provider.get_pr_info.return_value,
@@ -4357,6 +4358,8 @@ def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
         engine.audit_generation = generation
         engine.restore_private_report = restore_private
         result = await engine.review_pr(pr.url, pr_info=pr)
+        if pause_for_capacity:
+            await engine.save_coverage_continuation()
         run.last_result = result
         trace.finish("completed")
         assert result.coverage_manifest and set(result.failed_paths) == set(expected_failed_paths)
@@ -4364,6 +4367,49 @@ def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
 
     run.config = config
     return run
+
+
+async def test_v4_resumes_saved_batches_after_a_prolonged_capacity_wait(
+    v4_review_job, mock_llm, mock_provider, monkeypatch
+):
+    import time
+
+    from mira.core.passes import _chunk_failure, _SecurityScanOutcome
+    from mira.dashboard import api
+    from mira.exceptions import CoverageStage
+
+    db = api._app_db
+    pr = mock_provider.get_pr_info.return_value
+    assert db.enqueue_review_job(
+        owner=pr.owner,
+        repo=pr.repo,
+        pr_number=pr.number,
+        head_sha="a" * 40,
+        pr_url=pr.url,
+        pr_title=pr.title,
+        installation_id=91,
+        is_private=True,
+    )
+    job = db.claim_next_review_job()
+    security_waits = True
+
+    async def security(_llm, _fallback, files, *_args, **_kwargs):
+        if security_waits:
+            return _SecurityScanOutcome(failure=_chunk_failure(files, "Account quota exhausted"))
+        return _SecurityScanOutcome([])
+
+    monkeypatch.setattr("mira.core.passes._security_scan_once", security)
+    await v4_review_job("a", job.id, private=True, pause_for_capacity=True)
+    db.finish_review_job(job.id, retry=True, blocked_stages=CoverageStage.SECURITY)
+    later = time.time() + 8 * 24 * 3600
+    monkeypatch.setattr("mira.ai.store.time.time", lambda: later)
+    mock_llm.snapshot["review"]["version"] += 1
+    security_waits = False
+    resumed = db.claim_next_review_job(available_stages=CoverageStage.SECURITY)
+    manifest, _ = await v4_review_job("a", job.id, private=True, attempt=resumed.attempts)
+    assert manifest["complete"]
+    assert all(group["reused"] for group in manifest["groups"])
+    assert mock_llm.review.await_count == 1
 
 
 @pytest.mark.parametrize("state", ["pending", "completed", "in_flight"])
