@@ -3290,10 +3290,15 @@ class ReviewEngine:
                             )
             return ""
 
-        code_context_block, file_history = await _asyncio.gather(
-            self._track_stage("indexing", _prepare_context()),
-            self._track_stage("ingestion", _fetch_file_history()),
-        )
+        async def _prepare_review_context():
+            return await _asyncio.gather(
+                self._track_stage("indexing", _prepare_context()),
+                self._track_stage("ingestion", _fetch_file_history()),
+            )
+
+        if snapshot is None:
+            # The legacy security tools may use the source and tree set up here.
+            code_context_block, file_history = await _prepare_review_context()
         scoped_context: dict[str | int, _asyncio.Task[str]] = {}
         scope_by_domain: dict[str, list[FileDiff]] = {}
         if snapshot is not None:
@@ -4089,6 +4094,11 @@ class ReviewEngine:
             return leaves
 
         async def run_chunks() -> list[tuple[int, _ChunkOutcome]]:
+            nonlocal code_context_block, file_history
+            if snapshot is not None:
+                # With a fixed snapshot, only code review needs this context.
+                # Keep it in this task so independent scans can start immediately.
+                code_context_block, file_history = await _prepare_review_context()
             outcomes = await self._track_stage("review", run_batches())
             if self.trace and any(outcome.failure for _, outcome in outcomes):
                 self.trace.stage_failed("review")

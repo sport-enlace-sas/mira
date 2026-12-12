@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 _LEASE_SECONDS = 150
 _MAX_VERIFICATION_LANES = 4
+_NEW_PR_VERIFICATION_LANES = 2
 _LAST_REVIEW_WORKER_ID = 4
 _CAPACITY_REFRESH_SECONDS = 10
 _MAX_VERIFICATION_ATTEMPTS = 3
@@ -410,30 +411,35 @@ async def supervise_finding_verification(store, app_auth):
 
     capacity_gate = asyncio.Lock()
     capacity_checked = -_CAPACITY_REFRESH_SECONDS
-    lane_count = load_config().review.codex_parallel_requests
+    lane_counts = (load_config().review.codex_parallel_requests, 0)
 
-    def capacity() -> int:
+    def capacity() -> tuple[int, int]:
         runtime = current()
         if runtime is None or not runtime.managed():
-            return load_config().review.codex_parallel_requests
-        return min(_MAX_VERIFICATION_LANES, runtime.finding_verification_capacity())
+            return load_config().review.codex_parallel_requests, 0
+        available = min(_MAX_VERIFICATION_LANES, runtime.finding_verification_capacity())
+        # These lanes admit evidence work for newly arrived PRs. Managed
+        # inference still uses the existing account leases and fair turns.
+        return available, _NEW_PR_VERIFICATION_LANES if available else 0
 
-    async def available_lanes() -> int:
-        nonlocal capacity_checked, lane_count
+    async def available_lanes() -> tuple[int, int]:
+        nonlocal capacity_checked, lane_counts
         async with capacity_gate:
             if time.monotonic() - capacity_checked >= _CAPACITY_REFRESH_SECONDS:
-                lane_count = await asyncio.to_thread(capacity)
+                lane_counts = await asyncio.to_thread(capacity)
                 capacity_checked = time.monotonic()
-            return lane_count
+            return lane_counts
 
     async def lane(slot):
         turns = 0
+        new_pr_lane = slot >= _MAX_VERIFICATION_LANES
         while True:
             try:
                 # Database session locks bound verification concurrency across replicas.
                 async with store.session_lock(f"finding-verification-lane-{slot}"):
                     while True:
-                        if slot >= await available_lanes():
+                        regular, new_pr = await available_lanes()
+                        if slot >= (new_pr + _MAX_VERIFICATION_LANES if new_pr_lane else regular):
                             await asyncio.sleep(3)
                             continue
                         # Additional lanes serve the currently published versions. One
@@ -449,7 +455,7 @@ async def supervise_finding_verification(store, app_auth):
                             claim = await asyncio.to_thread(
                                 store.claim_finding_verification,
                                 lease_seconds=_LEASE_SECONDS,
-                                lane="current",
+                                lane="new_current" if new_pr_lane else "current",
                             )
                             if claim:
                                 claim["foreground"] = True
@@ -470,5 +476,5 @@ async def supervise_finding_verification(store, app_auth):
                 await asyncio.sleep(5)
 
     async with asyncio.TaskGroup() as workers:
-        for slot in range(_MAX_VERIFICATION_LANES):
+        for slot in range(_MAX_VERIFICATION_LANES + _NEW_PR_VERIFICATION_LANES):
             workers.create_task(lane(slot))

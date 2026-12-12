@@ -4366,6 +4366,57 @@ def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
     return run
 
 
+@pytest.mark.asyncio
+async def test_v4_starts_independent_scans_while_file_history_is_pending(
+    v4_review_job, mock_provider, mock_llm, monkeypatch
+):
+    manifest_path = "package.json"
+    manifest_patch = (
+        "diff --git a/package.json b/package.json\n"
+        "--- a/package.json\n+++ b/package.json\n@@ -1 +1 @@\n"
+        '-{"dependencies": {}}\n+{"dependencies": {"example": "1.0.0"}}\n'
+    )
+    history_started = asyncio.Event()
+    release_history = asyncio.Event()
+    scans = {name: asyncio.Event() for name in ("security", "dependencies", "osv", "secrets")}
+
+    async def file_history(*args, **kwargs):
+        history_started.set()
+        await release_history.wait()
+        return {}
+
+    def observe_scan(name, result):
+        async def scan(*args, **kwargs):
+            scans[name].set()
+            return result
+
+        return scan
+
+    mock_provider.get_file_history.side_effect = file_history
+    monkeypatch.setattr(engine_mod, "security_review_pass", observe_scan("security", PassResult()))
+    monkeypatch.setattr(
+        engine_mod, "dependency_review_pass", observe_scan("dependencies", PassResult())
+    )
+    monkeypatch.setattr("mira.security.pr_scan.scan_manifest_changes", observe_scan("osv", []))
+    monkeypatch.setattr(engine_mod, "scan_secrets", observe_scan("secrets", []))
+
+    review = asyncio.create_task(v4_review_job("a", 101, patch=_V4_PATCH + manifest_patch))
+    try:
+        async with asyncio.timeout(2):
+            await history_started.wait()
+            await asyncio.gather(*(event.wait() for event in scans.values()))
+        mock_llm.review.assert_not_awaited()
+    except TimeoutError:
+        blocked_scans = [name for name, event in scans.items() if not event.is_set()]
+        pytest.fail(f"Scans blocked by file history: {blocked_scans}")
+    finally:
+        release_history.set()
+        report, _trace = await review
+
+    assert report["complete"]
+    assert {file["path"] for file in report["files"]} == {"src/labels/formatter.ts", manifest_path}
+
+
 @pytest.mark.parametrize("state", ["pending", "completed", "in_flight"])
 async def test_v4_redelivery_publishes_the_saved_private_narrative_once(
     v4_review_job, mock_provider, monkeypatch, state

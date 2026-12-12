@@ -1,5 +1,6 @@
 """Delivery retries leave the completed SHA's technical evidence intact."""
 
+import asyncio
 import json
 from dataclasses import asdict, replace
 from types import SimpleNamespace
@@ -59,6 +60,77 @@ def _setup(tmp_path):
         pending_narrative_diagram=True,
     )
     return store, pr, payload, markdown
+
+
+@pytest.mark.parametrize("claim_fails", [False, True], ids=["bounded", "isolated"])
+async def test_narrative_worker_recovers_once_and_other_prs_advance_while_one_waits(
+    tmp_path, monkeypatch, claim_fails
+):
+    store, pr, payload, _ = _setup(tmp_path)
+    numbers = (4, 5, 6)
+    started = {number: asyncio.Event() for number in numbers}
+    release = {number: asyncio.Event() for number in numbers}
+    for job_id, number in enumerate(numbers, 1):
+        target = replace(pr, number=number, url=f"https://github.com/acme/example/pull/{number}")
+        assert store.db.enqueue_review_job(
+            owner=pr.owner,
+            repo=pr.repo,
+            pr_number=number,
+            head_sha=pr.head_sha,
+            base_sha=pr.base_sha,
+            pr_url=target.url,
+            pr_title=target.title,
+            installation_id=12,
+            is_private=True,
+        )
+        store.enqueue_review_report(
+            job_id,
+            dict(
+                payload,
+                pr=asdict(target),
+                comment_id=None,
+                diagram_requested=False,
+                messages=[{"role": "user", "content": str(number)}],
+            ),
+        )
+    assert store.claim_review_report()[:2] == (1, 1)
+    claim_report = store.claim_review_report
+    claim_failed = False
+
+    def claim():
+        nonlocal claim_failed
+        if claim_fails and release[5].is_set() and not claim_failed:
+            claim_failed = True
+            raise TimeoutError
+        return claim_report()
+
+    async def generate(messages):
+        number = int(messages[0]["content"])
+        started[number].set()
+        await release[number].wait()
+        return json.dumps({"summary": f"Narrative for PR {number}", "change_groups": []})
+
+    monkeypatch.setattr(
+        report_delivery, "create_llm", lambda _config: SimpleNamespace(walkthrough=generate)
+    )
+    monkeypatch.setattr(report_delivery, "_WORKER_RETRY_SECONDS", 0)
+    monkeypatch.setattr(store, "claim_review_report", claim)
+    auth = SimpleNamespace(get_installation_token=AsyncMock(return_value="test-token"))
+    worker = asyncio.create_task(report_delivery.supervise_report_delivery(store, auth))
+    try:
+        await asyncio.wait_for(started[4].wait(), 2)
+        await asyncio.wait_for(started[5].wait(), 2)
+        assert not started[6].is_set()
+        release[5].set()
+        await asyncio.wait_for(started[6].wait(), 2)
+        assert claim_failed is claim_fails
+        reports = store.review_report_summaries([1, 2, 3])
+        assert (reports[1]["status"], reports[1]["attempts"]) == ("running", 2)
+        assert (reports[2]["status"], reports[2]["attempts"]) == ("completed", 1)
+        assert (reports[3]["status"], reports[3]["attempts"]) == ("running", 1)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
 
 
 @pytest.mark.parametrize("terminal", ["completed", "partial", "failed"])
@@ -300,6 +372,7 @@ async def test_one_report_call_persists_two_behavior_flows_and_preserves_technic
 @pytest.mark.asyncio
 async def test_postgres_report_preserves_exact_base_head_pair(tmp_path):
     import os
+    from concurrent.futures import ThreadPoolExecutor
 
     from mira.core.review_reports import audit_comment_marker
 
@@ -315,9 +388,12 @@ async def test_postgres_report_preserves_exact_base_head_pair(tmp_path):
     second = {**payload, "marker_base_sha": base_2, "pr": {**payload["pr"], "base_sha": base_2}}
     store.enqueue_review_report(102, second)
 
-    first = store.claim_review_report()
-    assert first[:2] == (101, 1)
-    assert store.claim_review_report()[:2] == (102, 1)
+    with ThreadPoolExecutor(max_workers=1) as readers, store.transaction(write=True) as locked:
+        locked.execute("SELECT job_id FROM ai_review_reports WHERE job_id=101 FOR UPDATE")
+        assert locked.fetchone() == (101,)
+        second_claim = readers.submit(store.claim_review_report).result(timeout=3)
+        assert second_claim[:2] == (102, 1)
+    assert store.claim_review_report()[:2] == (101, 1)
     store.recover_review_reports()
     first = store.claim_review_report()
     assert first[:2] == (101, 2)
