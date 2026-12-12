@@ -897,7 +897,7 @@ async def test_thread_reply_disagreement_skips_mutations_when_reject_denied():
 
 def test_incomplete_exact_review_retries_on_account_quota_after_first_available_reset():
     from mira.models import ChunkFailure, ReviewResult
-    from mira.platforms.handlers import _coverage_retry_at
+    from mira.platforms.handlers import _coverage_retry
 
     failures = [ChunkFailure(chunk_index=0, paths=["src/app.py"], reason="review failed (quota)")]
     result = ReviewResult(failed_chunks=failures)
@@ -917,7 +917,19 @@ def test_incomplete_exact_review_retries_on_account_quota_after_first_available_
             "steps": [{"cause": "quota", "retry_at": 500.0}],
         },
     }
-    assert _coverage_retry_at(result, runs, now=200.0) == 780.0
-    assert _coverage_retry_at(ReviewResult(), runs, now=200.0) is None
+    retry = _coverage_retry(result, runs, now=200.0)
+    assert retry.waiting_for_capacity
+    assert retry.retry_at == 500.0  # A newly available account can wake it before the quota reset.
+    runs["attempt"]["steps"].append({"cause": "session_expiring"})
+    assert _coverage_retry(result, runs, now=200.0).retry_at == 320.0
+    assert _coverage_retry(ReviewResult(), runs, now=200.0) is None
+
+    runs["attempt"]["steps"] = [{"cause": "auth"}, {"cause": "connection_disabled"}]
+    assert _coverage_retry(result, runs, now=200.0).waiting_for_capacity
+    runs["attempt"]["steps"].append({"cause": "timeout"})
+    retry = _coverage_retry(result, runs, now=200.0)
+    assert not retry.waiting_for_capacity
+    assert retry.retry_at == 230.0
+
     runs["attempt"]["steps"] = [{"cause": "context_incompatible"}, {"cause": "access"}]
-    assert _coverage_retry_at(result, runs, now=200.0) is None
+    assert _coverage_retry(result, runs, now=200.0) is None

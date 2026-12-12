@@ -36,9 +36,10 @@ class ReviewBatchHandoff(MiraError):
 class ReviewCoverageRetry(MiraError):
     """An exact review still has uncovered work after a transient provider failure."""
 
-    def __init__(self, retry_at: float) -> None:
+    def __init__(self, retry_at: float, *, waiting_for_capacity: bool = False) -> None:
         super().__init__("Unfinished coverage will be retried when a review account is available.")
         self.retry_at = retry_at
+        self.waiting_for_capacity = waiting_for_capacity
 
 
 class LLMError(MiraError):

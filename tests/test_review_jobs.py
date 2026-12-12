@@ -78,6 +78,42 @@ def test_startup_recovers_interrupted_job(tmp_path) -> None:
     assert db.claim_next_review_job() is not None
 
 
+def test_capacity_deferrals_preserve_audit_attempts_and_failure_budget(tmp_path, monkeypatch):
+    now = 1_700_000_000.0
+    monkeypatch.setattr(dashboard_db.time, "time", lambda: now)
+    db = AppDatabase(str(tmp_path / "app.db"), admin_password="test-password")
+    assert db.enqueue_review_job(
+        owner="o",
+        repo="r",
+        pr_number=1,
+        head_sha="c" * 40,
+        pr_url="https://github.com/o/r/pull/1",
+        pr_title="Capacity deferral",
+        installation_id=1,
+        is_private=True,
+    )
+    for attempt in range(1, 5):
+        job = db.claim_next_review_job()
+        assert job.attempts == attempt
+        assert job.chargeable_attempts == 1
+        db.finish_review_job(
+            job.id,
+            error="coverage_waiting_capacity",
+            retry=True,
+            retry_at=now + 120,
+            waiting_for_capacity=True,
+        )
+        assert db.claim_next_review_job() is None
+        now += 120
+
+    job = db.claim_next_review_job()
+    assert job.attempts == 5 and job.chargeable_attempts == 1
+    assert job.head_sha == "c" * 40 and job.audit_generation == 0
+    db.finish_review_job(job.id, error="provider timeout", retry=True)
+    now += 10
+    assert db.claim_next_review_job().chargeable_attempts == 2
+
+
 def test_manual_retry_reschedules_failed_job_but_not_superseded_sha(tmp_path) -> None:
     db = AppDatabase(str(tmp_path / "app.db"), admin_password="test-password")
     args = {

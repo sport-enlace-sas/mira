@@ -26,7 +26,7 @@ from mira.llm import create_llm
 from mira.llm.prompts.review import build_conversation_prompt
 from mira.llm.tool_schemas import SUBMIT_THREAD_REPLY_TOOL
 from mira.llm.utils import strip_code_fences, strip_think_blocks
-from mira.models import PRInfo
+from mira.models import PRInfo, ReviewResult
 from mira.platforms.command_policy import is_command_allowed
 from mira.platforms.mentions import strip_mentions
 
@@ -102,7 +102,7 @@ def _help_message(bot_name: str) -> str:
     )
 
 
-def _coverage_retry_at(result, runs: dict, *, now: float) -> float | None:
+def _coverage_retry(result: ReviewResult, runs: dict, *, now: float) -> ReviewCoverageRetry | None:
     incomplete = {
         stage
         for stage, failures in (
@@ -120,18 +120,42 @@ def _coverage_retry_at(result, runs: dict, *, now: float) -> float | None:
         "capacity_busy",
         "provider",
     }
+    capacity_causes = {"quota", "auth", "session_expiring"}
+    unavailable = capacity_causes | {
+        "connection_disabled",
+        "credential_removed",
+        "credential_changed",
+    }
     eligible = []
+    capacity_checks = []
+    blocked_stages = set()
+    non_capacity_failure = False
     for run in runs.values():
         if run["scenario"] not in incomplete or run["status"] != "failed":
             continue
-        if any(step.get("cause") == "policy" for step in run["steps"]):
+        causes = {step.get("cause") for step in run["steps"]}
+        if causes & capacity_causes and causes <= unavailable:
+            blocked_stages.add(run["scenario"])
+            capacity_checks.extend(
+                step.get("retry_at") or now + 120
+                for step in run["steps"]
+                if step.get("cause") in capacity_causes
+            )
+        else:
+            non_capacity_failure = True
+        if "policy" in causes:
             continue
         eligible.extend(
             (step.get("retry_at") or now + (120 if step["cause"] == "quota" else 30))
             for step in run["steps"]
             if step.get("cause") in transient
         )
-    return max(now + 10, min(eligible)) if eligible else None
+    if blocked_stages == incomplete and capacity_checks and not non_capacity_failure:
+        # Recheck at a low rate so renewal or a newly enabled account can
+        # recover the same SHA ahead of the advertised quota reset.
+        retry_at = max(now + 120, min(now + 300, min(capacity_checks)))
+        return ReviewCoverageRetry(retry_at, waiting_for_capacity=True)
+    return ReviewCoverageRetry(max(now + 10, min(eligible))) if eligible else None
 
 
 async def run_pr_review(
@@ -254,9 +278,9 @@ async def run_pr_review(
     try:
         result = await engine.review_pr(pr_url, pr_info=pr_info)
         if trace and private_delivery_guard is not None and result.coverage_manifest:
-            retry_at = _coverage_retry_at(result, trace.runs, now=time.time())
-            if retry_at is not None:
-                raise ReviewCoverageRetry(retry_at)
+            retry = _coverage_retry(result, trace.runs, now=time.time())
+            if retry is not None:
+                raise retry
         if result.all_chunks_failed:
             from mira.exceptions import NonRetriableLLMError
 

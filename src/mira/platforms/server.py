@@ -261,7 +261,7 @@ async def _run_cancellable_review(
             return False
         if policy.exact_coverage and info.base_sha != current.base_sha:
             db.finish_review_job(
-                job.id, error="PR base changed during review", retry=job.attempts < 3
+                job.id, error="PR base changed during review", retry=job.chargeable_attempts < 3
             )
             return False
         return True
@@ -513,13 +513,18 @@ async def _consume_review_jobs(
             outcome = "cancelled"
             raise
         except ReviewCoverageRetry as exc:
-            retry = job.attempts < 3
-            outcome = "retrying_coverage" if retry else "failed"
+            retry = exc.waiting_for_capacity or job.chargeable_attempts < 3
+            if exc.waiting_for_capacity:
+                outcome = error = "coverage_waiting_capacity"
+            else:
+                outcome = "retrying_coverage" if retry else "failed"
+                error = "coverage_retry_pending" if retry else "coverage_incomplete"
             _app_db.finish_review_job(
                 job.id,
-                error="coverage_retry_pending" if retry else "coverage_incomplete",
+                error=error,
                 retry=retry,
                 retry_at=exc.retry_at,
+                waiting_for_capacity=exc.waiting_for_capacity,
             )
         except NonRetriableLLMError as exc:
             _app_db.finish_review_job(job.id, error=f"{exc.code}: {exc.safe_message}")
@@ -528,7 +533,7 @@ async def _consume_review_jobs(
             _app_db.finish_review_job(
                 job.id,
                 error=f"{exc.code}: {exc.safe_message}",
-                retry=job.attempts < 3,
+                retry=job.chargeable_attempts < 3,
             )
             logger.warning(
                 "Review job %s failed (attempt %s): %s",
@@ -537,7 +542,9 @@ async def _consume_review_jobs(
                 exc.code,
             )
         except Exception as exc:  # transient host/provider failure; bounded retry
-            _app_db.finish_review_job(job.id, error=type(exc).__name__, retry=job.attempts < 3)
+            _app_db.finish_review_job(
+                job.id, error=type(exc).__name__, retry=job.chargeable_attempts < 3
+            )
             logger.warning(
                 "Review job %s failed (attempt %s): %s", job.id, job.attempts, type(exc).__name__
             )
