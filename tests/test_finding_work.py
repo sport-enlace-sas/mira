@@ -77,6 +77,48 @@ async def test_worker_retries_technical_failure_and_only_commits_with_the_claim(
 
 
 @pytest.mark.asyncio
+async def test_worker_sends_repeated_technical_failure_to_human_review():
+    from mira.core.finding_work import process_claim
+
+    store = MagicMock()
+    claim = {"manifest_id": "abc", "candidate_key": "x", "claim_token": "lease", "attempt": 3}
+    await process_claim(store, claim, AsyncMock(side_effect=TimeoutError()))
+
+    store.retry_finding_verification.assert_not_called()
+    args = store.finish_finding_verification.call_args.args
+    assert args[:3] == ("abc", "x", "lease")
+    verdict = args[3]
+    assert verdict["disposition"] == "inconclusive"
+    assert verdict["sources"] == []
+    assert "time limit" in verdict["reason"] and "3 attempts" in verdict["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("attempt", "should_retry"), [(1, True), (2, False), (13, False)])
+async def test_worker_retries_a_citation_mismatch_once(attempt, should_retry):
+    from mira.core.finding_work import process_claim
+    from mira.core.saved_finding_verifier import FindingCitationMismatch
+
+    store = MagicMock()
+    claim = {"manifest_id": "abc", "candidate_key": "x", "claim_token": "lease", "attempt": attempt}
+    reason = "The verifier returned a citation that did not match pinned source."
+    await process_claim(store, claim, AsyncMock(side_effect=FindingCitationMismatch(reason)))
+
+    if should_retry:
+        store.finish_finding_verification.assert_not_called()
+        assert store.retry_finding_verification.call_args.args[3] == reason
+        assert store.retry_finding_verification.call_args.kwargs["delay"] == 30
+    else:
+        store.retry_finding_verification.assert_not_called()
+        args = store.finish_finding_verification.call_args.args
+        assert args[:3] == ("abc", "x", "lease")
+        assert args[3]["disposition"] == "inconclusive"
+        assert args[3]["sources"] == []
+        assert args[3]["question"]
+        assert args[3]["reason"].startswith(reason)
+
+
+@pytest.mark.asyncio
 async def test_lost_claim_cancels_inference_without_overwriting_another_worker():
     from mira.core.finding_work import process_claim
 

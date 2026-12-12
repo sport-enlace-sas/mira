@@ -149,7 +149,10 @@ async def test_rejects_with_unchanged_caller_guard_and_searches_tests_outside_di
 
 @pytest.mark.parametrize("bad", ["malformed", "model_unavailable", "invalid_quote"])
 async def test_invalid_inference_is_retryable_not_terminal(frozen, bad):
-    from mira.core.saved_finding_verifier import FindingVerificationUnavailable
+    from mira.core.saved_finding_verifier import (
+        FindingCitationMismatch,
+        FindingVerificationUnavailable,
+    )
 
     model = AsyncMock()
     if bad == "model_unavailable":
@@ -160,7 +163,8 @@ async def test_invalid_inference_is_retryable_not_terminal(frozen, bad):
         model.complete_with_tools.return_value = decision(
             cites=[(OWN, CALLER, 2, "invented validation")]
         )
-    with pytest.raises(FindingVerificationUnavailable):
+    error = FindingCitationMismatch if bad == "invalid_quote" else FindingVerificationUnavailable
+    with pytest.raises(error):
         await verify(frozen, candidate(), model)
 
 

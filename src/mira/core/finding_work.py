@@ -22,6 +22,8 @@ _LEASE_SECONDS = 150
 _MAX_VERIFICATION_LANES = 4
 _LAST_REVIEW_WORKER_ID = 4
 _CAPACITY_REFRESH_SECONDS = 10
+_MAX_VERIFICATION_ATTEMPTS = 3
+_MAX_CITATION_ATTEMPTS = 2
 
 
 def safe_finding_literal(value: object, limit: int = 4096) -> str | None:
@@ -272,20 +274,41 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
                 raise ValueError("Unknown finding disposition")
         except Exception as exc:
             # Provider exception messages can contain tool input or credentials.
-            from mira.core.saved_finding_verifier import FindingVerificationUnavailable
+            from mira.core.saved_finding_verifier import (
+                FindingCitationMismatch,
+                FindingVerificationUnavailable,
+            )
 
-            if type(exc) is FindingVerificationUnavailable:
+            citation_mismatch = type(exc) is FindingCitationMismatch
+            if citation_mismatch or type(exc) is FindingVerificationUnavailable:
                 reason = _verdict_text(str(exc))
             elif isinstance(exc, TimeoutError):
-                reason = (
-                    "The evidence check reached its time limit. This candidate will be retried."
-                )
+                reason = "The evidence check reached its time limit."
             else:
                 reason = f"Verification attempt failed ({type(exc).__name__})."
-            delay = min(3600, 30 * 2 ** min(7, max(0, claim["attempt"] - 1)))
-            await asyncio.to_thread(
-                store.retry_finding_verification, *keys, reason, delay=delay, metrics=metrics()
-            )
+            attempt = claim["attempt"]
+            limit = _MAX_CITATION_ATTEMPTS if citation_mismatch else _MAX_VERIFICATION_ATTEMPTS
+            if attempt >= limit:
+                await asyncio.to_thread(
+                    store.finish_finding_verification,
+                    *keys,
+                    {
+                        "disposition": "inconclusive",
+                        "basis": "missing_context",
+                        "reason": f"{reason} Automated verification stopped after {attempt} attempts.",
+                        "question": "Which source line or test at the reviewed commit settles this finding?",
+                        "sources": [],
+                        "metrics": metrics(),
+                    },
+                )
+            else:
+                await asyncio.to_thread(
+                    store.retry_finding_verification,
+                    *keys,
+                    reason,
+                    delay=30 * 2 ** (attempt - 1),
+                    metrics=metrics(),
+                )
         else:
             await asyncio.to_thread(
                 store.finish_finding_verification, *keys, {**verdict, "metrics": metrics()}
