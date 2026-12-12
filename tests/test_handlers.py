@@ -922,6 +922,10 @@ def test_incomplete_exact_review_retries_on_account_quota_after_first_available_
     assert retry.retry_at == 500.0  # A newly available account can wake it before the quota reset.
     runs["attempt"]["steps"].append({"cause": "session_expiring"})
     assert _coverage_retry(result, runs, now=200.0).retry_at == 320.0
+    runs["attempt"]["steps"].extend(
+        [{"cause": "context_incompatible"}, {"cause": "account_already_attempted"}]
+    )
+    assert _coverage_retry(result, runs, now=200.0).waiting_for_capacity
     assert _coverage_retry(ReviewResult(), runs, now=200.0) is None
 
     runs["attempt"]["steps"] = [{"cause": "auth"}, {"cause": "connection_disabled"}]
@@ -930,6 +934,9 @@ def test_incomplete_exact_review_retries_on_account_quota_after_first_available_
     retry = _coverage_retry(result, runs, now=200.0)
     assert not retry.waiting_for_capacity
     assert retry.retry_at == 230.0
+
+    runs["attempt"]["steps"] = [{"cause": "capacity_busy"}, {"cause": "session_timeout"}]
+    assert _coverage_retry(result, runs, now=200.0).waiting_for_capacity
 
     runs["attempt"]["steps"] = [{"cause": "context_incompatible"}, {"cause": "access"}]
     assert _coverage_retry(result, runs, now=200.0) is None

@@ -120,11 +120,18 @@ def _coverage_retry(result: ReviewResult, runs: dict, *, now: float) -> ReviewCo
         "capacity_busy",
         "provider",
     }
-    capacity_causes = {"quota", "auth", "session_expiring"}
+    capacity_causes = {"quota", "auth", "session_expiring", "capacity_busy", "session_timeout"}
+    # An unusable fallback doesn't prevent a compatible route from recovering.
     unavailable = capacity_causes | {
+        "access",
+        "account_already_attempted",
         "connection_disabled",
+        "context_incompatible",
         "credential_removed",
         "credential_changed",
+        "input_too_large",
+        "reasoning_incompatible",
+        "tools_incompatible",
     }
     eligible = []
     capacity_checks = []
