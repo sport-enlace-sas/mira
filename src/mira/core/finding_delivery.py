@@ -23,6 +23,7 @@ from mira.providers.formatting import format_comment_body
 from mira.providers.github import GitHubProvider
 
 logger = logging.getLogger(__name__)
+_PUBLICATION_BATCH_SIZE = 2
 
 
 def _comment(data: dict) -> ReviewComment:
@@ -534,23 +535,31 @@ async def _close_abandoned_finding_check(store, app_auth, check):
 
 
 async def supervise_finding_publication(store, app_auth) -> None:
+    async def deliver(detail: dict, expected_app: str) -> None:
+        provider = GitHubProvider(
+            partial(app_auth.get_installation_token, detail["context"]["installation_id"])
+        )
+        await publish_finding_verification(store, detail, provider, expected_app)
+
     while True:
         try:
             await asyncio.to_thread(store.recover_finding_delivery_targets, limit=10)
             for check in await asyncio.to_thread(store.abandoned_finding_checks):
                 await _close_abandoned_finding_check(store, app_auth, check)
-            pending = await asyncio.to_thread(store.pending_finding_publications, limit=1)
-            for detail in pending:
-                ctx = detail["context"]
-                provider = GitHubProvider(
-                    partial(app_auth.get_installation_token, ctx["installation_id"])
-                )
-                await publish_finding_verification(
-                    store,
-                    detail,
-                    provider,
-                    await app_auth.get_bot_identity() or await app_auth.get_app_slug() or "",
-                )
+            expected_app = await app_auth.get_bot_identity() or await app_auth.get_app_slug() or ""
+            pending = await asyncio.to_thread(
+                store.pending_finding_publications, limit=_PUBLICATION_BATCH_SIZE
+            )
+            results = await asyncio.gather(
+                *(deliver(detail, expected_app) for detail in pending), return_exceptions=True
+            )
+            for detail, result in zip(pending, results, strict=True):
+                if isinstance(result, Exception):
+                    logger.warning(
+                        "Finding publication will retry for manifest %s (%s)",
+                        detail["manifest_id"],
+                        type(result).__name__,
+                    )
         except Exception as exc:
             logger.warning("Finding publication temporarily unavailable (%s)", type(exc).__name__)
         await asyncio.sleep(2)

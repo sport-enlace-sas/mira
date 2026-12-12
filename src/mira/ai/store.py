@@ -833,13 +833,14 @@ class AIStore(FindingThreadOutbox):
         )
 
     def claim_review_report(self) -> tuple[int, int, dict] | None:
-        # The supervisor lease makes claim and interruption recovery exclusive
-        # across replicas. Row status prevents a duplicate claim as well.
-        with self.transaction() as cur:
+        # The supervisor owns interruption recovery. Consumers claim distinct
+        # rows, even if they poll at the same time.
+        lock = "" if self.db._backend == "sqlite" else " FOR UPDATE SKIP LOCKED"
+        with self.transaction(write=True) as cur:
             cur.execute(
                 self.sql(
                     "SELECT job_id,attempts,data FROM ai_review_reports WHERE status='pending' "
-                    "AND next_attempt_at<=? ORDER BY next_attempt_at,job_id LIMIT 1"
+                    "AND next_attempt_at<=? ORDER BY next_attempt_at,job_id LIMIT 1" + lock
                 ),
                 (time.time(),),
             )

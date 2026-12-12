@@ -1,10 +1,60 @@
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import asdict
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from mira.models import ReviewComment, Severity
+
+
+@pytest.mark.asyncio
+async def test_managed_verifier_admits_a_late_pr_before_busy_workers_finish(monkeypatch):
+    import threading
+
+    from mira.ai import runtime
+    from mira.core import finding_work
+
+    late_pr = threading.Event()
+    claim_lock = threading.Lock()
+    in_flight = asyncio.Queue()
+    counts = {"current": 0, "new_current": 0}
+
+    @asynccontextmanager
+    async def session_lock(_name):
+        yield
+
+    def claim(*, lane, lease_seconds):
+        with claim_lock:
+            limit = 4 if lane == "current" else int(lane == "new_current" and late_pr.is_set())
+            if not limit or counts[lane] >= limit:
+                return None
+            counts[lane] += 1
+            return {"pr": "big" if lane == "current" else "arrived"}
+
+    async def consume(_store, _auth, work):
+        in_flight.put_nowait(work)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        runtime,
+        "current",
+        lambda: SimpleNamespace(managed=lambda: True, finding_verification_capacity=lambda: 4),
+    )
+    monkeypatch.setattr(finding_work, "_consume_finding", consume)
+    store = SimpleNamespace(session_lock=session_lock, claim_finding_verification=claim)
+    worker = asyncio.create_task(finding_work.supervise_finding_verification(store, object()))
+    try:
+        busy = [await asyncio.wait_for(in_flight.get(), 2) for _ in range(4)]
+        assert all(work["pr"] == "big" for work in busy)
+        late_pr.set()
+        arrived = await asyncio.wait_for(in_flight.get(), 4)
+        assert arrived["pr"] == "arrived" and arrived["foreground"]
+        assert arrived["verifier_worker"] > 4
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
 
 
 def draft(path="src/orders.py", title="Repeated reservation", line=2):

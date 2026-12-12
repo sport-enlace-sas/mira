@@ -29,6 +29,86 @@ PR = PRInfo(
 )
 
 
+@pytest.mark.parametrize("write_fails", [False, True], ids=["bounded", "isolated"])
+async def test_finding_publication_overlaps_independent_checks_with_a_bounded_batch(
+    tmp_path, monkeypatch, write_fails
+):
+    import asyncio
+
+    from mira.ai.store import AIStore
+    from mira.core import finding_delivery
+    from mira.dashboard.db import AppDatabase
+
+    store = AIStore(AppDatabase(str(tmp_path / "audit.db"), admin_password="test-password"))
+    numbers = (14, 15, 16)
+    manifests = {}
+    started = {number: asyncio.Event() for number in numbers}
+    release = {number: asyncio.Event() for number in numbers}
+    first_failed = asyncio.Event()
+    second_published = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    _, detail, _ = sample(["queued"])
+    for number in numbers:
+        pr = replace(PR, number=number, url=f"https://github.com/acme/service/pull/{number}")
+        assert store.db.enqueue_review_job(
+            owner=pr.owner,
+            repo=pr.repo,
+            pr_number=pr.number,
+            pr_url=pr.url,
+            pr_title=pr.title,
+            head_sha=HEAD,
+            base_sha=BASE,
+            installation_id=14,
+            is_private=True,
+        )
+        job = store.db.claim_next_review_job()
+        manifest = build_coverage_manifest(pr, {"files": []}, job_id=job.id)
+        context = dict(detail["context"], pr=asdict(pr), job_id=job.id)
+        store.enqueue_finding_verifications(
+            manifest, context, {"0": detail["items"][0]["candidate"]}
+        )
+        store.attach_finding_delivery(manifest["id"], check_run_id=number + 100)
+        manifests[number] = manifest["id"]
+
+    async def update(pr, run_id, **options):
+        assert run_id == pr.number + 100 and options["can_publish"]()
+        started[pr.number].set()
+        await release[pr.number].wait()
+        return True
+
+    settle = store.mark_finding_publication
+
+    def mark(manifest_id, generation, **changes):
+        if write_fails and manifest_id == manifests[14]:
+            if changes.get("error"):
+                loop.call_soon_threadsafe(first_failed.set)
+            raise TimeoutError
+        completed = settle(manifest_id, generation, **changes)
+        if manifest_id == manifests[15] and completed:
+            loop.call_soon_threadsafe(second_published.set)
+        return completed
+
+    monkeypatch.setattr(store, "mark_finding_publication", mark)
+    monkeypatch.setattr(finding_delivery.GitHubProvider, "update_audit_check", staticmethod(update))
+    auth = SimpleNamespace(
+        get_installation_token=AsyncMock(return_value="test-token"),
+        get_bot_identity=AsyncMock(return_value="mira"),
+    )
+    worker = asyncio.create_task(finding_delivery.supervise_finding_publication(store, auth))
+    try:
+        await asyncio.wait_for(started[14].wait(), 2)
+        await asyncio.wait_for(started[15].wait(), 2)
+        assert not started[16].is_set()
+        release[14].set()
+        if write_fails:
+            await asyncio.wait_for(first_failed.wait(), 2)
+        release[15].set()
+        await asyncio.wait_for(second_published.wait(), 2)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+
+
 def sample(statuses, *, new_format=False):
     names = ("Missing guard", "Already protected", "External contract")
     items, drafts = [], []

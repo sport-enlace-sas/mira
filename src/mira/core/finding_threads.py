@@ -23,6 +23,7 @@ from mira.providers.github import _GITHUB_API_URL, GitHubProvider
 from mira.providers.github_finding_threads import deliver_thread
 
 logger = logging.getLogger(__name__)
+_FINDING_REVIEW_WORKERS = 2
 
 
 def _local_source(pr: PRInfo, ref: dict) -> str:
@@ -598,12 +599,17 @@ async def _process_finding_delivery(store, app_auth, claim, *, grouped):
 
 
 async def supervise_finding_threads(store, app_auth):
-    while True:
-        try:
-            claim = await asyncio.to_thread(store.claim_finding_review, lease_seconds=300)
-            if claim is not None:
-                await process_finding_review(store, app_auth, claim)
-                continue
-        except Exception as exc:
-            logger.warning("Finding review delivery will resume (%s)", type(exc).__name__)
-        await asyncio.sleep(3)
+    async def consume():
+        while True:
+            try:
+                claim = await asyncio.to_thread(store.claim_finding_review, lease_seconds=300)
+                if claim is not None:
+                    await process_finding_review(store, app_auth, claim)
+                    continue
+            except Exception as exc:
+                logger.warning("Finding review delivery will resume (%s)", type(exc).__name__)
+            await asyncio.sleep(3)
+
+    async with asyncio.TaskGroup() as workers:
+        for _ in range(_FINDING_REVIEW_WORKERS):
+            workers.create_task(consume())

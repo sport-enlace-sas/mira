@@ -88,14 +88,16 @@ def admission(
     return manifest, context, {key: {"title": key, "path": "worker.py"} for key in candidates}
 
 
-def completed_job(store, group, *, job, head, base="b", version=0, legacy=False, candidates=("a",)):
+def completed_job(
+    store, group, *, job, head, base="b", version=0, legacy=False, candidates=("a",), number=15
+):
     store.execute(
         "INSERT INTO mira_review_jobs(id,platform,owner,repo,pr_number,head_sha,base_sha,status,"
-        "historical,error,version_time) VALUES(?,'github','acme','jobs',15,?,?,'completed',0,'',?)",
-        (job, head * 40, "" if legacy else base * 40, version),
+        "historical,error,version_time) VALUES(?,'github','acme','jobs',?,?,?,'completed',0,'',?)",
+        (job, number, head * 40, "" if legacy else base * 40, version),
     )
     store.enqueue_finding_verifications(
-        *admission(group, job=job, head=head, base=base, candidates=candidates)
+        *admission(group, job=job, head=head, base=base, candidates=candidates, number=number)
     )
 
 
@@ -699,3 +701,33 @@ def test_current_verifier_lane_prioritizes_blockers_without_claiming_old_or_deta
     store.execute("UPDATE mira_review_jobs SET historical=1 WHERE id=13")
     assert not store.finding_group_is_current("live")
     assert store.claim_finding_verification() is not None
+
+
+def test_new_pr_verifier_lane_admits_one_candidate_while_other_lanes_are_busy(stores):
+    store = stores[0]
+    completed_job(store, "busy", job=18, head="a", candidates=tuple("abcdef"))
+    store.attach_finding_delivery("busy", comment_id=91)
+    assert all(
+        store.claim_finding_verification(lane="current")["manifest_id"] == "busy" for _ in range(4)
+    )
+    assert store.claim_finding_verification(lane="new_current") is None
+    store.enqueue_finding_verifications(
+        *admission("replacement", job=18, head="a", candidates=("new",))
+    )
+    store.attach_finding_delivery("replacement", comment_id=93)
+    store.execute(
+        "UPDATE ai_finding_groups SET superseded_by='replacement' WHERE manifest_id='busy'"
+    )
+    # The old verifiers still own active leases for the exact pair.
+    assert store.claim_finding_verification(lane="new_current") is None
+
+    completed_job(store, "arrived", job=19, head="c", number=16, candidates=("x", "y"))
+    store.attach_finding_delivery("arrived", comment_id=92)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = list(
+            pool.map(
+                lambda handle: handle.claim_finding_verification(lane="new_current"), stores[:2]
+            )
+        )
+    assert [claim["manifest_id"] for claim in first if claim] == ["arrived"]
+    assert store.claim_finding_verification(lane="new_current") is None
