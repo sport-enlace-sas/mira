@@ -4371,8 +4371,9 @@ def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
     return run
 
 
+@pytest.mark.parametrize("historical", [False, True], ids=["current", "archived"])
 async def test_v4_resumes_saved_batches_after_a_prolonged_capacity_wait(
-    v4_review_job, mock_llm, mock_provider, monkeypatch
+    v4_review_job, mock_llm, mock_provider, monkeypatch, historical
 ):
     import time
 
@@ -4382,6 +4383,7 @@ async def test_v4_resumes_saved_batches_after_a_prolonged_capacity_wait(
     from mira.exceptions import CoverageStage
 
     db = api._app_db
+    v4_review_job.config.review.walkthrough = True
     pr = mock_provider.get_pr_info.return_value
     assert db.enqueue_review_job(
         owner=pr.owner,
@@ -4427,12 +4429,13 @@ async def test_v4_resumes_saved_batches_after_a_prolonged_capacity_wait(
     security_waits = False
     resumed = db.claim_next_review_job(available_stages=CoverageStage.SECURITY)
     manifest, _ = await v4_review_job(
-        "a", job.id, attempt=resumed.attempts, resume_after_capacity=True
+        "a", job.id, attempt=resumed.attempts, resume_after_capacity=True, private=historical
     )
     assert manifest["complete"]
     assert all(group["reused"] for group in manifest["groups"])
     assert len(context_windows) == 3 and len(set(context_windows)) == 1
-    assert mock_provider.start_check_run.await_count == 2
+    assert mock_provider.start_check_run.await_count == (1 if historical else 2)
+    assert v4_review_job.last_result.needs_publication_on_return is historical
     assert mock_llm.review.await_count == 1
 
 

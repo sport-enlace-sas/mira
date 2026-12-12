@@ -1383,8 +1383,10 @@ class ReviewEngine:
             self._version_delivery_guarded
             and result.coverage_manifest
             and self._check_run_id is None
-            and self._published_walkthrough_id is None
-            and not self._has_public_review
+            and (
+                self.resume_after_capacity
+                or (self._published_walkthrough_id is None and not self._has_public_review)
+            )
         )
         return result
 
