@@ -200,6 +200,7 @@ async def run_pr_review(
     admitted_strategy: str | None = None,
     audit_generation: int = 0,
     restore_private_report: bool = False,
+    resume_after_capacity: bool = False,
 ) -> bool | Literal["completed_privately"]:
     """Platform-neutral review core: review a PR/MR and post the result.
 
@@ -265,6 +266,7 @@ async def run_pr_review(
     engine.trial_arm = strategy
     engine.audit_generation = audit_generation
     engine.restore_private_report = restore_private_report
+    engine.resume_after_capacity = resume_after_capacity
     engine.review_job_id = job_id if private_delivery_guard else 0
 
     from mira.dashboard.api import _app_db

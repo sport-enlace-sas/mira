@@ -319,6 +319,11 @@ async def _run_cancellable_review(
             trace=trace,
             snapshot_guard=snapshot_guard,
             force_full_review=getattr(job, "force_full_review", False),
+            **(
+                {"resume_after_capacity": True}
+                if getattr(job, "blocked_coverage_stages", 0)
+                else {}
+            ),
             # The queue resets attempts to zero on review-rest for both arms.
             # Only an explicit fresh audit bypasses an immutable batch result.
             resume_checkpoints=getattr(job, "attempts", 1) > 1

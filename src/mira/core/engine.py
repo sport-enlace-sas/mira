@@ -783,6 +783,8 @@ class ReviewEngine:
         self._defer_narrative = False
         self.trial_arm = ""
         self.restore_private_report = False
+        self.resume_after_capacity = False
+        self._check_run_id: int | None = None
         self.review_job_id = 0
         self.audit_generation = 0
         self._prior_threads: list[BotThreadRecord] = []
@@ -1319,9 +1321,11 @@ class ReviewEngine:
 
         import asyncio
 
-        run_id = await self._start_check(pr_info)
+        self._check_run_id = (
+            None if self.resume_after_capacity else await self._start_check(pr_info)
+        )
         try:
-            result = await self._review_pr(pr_info, run_id=run_id)
+            result = await self._review_pr(pr_info, run_id=self._check_run_id)
             if (
                 self._version_delivery_guarded
                 and self.config.review.exact_push_history
@@ -1338,8 +1342,8 @@ class ReviewEngine:
                     marker,
                     "This commit moved to the historical queue. Mira will resume from its saved batches.",
                 )
-            if run_id is not None:
-                await self._finish_check(pr_info, run_id, "historical_handoff", None)
+            if self._check_run_id is not None:
+                await self._finish_check(pr_info, self._check_run_id, "historical_handoff", None)
             raise
         except (asyncio.CancelledError, ReviewSnapshotChanged):
             if self.trace and self._progress_comment:
@@ -1354,12 +1358,12 @@ class ReviewEngine:
                     cancelled=True,
                 )
             if not self._technical_check_recorded:
-                await self._finish_check(pr_info, run_id, "cancelled", None)
-            elif self.trace and run_id is not None:
+                await self._finish_check(pr_info, self._check_run_id, "cancelled", None)
+            elif self.trace and self._check_run_id is not None:
                 await asyncio.to_thread(
                     self.trace.writer.store.remember_finding_check_cancellation,
                     f"{pr_info.owner}/{pr_info.repo}",
-                    run_id,
+                    self._check_run_id,
                 )
             raise
         except Exception as exc:
@@ -1370,15 +1374,15 @@ class ReviewEngine:
                     pr_info, comment_id, marker, self._format_failure_notice(exc)
                 )
             if not self._technical_check_recorded:
-                await self._finish_check(pr_info, run_id, "failure", None)
+                await self._finish_check(pr_info, self._check_run_id, "failure", None)
             raise
         if not self._technical_check_recorded:
             status = self._check_status_key(pr_info, result) if self._can_publish() else "cancelled"
-            await self._finish_check(pr_info, run_id, status, result)
+            await self._finish_check(pr_info, self._check_run_id, status, result)
         result.needs_publication_on_return |= bool(
             self._version_delivery_guarded
             and result.coverage_manifest
-            and run_id is None
+            and self._check_run_id is None
             and self._published_walkthrough_id is None
             and not self._has_public_review
         )
@@ -1938,6 +1942,12 @@ class ReviewEngine:
 
         technical_verdict = None
         public_result = result
+        if self.resume_after_capacity and not (
+            result.failed_chunks or result.security_failures or result.dependency_failures
+        ):
+            # Incompatible fallback routes can pass a capacity probe. Only
+            # open another GitHub check if the missing coverage actually ran.
+            self._check_run_id = run_id = await self._start_check(pr_info)
         if result.coverage_manifest and not self.dry_run:
             from mira.core.coverage_report import build_coverage_manifest, save_coverage_manifest
 
@@ -2899,7 +2909,7 @@ class ReviewEngine:
             )
             if not isinstance(context_window, int):
                 context_window = self.config.llm.max_context_tokens
-            if cache and self._handoff_requested is not None:
+            if cache and (self._version_delivery_guarded or self._handoff_requested is not None):
                 plan_key = cache.key("plan", [], continuation=True)
                 saved = cache.previous.get(plan_key, {}) if cache.resuming_handoff else {}
                 if type(saved.get("context_window")) is int:

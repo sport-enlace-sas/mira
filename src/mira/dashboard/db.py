@@ -541,6 +541,7 @@ class ReviewJob:
     review_strategy: str = ""
     audit_generation: int = 0
     capacity_deferrals: int = 0
+    blocked_coverage_stages: int = 0
 
     @property
     def chargeable_attempts(self) -> int:
@@ -2014,7 +2015,7 @@ class AppDatabase:
         fields = (
             "platform,owner,repo,pr_number,head_sha,pr_url,pr_title,installation_id,is_private,"
             "attempts,force_full_review,snapshot_data,historical,base_sha,publish_on_return,review_strategy,"
-            "audit_generation,capacity_deferrals"
+            "audit_generation,capacity_deferrals,blocked_coverage_stages"
         )
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
