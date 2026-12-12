@@ -541,12 +541,19 @@ async def supervise_finding_publication(store, app_auth) -> None:
         )
         await publish_finding_verification(store, detail, provider, expected_app)
 
+    expected_app = ""
     while True:
         try:
             await asyncio.to_thread(store.recover_finding_delivery_targets, limit=10)
             for check in await asyncio.to_thread(store.abandoned_finding_checks):
                 await _close_abandoned_finding_check(store, app_auth, check)
-            expected_app = await app_auth.get_bot_identity() or await app_auth.get_app_slug() or ""
+            if not expected_app:
+                expected_app = (
+                    await app_auth.get_bot_identity() or await app_auth.get_app_slug() or ""
+                )
+                if not expected_app:
+                    await asyncio.sleep(10)
+                    continue
             pending = await asyncio.to_thread(
                 store.pending_finding_publications, limit=_PUBLICATION_BATCH_SIZE
             )

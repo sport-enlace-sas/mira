@@ -2,7 +2,7 @@
 
 from dataclasses import asdict, replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -107,6 +107,26 @@ async def test_finding_publication_overlaps_independent_checks_with_a_bounded_ba
     finally:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
+
+
+async def test_publication_waits_for_bot_identity_without_claiming_a_destination(monkeypatch):
+    import asyncio
+
+    from mira.core import finding_delivery
+
+    async def stop(_delay):
+        raise asyncio.CancelledError
+
+    store = Mock()
+    store.abandoned_finding_checks.return_value = []
+    store.pending_finding_publications.return_value = []
+    auth = SimpleNamespace(
+        get_bot_identity=AsyncMock(return_value=None), get_app_slug=AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(finding_delivery.asyncio, "sleep", stop)
+    with pytest.raises(asyncio.CancelledError):
+        await finding_delivery.supervise_finding_publication(store, auth)
+    store.pending_finding_publications.assert_not_called()
 
 
 def sample(statuses, *, new_format=False):
