@@ -65,6 +65,11 @@ def _is_duplicate(
         body_sim = _jaccard_similarity(a.body, b.body)
         return title_sim >= 0.8 and body_sim >= 0.5
 
+    from mira.core.promotion import opposing
+
+    # Preserve both sides for the code verifier and the human decision.
+    if opposing(a.title, a.body, b.title) or opposing(b.title, b.body, a.title):
+        return False
     overlap = _lines_overlap(a, b)
 
     # Exact same line + same category — almost certainly the same finding.

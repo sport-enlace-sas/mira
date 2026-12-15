@@ -34,6 +34,7 @@ class PullTarget:
     author: str
     description: str
     labels: frozenset[str]
+    head_ref: str = ""
 
     @property
     def url(self) -> str:
@@ -84,4 +85,5 @@ async def resolve_pull(
         author=(data.get("user") or {}).get("login", ""),
         description=data.get("body") or "",
         labels=frozenset(label["name"] for label in data.get("labels", [])),
+        head_ref=head.get("ref") or "",
     )

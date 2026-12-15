@@ -6,7 +6,9 @@ import asyncio
 import json
 import re
 import time
+from collections.abc import Callable
 from dataclasses import asdict
+from typing import Any
 from uuid import UUID
 
 from fastapi import HTTPException, Request
@@ -31,6 +33,11 @@ from mira.test_runner import TestRunner, TestRunnerError
 class ReviewRequest(BaseModel):
     url: str = Field(max_length=1000)
     reaudit: bool = False
+
+
+class ReleaseConfirmation(BaseModel, extra="forbid"):
+    base_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
+    head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
 
 
 class TestRequest(BaseModel):
@@ -71,6 +78,127 @@ async def queue_manual_review(body: ReviewRequest, request: Request) -> dict:
     return result
 
 
+@router.post("/api/review-coverage/{report_id}/pin-release", status_code=202)
+async def pin_release(report_id: str, body: ReleaseConfirmation, request: Request) -> dict:
+    """Replace a promotion anchor only with the exact, still-live reviewed pair."""
+    from mira.ai.api import get_store
+
+    dashboard._require_admin(request)
+    received_at = time.time()
+    store = get_store(dashboard._app_db)
+    report = store.review_coverage(report_id)
+    if not report:
+        raise HTTPException(404, "Review coverage not found")
+    promotion = report.get("promotion_review") or {}
+    pair = body.base_sha, body.head_sha
+    anchor = promotion.get("anchor_base_sha"), promotion.get("anchor_head_sha")
+    if (
+        report.get("id") != report_id
+        or report.get("platform") != "github"
+        or report.get("validation")
+        or not report.get("job_id")
+        or not report.get("inventory_complete")
+        or promotion.get("scope_changed") is not True
+        or promotion.get("anchor_unverified")
+        or type(report.get("audit_generation")) is not int
+        or not all(anchor)
+        or pair != (report.get("base_sha"), report.get("head_sha"))
+        or pair != (promotion.get("current_base_sha"), promotion.get("current_head_sha"))
+        or pair == anchor
+    ):
+        raise HTTPException(
+            409, "Open the latest complete release inventory to confirm this change."
+        )
+    repo, number = report["repository"], report["pr_number"]
+    target = await _resolve(f"https://github.com/{repo}/pull/{number}")
+    job = dashboard._app_db.get_review_job_request(report["job_id"])
+    if (
+        not job
+        or job.historical
+        or job.platform != "github"
+        or (job.owner, job.repo, job.pr_number) != (target.owner, target.repo, target.number)
+        or repo.lower() != f"{target.owner}/{target.repo}".lower()
+        or number != target.number
+        or not target.installation
+        or job.installation_id != target.installation
+        or promotion.get("installation_id") != target.installation
+        or (job.base_sha, job.head_sha) != pair
+        or (target.base, target.head) != pair
+        or target.draft
+        or target.closed
+        or target.head_ref != promotion.get("head_branch")
+        or target.base_ref != promotion.get("base_branch")
+    ):
+        raise HTTPException(409, "This release is no longer current. Check the latest review.")
+
+    key = f"promotion-pin:{target.installation}:{repo.lower()}:{number}"
+
+    def persist_pin(cur: Any) -> None:
+        # A conflicting pin rolls back admission, including the new audit generation.
+        # Manual admission advances the generation exactly once. An older manifest
+        # for the same pair cannot replace the result of an intervening audit.
+        cur.execute(
+            store.sql(
+                "SELECT data FROM ai_state WHERE id=? AND EXISTS ("
+                "SELECT 1 FROM mira_review_jobs WHERE id=? AND audit_generation=?)"
+            ),
+            (key, job.id, report["audit_generation"] + 1),
+        )
+        row = cur.fetchone()
+        prior = json.loads(row[0]) if row else {}
+        if not row or (prior.get("base_sha"), prior.get("head_sha")) != anchor:
+            raise HTTPException(409, "The pinned release changed. Open the latest review.")
+        cur.execute(
+            store.sql(
+                "SELECT 1 FROM ai_finding_groups g WHERE g.job_id=? AND g.repository=? AND g.pr_number=? "
+                "AND g.base_sha=? AND g.head_sha=? AND g.superseded_by='' AND (g.finished_count<g.candidate_count "
+                "OR g.publishing_generation>0 OR g.published_generation<g.generation OR g.attached=0 "
+                "OR EXISTS(SELECT 1 FROM ai_finding_threads t WHERE t.manifest_id=g.manifest_id AND t.status IN ('queued','running')) "
+                "OR EXISTS(SELECT 1 FROM ai_finding_deferred_checks d WHERE d.manifest_id=g.manifest_id AND d.settled=0)) LIMIT 1"
+            ),
+            (job.id, repo, number, *pair),
+        )
+        if cur.fetchone():
+            raise HTTPException(
+                409, "Wait for verification and publication to finish before pinning."
+            )
+        # A previously public pair can return after a revert. A new pin invalidates
+        # its earlier approval. Do not run it again until GitHub observes that pair.
+        cur.execute(
+            store.sql(
+                "UPDATE mira_review_jobs SET deferred_full_reaudit=1,publish_on_return=1 "
+                "WHERE platform='github' AND owner=? AND repo=? AND pr_number=? AND installation_id=? "
+                "AND historical=1 AND snapshot_data<>'' AND status='completed' AND id<>?"
+            ),
+            (job.owner, job.repo, number, job.installation_id, job.id),
+        )
+        event = {
+            "actor_id": request.state.user.id,
+            "pinned_at": time.time(),
+            "report_id": report_id,
+            "pin_key": key,
+            "previous_base_sha": anchor[0],
+            "previous_head_sha": anchor[1],
+            "base_sha": target.base,
+            "head_sha": target.head,
+        }
+        pin = {**event, "paths": sorted(entry["path"] for entry in report["files"])}
+        cur.execute(
+            store.sql("UPDATE ai_state SET data=? WHERE id=? AND data=?"),
+            (json.dumps(pin), key, row[0]),
+        )
+        if not cur.rowcount:
+            raise HTTPException(409, "The pinned release changed. Open the latest review.")
+        cur.execute(
+            store.sql("INSERT INTO ai_state(id,data) VALUES(?,?) ON CONFLICT(id) DO NOTHING"),
+            (f"promotion-pin-event:{report_id}", json.dumps(event)),
+        )
+        if not cur.rowcount:
+            raise HTTPException(409, "This release was already pinned from this review.")
+
+    return enqueue_resolved_review(target, received_at, reaudit=True, on_admitted=persist_pin)
+
+
 def enqueue_resolved_review(
     target: PullTarget,
     received_at: float,
@@ -78,6 +206,7 @@ def enqueue_resolved_review(
     reaudit: bool,
     resume: bool = False,
     allow_paused: bool = False,
+    on_admitted: Callable[[Any], None] | None = None,
 ) -> dict:
     config = load_config()
     freeze = config.review.retains_review_versions()
@@ -108,12 +237,14 @@ def enqueue_resolved_review(
         if assignment:
             freeze = config.review.retains_review_versions(assignment.arm)
             snapshot.update(trial_assignment=assignment, trial_base=target.base)
+    if on_admitted is not None and not freeze:
+        raise HTTPException(409, "Release pinning requires exact review snapshots.")
     if freeze:
         info = PRInfo(
             target.title,
             target.description,
             target.base_ref,
-            target.head,
+            target.head_ref or target.head,
             target.url,
             number=target.number,
             owner=target.owner,
@@ -140,6 +271,7 @@ def enqueue_resolved_review(
         authoritative=True,
         manual_since=received_at,
         reaudit=reaudit,
+        **({"on_admitted": on_admitted} if on_admitted else {}),
         **({"resume": True} if resume else {}),
         **snapshot,
     )

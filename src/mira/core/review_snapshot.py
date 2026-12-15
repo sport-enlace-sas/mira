@@ -40,6 +40,9 @@ class ReviewSnapshot:
     merge_base: str
     policy_source: str = "repository"
     route_files: tuple[str, ...] | None = None
+    merge_heads: tuple[str, ...] = ()
+    equal_head: str = ""
+    lineage_unavailable: bool = False
 
     @property
     def policy_digest(self) -> str:
@@ -111,6 +114,46 @@ def parse_name_status(data: bytes) -> tuple[ChangedPath, ...]:
     return tuple(paths)
 
 
+async def merge_sources(git, base: str, head: str) -> tuple[tuple[str, ...], str]:
+    """Only a merged branch tip is a source. Never trust the PR body or a commit title."""
+    history = await git("log", "--first-parent", "--merges", "--format=%P", f"{base}..{head}")
+    sources = tuple(
+        dict.fromkeys(
+            parent
+            for row in history.decode("ascii").splitlines()
+            for parent in row.split()[1:]
+            if _FULL_SHA.fullmatch(parent)
+        )
+    )
+    if not sources:
+        return (), ""
+    for offset in range(0, len(sources), 128):
+        candidates = sources[offset : offset + 128]
+        trees = (
+            await git("rev-parse", head + "^{tree}", *(sha + "^{tree}" for sha in candidates))
+        ).splitlines()
+        if len(trees) != len(candidates) + 1:
+            raise ValueError("Missing parent tree")
+        for sha, tree in zip(candidates, trees[1:], strict=True):
+            if tree == trees[0]:
+                return sources, sha
+    return sources, ""
+
+
+async def release_sources(git, pr: PRInfo, base: str) -> tuple[tuple[str, ...], str, bool]:
+    from mira.core.promotion import is_release
+
+    if not is_release(pr):
+        return (), "", False
+    try:
+        async with asyncio.timeout(20):
+            heads, identical = await merge_sources(git, base, pr.head_sha)
+            return heads, identical, False
+    except (TimeoutError, ValueError, OSError):
+        # Extra history must never interrupt coverage of the actual patch.
+        return (), "", True
+
+
 async def fetch_review_snapshot(
     pr: PRInfo,
     token: str | Callable[[], Awaitable[str]],
@@ -133,7 +176,10 @@ async def fetch_review_snapshot(
             pr, await token() if callable(token) else token, fallback_exclusions, None
         )
     # The directory name is entirely server-derived; the READY metadata is published last.
+    from mira.core.promotion import is_release
+
     identity = [
+        *(["lineage-v1"] if is_release(pr) else []),
         pr.owner.casefold(),
         pr.repo.casefold(),
         pr.base_sha,
@@ -150,8 +196,8 @@ async def fetch_review_snapshot(
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     async with archive_lock(cache / "capture.lock"):
         manifest = cache / "inventory.json"
-        if manifest.is_file():
-            data = json.loads(manifest.read_text())
+        data = json.loads(manifest.read_text()) if manifest.is_file() else None
+        if data is not None and not data.get("lineage_unavailable"):
             return ReviewSnapshot(
                 ArchivedPatch(cache / "patch.gz", data["size"]),
                 tuple(ChangedPath(**path) for path in data["paths"]),
@@ -159,6 +205,9 @@ async def fetch_review_snapshot(
                 data["merge_base"],
                 data["policy_source"],
                 tuple(data["route_files"]) if "route_files" in data else None,
+                tuple(data.get("merge_heads", ())),
+                data.get("equal_head", ""),
+                bool(data.get("lineage_unavailable")),
             )
         return await _fetch(
             pr, await token() if callable(token) else token, fallback_exclusions, cache
@@ -267,6 +316,7 @@ async def _fetch(
             policy_source = "deployment"
         base = merge_base.decode("ascii").strip()
         diff_args = ("diff", "--no-ext-diff", "--no-textconv", "--find-renames", base, pr.head_sha)
+        merge_heads, equal_head, missing_history = await release_sources(git, pr, base)
         inventory = parse_name_status(await git(*diff_args, "--name-status", "-z"))
         classification = ReviewSnapshot("", inventory, exclusions, base)
         route_files = ()
@@ -301,6 +351,9 @@ async def _fetch(
                 "merge_base": base,
                 "policy_source": policy_source,
                 "route_files": route_files,
+                "merge_heads": merge_heads,
+                "equal_head": equal_head,
+                "lineage_unavailable": missing_history,
                 "size": size,
             }
             temp = cache / "inventory.tmp"
@@ -313,6 +366,9 @@ async def _fetch(
                 base,
                 policy_source,
                 route_files,
+                merge_heads,
+                equal_head,
+                missing_history,
             )
         patch = await git(*args)
         return ReviewSnapshot(
@@ -322,4 +378,7 @@ async def _fetch(
             base,
             policy_source,
             route_files,
+            merge_heads,
+            equal_head,
+            missing_history,
         )

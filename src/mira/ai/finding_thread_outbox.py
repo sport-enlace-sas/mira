@@ -34,6 +34,12 @@ CREATE TABLE IF NOT EXISTS ai_finding_review_members (
 );
 """
 
+# Only new, explicitly grouped audits wait. Existing in-flight receipts keep
+# their original publication semantics, including resuming a lost response.
+_BATCH_READY = (
+    "(g.finished_count=g.candidate_count OR NOT EXISTS "
+    "(SELECT 1 FROM ai_finding_batches batch WHERE batch.manifest_id=g.manifest_id)) AND "
+)
 _THREAD_READY = (
     "c.status IN ('confirmed','inconclusive') AND "
     "((t.status='queued' AND t.available_at<=?) OR (t.status='running' AND t.lease_until<=?))"
@@ -159,6 +165,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
                     "FROM ai_finding_groups g JOIN ai_finding_threads t ON t.manifest_id=g.manifest_id "
                     "JOIN ai_finding_candidates c ON c.manifest_id=t.manifest_id AND c.candidate_key=t.candidate_key "
                     "WHERE g.attached=1 AND "
+                    + _BATCH_READY
                     + _NOT_CANCELLED
                     + " AND NOT EXISTS (SELECT 1 FROM ai_finding_review_members b WHERE "
                     "b.manifest_id=t.manifest_id AND b.candidate_key=t.candidate_key) AND "
@@ -237,6 +244,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
                     "JOIN ai_finding_candidates c ON c.manifest_id=t.manifest_id AND c.candidate_key=t.candidate_key "
                     + _REVIEW_MEMBERS
                     + "WHERE g.attached=1 AND g.superseded_by='' AND "
+                    + _BATCH_READY
                     + _NOT_CANCELLED
                     + " AND "
                     + _THREAD_READY

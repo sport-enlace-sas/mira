@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS ai_finding_groups (
  publication_due DOUBLE PRECISION NOT NULL DEFAULT 0, last_published_at DOUBLE PRECISION NOT NULL DEFAULT 0,
  publication_error TEXT NOT NULL DEFAULT '', superseded_by TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS ai_finding_batches (
+ manifest_id TEXT PRIMARY KEY REFERENCES ai_finding_groups(manifest_id) ON DELETE CASCADE
+);
 CREATE UNIQUE INDEX IF NOT EXISTS ai_finding_comment_owner ON ai_finding_groups(repository,comment_id) WHERE attached=1;
 CREATE UNIQUE INDEX IF NOT EXISTS ai_finding_check_owner ON ai_finding_groups(repository,check_run_id) WHERE attached=1;
 CREATE INDEX IF NOT EXISTS ai_finding_group_publications ON ai_finding_groups(attached,publication_due,publication_lease_until);
@@ -205,6 +208,11 @@ class FindingVerificationQueue:
                         (*initial, manifest_id),
                     )
                 return  # Keep the original inventory, evidence and completed decisions on replay.
+            if context.get("delivery_mode") == "consolidated":
+                cur.execute(
+                    self.sql("INSERT INTO ai_finding_batches(manifest_id) VALUES(?)"),
+                    (manifest_id,),
+                )
             # A newly admitted PR joins the rotation behind PRs already waiting for a turn.
             cur.execute(
                 self.sql(
