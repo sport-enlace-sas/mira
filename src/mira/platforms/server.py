@@ -18,7 +18,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
@@ -162,6 +162,28 @@ def _current_only(policy: ReviewConfig, worker: int | None) -> bool:
     return policy.queue_workers == 4 and worker in (1, 2, 3)
 
 
+def _recover_manual_branch(captured: PRInfo, live: PRInfo) -> PRInfo:
+    """Legacy manual admissions stored the head commit in the branch field."""
+    if (
+        captured.platform == live.platform == "github"
+        and not captured.from_fork
+        and not live.from_fork
+        and captured.head_sha
+        and captured.head_branch == captured.head_sha
+        and (
+            captured.owner,
+            captured.repo,
+            captured.number,
+            captured.base_branch,
+            captured.base_sha,
+            captured.head_sha,
+        )
+        == (live.owner, live.repo, live.number, live.base_branch, live.base_sha, live.head_sha)
+    ):
+        return replace(captured, head_branch=live.head_branch)
+    return captured
+
+
 async def _run_cancellable_review(
     db: Any,
     job: Any,
@@ -286,6 +308,8 @@ async def _run_cancellable_review(
     if captured:
         if info is not None:
             reconcile_version(info, checked_at)
+            if publication_verified and job.installation_id:
+                captured = _recover_manual_branch(captured, info)
         elif job.publish_on_return:
             # The manifest is already durable. Wait for live GitHub before
             # attempting its publication or repeating any inference.

@@ -135,3 +135,28 @@ def test_changed_candidate_or_unresolved_identical_source_never_approves(reason)
         walkthrough_confidence=None,
     )
     assert not result.approval_allowed and reason in result.approval_reasons
+
+
+def test_both_patches_held_when_only_a_body_reverses_the_other_title():
+    from mira.core.promotion import Promotion, relate_findings
+
+    a = comment("Honor explicit block display on inline elements")
+    b = comment("An inline display style can create a false boundary in the link check")
+    b.body = "Do not honor display:block on inline elements when joining text."
+    records = queue_records(
+        [replace(i, suggestion="change()", existing_code="keep()") for i in (a, b)]
+    )
+    info = Promotion({"conflicts": []})
+    relate_findings(info, PR, records, [])
+    assert len(info.summary["conflicts"]) == 2
+    assert all("suggestion" not in i and "conflict" in i for i in records.values())
+
+
+def test_inconclusive_conflict_exposes_the_code_decision():
+    from mira.core.finding_delivery import project_finding_verification
+    from tests.test_finding_delivery import sample
+
+    report, detail, _ = sample(["inconclusive"])
+    detail["items"][0]["verdict"]["code_verdict"] = "confirmed"
+    projected, _ = project_finding_verification(report, detail)
+    assert projected["finding_verification"]["verdicts"][0]["code_verdict"] == "confirmed"

@@ -126,6 +126,17 @@ def _records(store, pr, snapshot, installation_id, paths):
             (key, json.dumps(first)),
         )
         anchor = store.state(key)
+    if anchor.get("paths") is None and (pr.base_sha, pr.head_sha) == (
+        anchor["base_sha"],
+        anchor["head_sha"],
+    ):
+        # The first job may have been queued when a later one observed its pair.
+        completed = {**anchor, "paths": sorted(paths)}
+        store.execute(
+            "UPDATE ai_state SET data=? WHERE id=? AND data=?",
+            (json.dumps(completed), key, json.dumps(anchor)),
+        )
+        anchor = store.state(key)
     sources = {}
     parents = snapshot.merge_heads
     for offset in range(0, len(parents), 200):
@@ -193,7 +204,13 @@ async def prepare_promotion(
         )
     except Exception as exc:
         logger.warning("Promotion inventory unavailable (%s)", type(exc).__name__)
-        summary["history_unavailable"] = True
+        summary.update(
+            history_unavailable=True,
+            anchor_unverified=True,
+            anchor_inventory_available=False,
+            anchor_base_sha="",
+            anchor_head_sha="",
+        )
         return result
 
     async def read(source):
@@ -343,7 +360,10 @@ def relate_findings(
             near = line and item["line"] and abs(line - item["line"]) <= 15
             if not near and not (same and not peer):
                 continue
-            if near and opposing(title, item["body"], previous):
+            if near and (
+                opposing(title, item["body"], previous)
+                or (peer is not None and opposing(previous, records[peer]["body"], title))
+            ):
                 conflict = {
                     "path": item["path"],
                     "line": item["line"],

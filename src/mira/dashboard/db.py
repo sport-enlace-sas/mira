@@ -1873,6 +1873,8 @@ class AppDatabase:
                 "updated_at=excluded.updated_at WHERE "
                 "(? AND mira_review_jobs.status IN ('cancelled','cancelling') "
                 "AND mira_review_jobs.error IN ('pr_draft','pr_closed') AND excluded.historical=0) "
+                "OR (mira_review_jobs.deferred_full_reaudit=1 AND mira_review_jobs.publish_on_return=1 "
+                "AND mira_review_jobs.historical=1 AND mira_review_jobs.status='completed' AND excluded.historical=0) "
                 "OR (? AND mira_review_jobs.status='superseded' AND excluded.historical=0) "
                 "OR (? AND mira_review_jobs.status IN ('completed','failed','cancelled')) "
                 "OR (? AND (mira_review_jobs.status IN ('completed','failed') OR "

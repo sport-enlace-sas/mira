@@ -99,6 +99,8 @@ async def pin_release(report_id: str, body: ReleaseConfirmation, request: Reques
         or not report.get("job_id")
         or not report.get("inventory_complete")
         or promotion.get("scope_changed") is not True
+        or promotion.get("anchor_unverified")
+        or type(report.get("audit_generation")) is not int
         or not all(anchor)
         or pair != (report.get("base_sha"), report.get("head_sha"))
         or pair != (promotion.get("current_base_sha"), promotion.get("current_head_sha"))
@@ -140,12 +142,36 @@ async def pin_release(report_id: str, body: ReleaseConfirmation, request: Reques
                 "SELECT data FROM ai_state WHERE id=? AND EXISTS ("
                 "SELECT 1 FROM mira_review_jobs WHERE id=? AND audit_generation=?)"
             ),
-            (key, job.id, report.get("audit_generation", job.audit_generation) + 1),
+            (key, job.id, report["audit_generation"] + 1),
         )
         row = cur.fetchone()
         prior = json.loads(row[0]) if row else {}
         if not row or (prior.get("base_sha"), prior.get("head_sha")) != anchor:
             raise HTTPException(409, "The pinned release changed. Open the latest review.")
+        cur.execute(
+            store.sql(
+                "SELECT 1 FROM ai_finding_groups g WHERE g.job_id=? AND g.repository=? AND g.pr_number=? "
+                "AND g.base_sha=? AND g.head_sha=? AND g.superseded_by='' AND (g.finished_count<g.candidate_count "
+                "OR g.publishing_generation>0 OR g.published_generation<g.generation OR g.attached=0 "
+                "OR EXISTS(SELECT 1 FROM ai_finding_threads t WHERE t.manifest_id=g.manifest_id AND t.status IN ('queued','running')) "
+                "OR EXISTS(SELECT 1 FROM ai_finding_deferred_checks d WHERE d.manifest_id=g.manifest_id AND d.settled=0)) LIMIT 1"
+            ),
+            (job.id, repo, number, *pair),
+        )
+        if cur.fetchone():
+            raise HTTPException(
+                409, "Wait for verification and publication to finish before pinning."
+            )
+        # A previously public pair can return after a revert. A new pin invalidates
+        # its earlier approval. Do not run it again until GitHub observes that pair.
+        cur.execute(
+            store.sql(
+                "UPDATE mira_review_jobs SET deferred_full_reaudit=1,publish_on_return=1 "
+                "WHERE platform='github' AND owner=? AND repo=? AND pr_number=? AND installation_id=? "
+                "AND historical=1 AND snapshot_data<>'' AND status='completed' AND id<>?"
+            ),
+            (job.owner, job.repo, number, job.installation_id, job.id),
+        )
         event = {
             "actor_id": request.state.user.id,
             "pinned_at": time.time(),

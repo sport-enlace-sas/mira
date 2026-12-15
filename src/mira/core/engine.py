@@ -1997,6 +1997,7 @@ class ReviewEngine:
                 result.verification_pending = manifest["verification_pending"] = True
             records = {}
             if self._promotion:
+                manifest["audit_generation"] = self.audit_generation
                 manifest["promotion_review"] = {
                     **self._promotion.summary,
                     "history_digest": self._promotion.digest(),
@@ -2157,8 +2158,11 @@ class ReviewEngine:
 
         result.thread_decisions = thread_decisions
 
+        replacing_release = bool(
+            self._promotion and self.audit_generation > 0 and self._can_publish()
+        )
         if self._defer_narrative:
-            if result.verification_candidates and self.trace:
+            if (result.verification_candidates or replacing_release) and self.trace:
                 from mira.core.finding_delivery import audit_comment_lock
 
                 verification_store = self.trace.writer.store
@@ -2228,11 +2232,7 @@ class ReviewEngine:
             and not (result.failed_chunks or result.security_failures or result.dependency_failures)
         )
         replace_finding_report = bool(
-            (
-                result.verification_candidates
-                or recovered_coverage
-                or (self._promotion and self.audit_generation > 0 and self._can_publish())
-            )
+            (result.verification_candidates or recovered_coverage or replacing_release)
             and current_sha_already_recorded
             and placeholder_id
             and (self._can_publish() or self._historical_delivery_allowed())
@@ -2436,6 +2436,35 @@ class ReviewEngine:
                     comment_id=comment_id if isinstance(comment_id, int) else None,
                     check_run_id=run_id if check_allowed else None,
                 )
+                await delivery_locks.aclose()
+            elif (
+                replacing_release
+                and self.trace
+                and result.coverage_manifest
+                and self._can_publish()
+            ):
+                if replace_finding_report and self._published_walkthrough_id is None:
+                    raise RuntimeError("A clean promotion could not adopt the original comment")
+                if self._published_walkthrough_id is not None:
+                    # A clean replacement has no queue of its own to transfer
+                    # publication ownership. Keep all old receipts for audit.
+                    current = result.coverage_manifest
+                    await _asyncio.to_thread(
+                        self.trace.writer.store.execute,
+                        "UPDATE ai_finding_groups SET attached=0,superseded_by=?,publishing_generation=0,"
+                        "publication_lease_until=0 WHERE job_id=? AND repository=? AND pr_number=? "
+                        "AND base_sha=? AND head_sha=? AND superseded_by='' AND created_at<? "
+                        "AND finished_count=candidate_count",
+                        (
+                            current["id"],
+                            self.trace.job_id,
+                            current["repository"],
+                            pr_info.number,
+                            pr_info.base_sha,
+                            pr_info.head_sha,
+                            current["created_at"],
+                        ),
+                    )
                 await delivery_locks.aclose()
             self._progress_comment = None
             if self._published_walkthrough_id is not None and self.trace and self.trace.result:

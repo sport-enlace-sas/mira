@@ -179,7 +179,7 @@ async def fetch_review_snapshot(
     from mira.core.promotion import is_release
 
     identity = [
-        "lineage-v1" if is_release(pr) else "patch-v1",
+        *(["lineage-v1"] if is_release(pr) else []),
         pr.owner.casefold(),
         pr.repo.casefold(),
         pr.base_sha,
@@ -196,8 +196,8 @@ async def fetch_review_snapshot(
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     async with archive_lock(cache / "capture.lock"):
         manifest = cache / "inventory.json"
-        if manifest.is_file() and not json.loads(manifest.read_text()).get("lineage_unavailable"):
-            data = json.loads(manifest.read_text())
+        data = json.loads(manifest.read_text()) if manifest.is_file() else None
+        if data is not None and not data.get("lineage_unavailable"):
             return ReviewSnapshot(
                 ArchivedPatch(cache / "patch.gz", data["size"]),
                 tuple(ChangedPath(**path) for path in data["paths"]),

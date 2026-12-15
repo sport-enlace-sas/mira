@@ -1664,7 +1664,7 @@ def _approval_actions(verdict: TechnicalVerdict, manifest: dict) -> list[str]:
         task = f"provide evidence for {pending} item{'s' if pending != 1 else ''}"
         if possible and possible == overlapping and possible <= pending:
             task += f", including {possible} possible finding{'s' if possible != 1 else ''}"
-        human.append(task)
+        human.append(task + (" in the review conversations" if possible else ""))
     if possible > pending or possible > overlapping:
         human.append(f"review {possible} possible finding{'s' if possible != 1 else ''}")
     if conflicts := (manifest.get("promotion_review") or {}).get("conflicts"):
@@ -1703,7 +1703,19 @@ def _approval_actions(verdict: TechnicalVerdict, manifest: dict) -> list[str]:
 def _promotion_lines(manifest: dict) -> list[str]:
     promotion = manifest.get("promotion_review") or {}
     lines = []
-    if promotion.get("scope_changed"):
+    if promotion.get("anchor_unverified"):
+        lines.extend(
+            [
+                "",
+                "**Release comparison unavailable** · Verify the pinned base and head before approval.",
+            ]
+        )
+    elif promotion.get("scope_changed"):
+        path_summary = (
+            "Original inventory unavailable"
+            if promotion.get("anchor_inventory_available") is False
+            else f"Paths · {len(promotion.get('added_paths', []))} added · {len(promotion.get('removed_paths', []))} removed"
+        )
 
         def revision(key: str) -> str:
             return _code_span((promotion.get(key) or "unknown")[:12])
@@ -1713,7 +1725,7 @@ def _promotion_lines(manifest: dict) -> list[str]:
                 "",
                 f"**Promotion scope changed** · Base `{revision('anchor_base_sha')}` → `{revision('current_base_sha')}` "
                 f"· Head `{revision('anchor_head_sha')}` → `{revision('current_head_sha')}` "
-                f"· Paths · {len(promotion.get('added_paths', []))} added · {len(promotion.get('removed_paths', []))} removed",
+                f"· {path_summary}",
             ]
         )
     sources = promotion.get("sources") or []

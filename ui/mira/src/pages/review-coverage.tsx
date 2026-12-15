@@ -176,6 +176,8 @@ interface CoverageManifest {
     current_base_sha: string
     current_head_sha: string
     scope_changed: boolean
+    anchor_unverified?: boolean
+    anchor_inventory_available?: boolean
     added_paths: string[]
     removed_paths: string[]
   }
@@ -260,7 +262,10 @@ export function ReleaseScope({ manifest, admin }: { manifest: CoverageManifest; 
   const promotion = manifest.promotion_review
   if (!promotion?.head_branch || !promotion.base_branch) return null
   const { base_sha, head_sha } = manifest
-  const canPin = admin && promotion.scope_changed && manifest.platform === "github" &&
+  const queue = manifest.finding_queue
+  const pending = queue && (queue.counts.queued || queue.counts.running || queue.threads_pending ||
+    queue.published_generation < queue.generation)
+  const canPin = admin && !pending && !promotion.anchor_unverified && promotion.scope_changed && manifest.platform === "github" &&
     !!manifest.job_id && !manifest.validation && manifest.inventory_complete &&
     promotion.current_base_sha === base_sha && promotion.current_head_sha === head_sha
 
@@ -285,16 +290,20 @@ export function ReleaseScope({ manifest, admin }: { manifest: CoverageManifest; 
       <h2 id="release-scope" className="font-semibold">
         Release scope · {promotion.head_branch} → {promotion.base_branch}
       </h2>
-      <p>{promotion.scope_changed ? "The reviewed commits differ from the pinned release." : "The reviewed commits match the pinned release."}</p>
+      <p>{promotion.anchor_unverified ? "The pinned release could not be verified." : promotion.scope_changed ? "The reviewed commits differ from the pinned release." : "The reviewed commits match the pinned release."}</p>
       <dl className="grid gap-x-4 gap-y-1 sm:grid-cols-[auto_minmax(0,1fr)]">
+        {!promotion.anchor_unverified && <>
         <dt>Pinned base at review</dt><dd className="break-all font-mono">{promotion.anchor_base_sha}</dd>
         <dt>Pinned head at review</dt><dd className="break-all font-mono">{promotion.anchor_head_sha}</dd>
-        {promotion.scope_changed && <>
+        </>}
+        {(promotion.anchor_unverified || promotion.scope_changed) && <>
           <dt>Reviewed base</dt><dd className="break-all font-mono">{promotion.current_base_sha}</dd>
           <dt>Reviewed head</dt><dd className="break-all font-mono">{promotion.current_head_sha}</dd>
         </>}
       </dl>
-      {promotion.scope_changed && (
+      {promotion.scope_changed && promotion.anchor_inventory_available === false &&
+        <p>The original inventory is unavailable. Compare both commits before pinning.</p>}
+      {promotion.scope_changed && promotion.anchor_inventory_available !== false && (
         <details>
           <summary className="cursor-pointer">Paths added ({promotion.added_paths.length}) and removed ({promotion.removed_paths.length})</summary>
           <ul className="mt-2 space-y-1 break-all font-mono text-xs">
@@ -303,6 +312,8 @@ export function ReleaseScope({ manifest, admin }: { manifest: CoverageManifest; 
           </ul>
         </details>
       )}
+      {admin && promotion.scope_changed && !!pending &&
+        <p role="status">Wait for verification and publication to finish before pinning.</p>}
       {canPin && state !== "queued" && (
         <Button type="button" variant="outline" disabled={state === "saving"} onClick={() => void pin()}>
           {state === "saving" ? "Checking release…" : "Pin current release and re-audit"}

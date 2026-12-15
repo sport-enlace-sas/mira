@@ -101,6 +101,7 @@ def project_finding_verification(
             sources=decision.get("sources") or [],
         )
         for key in (
+            "code_verdict",
             "lookup_status",
             "evidence_policy",
             "basis",

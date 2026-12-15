@@ -217,3 +217,60 @@ def test_pin_reverts_admission_after_anchor_changed(release):
     assert release.store.state(KEY) == other
     assert release.db.get_review_job_request(release.job.id).audit_generation == 0
     assert release.db.claim_next_review_job() is None
+
+
+@pytest.mark.parametrize("status", ["unfinished", "publishing", "missing_generation"])
+def test_pin_requires_current_settled_manifest(release, status):
+    if status == "missing_generation":
+        del release.report["audit_generation"]
+    release.store.save_review_coverage(release.report)
+    if status != "missing_generation":
+        release.store.execute(
+            "INSERT INTO ai_finding_groups(manifest_id,job_id,repository,pr_number,base_sha,head_sha,"
+            "context_data,created_at,candidate_count,attached,finished_count,generation) "
+            "VALUES(?,?,?,?,?,?,'{}',?,1,1,?,1)",
+            (
+                REPORT_ID,
+                release.job.id,
+                "Acme/Shop",
+                42,
+                PAIR["base_sha"],
+                PAIR["head_sha"],
+                time.time(),
+                int(status == "publishing"),
+            ),
+        )
+    assert release.client.post(URL, json=PAIR).status_code == 409
+    assert release.store.state(KEY) == ANCHOR
+    assert release.db.claim_next_review_job() is None
+
+
+def test_return_to_previous_public_pair_after_pin_forces_new_audit(release):
+    release.store.save_review_coverage(release.report)
+    release.store.execute(
+        "INSERT INTO mira_review_jobs(platform, owner, repo, pr_number, base_sha, head_sha, pr_title, pr_url,"
+        "installation_id,is_private,created_at,updated_at,next_attempt_at,status,historical,snapshot_data) "
+        "SELECT platform,owner,repo,pr_number,base_sha,?,pr_title,pr_url,installation_id,is_private,created_at,updated_at,"
+        "next_attempt_at,'completed',1,snapshot_data FROM mira_review_jobs WHERE id=?",
+        (ANCHOR["head_sha"], release.job.id),
+    )
+    assert release.client.post(URL, json=PAIR).status_code == 202
+    current = release.db.claim_next_review_job()
+    release.db.finish_review_job(current.id)
+    assert release.db.claim_next_review_job() is None
+    assert release.db.observe_review_version(
+        "Acme",
+        "Shop",
+        42,
+        head=ANCHOR["head_sha"],
+        base=ANCHOR["base_sha"],
+        eligible=True,
+        checked_at=time.time() + 10,
+    )
+    restored = release.db.claim_next_review_job()
+    assert restored and restored.head_sha == ANCHOR["head_sha"] and not restored.historical
+    assert (
+        restored.force_full_review
+        and restored.audit_generation == 1
+        and not restored.publish_on_return
+    )

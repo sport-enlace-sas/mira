@@ -29,6 +29,11 @@ test("release scope shows both versions and offers pinning only to admins on eli
       job_id: 6, promotion_review: promotion, inventory_complete: true, ...extra,
     },
   }))
+  const missing = render(true, { promotion_review: { ...promotion, anchor_inventory_available: false } })
+  assert.match(missing, /inventory is unavailable/)
+  assert.doesNotMatch(missing, /Paths added/)
+  assert.doesNotMatch(render(true, { promotion_review: { ...promotion, anchor_unverified: true } }), /<button|match the pinned/)
+  assert.doesNotMatch(render(true, { finding_queue: { counts: { running: 2 } } }), /<button/)
   const html = render(true)
   for (const sha of ["a", "b", "c", "d"]) assert.ok(html.includes(sha.repeat(40)))
   assert.match(html, /new\.py/)

@@ -5090,7 +5090,24 @@ async def test_pin_replaces_only_same_release_report_and_still_reviews_every_flo
             "paths": [i["path"] for i in first["files"]],
         },
     )
+    store.execute(
+        "INSERT INTO ai_finding_groups(manifest_id,job_id,repository,pr_number,base_sha,head_sha,"
+        "context_data,created_at,candidate_count,finished_count,attached,comment_id) "
+        "VALUES(?,?,?,?,?,?,'{}',?,1,1,1,1865)",
+        (
+            first["id"],
+            865,
+            first["repository"],
+            first["pr_number"],
+            first["base_sha"],
+            first["head_sha"],
+            first["created_at"],
+        ),
+    )
     second, _ = await v4_review_job("a", 865, fresh=True, generation=1)
+    assert store.rows(
+        "SELECT attached,superseded_by FROM ai_finding_groups WHERE manifest_id=?", (first["id"],)
+    )[0] == (0, second["id"])
     assert second["complete"] and not second["promotion_review"]["scope_changed"]
     assert first["counts"] == second["counts"] and first["counts"]["reviewed"] > 0
     assert not any(g.get("reused") for g in second["groups"])

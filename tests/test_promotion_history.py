@@ -272,3 +272,30 @@ async def test_identical_earlier_parent_is_not_hidden_by_a_later_merge():
         return b"same\nother\nsame\n"
 
     assert await merge_sources(fake, BASE, HEAD) == ((SOURCE, "f" * 40), "f" * 40)
+
+
+def test_manual_sha_branch_recovery_requires_a_matching_live_pair():
+    from mira.platforms.server import _recover_manual_branch
+
+    old = replace(PR, head_branch=PR.head_sha)
+    assert _recover_manual_branch(old, PR) == PR
+    for other in [
+        replace(PR, head_sha="f" * 40),
+        replace(PR, base_sha="f" * 40),
+        replace(PR, number=3),
+        replace(PR, from_fork=True),
+        replace(PR, repo="no"),
+    ]:
+        assert _recover_manual_branch(old, other) == old
+    assert _recover_manual_branch(PR, replace(PR, head_branch="release")) == PR
+
+
+def test_unknown_inventory_does_not_report_zero_paths():
+    from mira.core.review_reports import _promotion_lines
+
+    for missing in [
+        {"scope_changed": True, "anchor_inventory_available": False},
+        {"anchor_unverified": True},
+    ]:
+        lines = " ".join(_promotion_lines({"promotion_review": missing}))
+        assert "unavailable" in lines and "0 added" not in lines
