@@ -154,6 +154,7 @@ async def finding_context(
         "trial_arm": trial_arm if trial_arm != "v4" else "",
         "review_version": manifest.get("review_version") or trial_arm,
         "scope": scope,
+        "delivery_mode": "consolidated",
         "baseline": baseline,
     }
 
@@ -269,7 +270,9 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
             renew.result()
             return
         try:
-            verdict = task.result()
+            from mira.core.promotion import hold_conflict
+
+            verdict = hold_conflict(claim.get("candidate") or {}, task.result())
             if verdict.get("disposition") not in {"confirmed", "rejected", "inconclusive"}:
                 raise ValueError("Unknown finding disposition")
         except Exception as exc:

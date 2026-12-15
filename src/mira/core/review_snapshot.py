@@ -40,6 +40,8 @@ class ReviewSnapshot:
     merge_base: str
     policy_source: str = "repository"
     route_files: tuple[str, ...] | None = None
+    merge_heads: tuple[str, ...] = ()
+    equal_head: str = ""
 
     @property
     def policy_digest(self) -> str:
@@ -111,6 +113,23 @@ def parse_name_status(data: bytes) -> tuple[ChangedPath, ...]:
     return tuple(paths)
 
 
+async def merge_sources(git, base: str, head: str) -> tuple[tuple[str, ...], str]:
+    """Only a merged branch tip is a source. Never trust the PR body or a commit title."""
+    history = await git("log", "--first-parent", "--merges", "--format=%P", f"{base}..{head}")
+    sources = tuple(
+        dict.fromkeys(
+            parent
+            for row in history.decode("ascii").splitlines()
+            for parent in row.split()[1:]
+            if _FULL_SHA.fullmatch(parent)
+        )
+    )
+    if not sources:
+        return (), ""
+    trees = (await git("rev-parse", head + "^{tree}", sources[0] + "^{tree}")).splitlines()
+    return sources, sources[0] if len(trees) == 2 and trees[0] == trees[1] else ""
+
+
 async def fetch_review_snapshot(
     pr: PRInfo,
     token: str | Callable[[], Awaitable[str]],
@@ -134,6 +153,7 @@ async def fetch_review_snapshot(
         )
     # The directory name is entirely server-derived; the READY metadata is published last.
     identity = [
+        "lineage-v1",
         pr.owner.casefold(),
         pr.repo.casefold(),
         pr.base_sha,
@@ -159,6 +179,8 @@ async def fetch_review_snapshot(
                 data["merge_base"],
                 data["policy_source"],
                 tuple(data["route_files"]) if "route_files" in data else None,
+                tuple(data.get("merge_heads", ())),
+                data.get("equal_head", ""),
             )
         return await _fetch(
             pr, await token() if callable(token) else token, fallback_exclusions, cache
@@ -267,6 +289,7 @@ async def _fetch(
             policy_source = "deployment"
         base = merge_base.decode("ascii").strip()
         diff_args = ("diff", "--no-ext-diff", "--no-textconv", "--find-renames", base, pr.head_sha)
+        merge_heads, equal_head = await merge_sources(git, base, pr.head_sha)
         inventory = parse_name_status(await git(*diff_args, "--name-status", "-z"))
         classification = ReviewSnapshot("", inventory, exclusions, base)
         route_files = ()
@@ -301,6 +324,8 @@ async def _fetch(
                 "merge_base": base,
                 "policy_source": policy_source,
                 "route_files": route_files,
+                "merge_heads": merge_heads,
+                "equal_head": equal_head,
                 "size": size,
             }
             temp = cache / "inventory.tmp"
@@ -313,6 +338,8 @@ async def _fetch(
                 base,
                 policy_source,
                 route_files,
+                merge_heads,
+                equal_head,
             )
         patch = await git(*args)
         return ReviewSnapshot(
@@ -322,4 +349,6 @@ async def _fetch(
             base,
             policy_source,
             route_files,
+            merge_heads,
+            equal_head,
         )

@@ -253,6 +253,15 @@ def project_finding_verification(
             if k in detail
         },
     }
+    promotion = manifest.get("promotion_review") or {}
+    if promotion.get("conflicts"):
+        cleared = {item["candidate_key"] for item in items if item["status"] == "rejected"}
+        projected["promotion_review"] = {
+            **promotion,
+            "conflicts": [
+                c for c in promotion["conflicts"] if c.get("candidate_key") not in cleared
+            ],
+        }
     projected["finding_queue"]["threads_pending"] = threads_pending
     projected["finding_queue"]["retrying"] = sum(
         item["status"] == "queued" and item["attempt"] > 0 and bool(item.get("next_attempt_at"))
@@ -282,6 +291,7 @@ def project_finding_verification(
         total_chunks=baseline.get("total_chunks", 0),
         security_failed=bool(baseline.get("security_failed")),
         dependency_failed=bool(baseline.get("dependency_failed")),
+        failure_notice=baseline.get("failure_notice") or "",
         walkthrough_confidence=WalkthroughConfidenceScore(**baseline["walkthrough_confidence"])
         if baseline.get("walkthrough_confidence")
         else None,
@@ -326,12 +336,14 @@ def finding_check(manifest: dict, verdict: TechnicalVerdict, baseline: dict) -> 
         conclusion, title = "neutral", "Code Review Incomplete"
     elif any(verdict.groups[key] for key in ("new", "prior", "pending")):
         conclusion, title = "neutral", "Code Review Completed with Findings"
+    elif not verdict.approval_allowed:
+        conclusion, title = "neutral", "Human review required"
     else:
         conclusion, title = "success", "Code Review Complete"
     return {
         "conclusion": conclusion,
         "title": title,
-        "summary": f"Advisory review for `{manifest['head_sha']}`. {finding_progress_text(counts)} · {finding_counts_text(counts)}.",
+        "summary": f"{verdict.approval_label}. Advisory review for `{manifest['head_sha']}`. {finding_progress_text(counts)} · {finding_counts_text(counts)}.",
         "details": "\n".join(finding_check_lines(manifest, verdict, byte_budget=40000)),
     }
 

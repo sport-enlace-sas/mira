@@ -237,6 +237,8 @@ async def save_coverage_manifest(
             report["finding_verification"].get("prior_findings", []),
             report["counts"],
         ]
+        if verification_context.get("delivery_mode") == "consolidated":
+            identity.extend(["consolidated", report.get("promotion_review")])
         if report.get("review_version") == "v4":
             identity.extend(["v4", report["strategy_revision"], report["audit_generation"]])
         report_id = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:32]

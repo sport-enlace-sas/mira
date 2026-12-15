@@ -903,7 +903,37 @@ def _unresolved_lookup(verification: dict) -> bool:
     )
 
 
-def _technical_confidence(
+def _queue_rows(verification: dict) -> dict[tuple[str, int, str], dict]:
+    return {
+        _decision_key(
+            row["path"], row.get("line") or 0, row.get("candidate_label", row["title"])
+        ): row
+        for row in verification.get("verdicts", [])
+        if isinstance(row, dict)
+        and row.get("path")
+        and row.get("queue_status")
+        and row.get("title")
+    }
+
+
+def _pending_counts(
+    manifest: dict, groups: dict[str, list[_FindingDecision]]
+) -> tuple[int, int, int]:
+    """Count queue outcomes only where they actually overlap pending evidence."""
+    pending = {item.key for item in groups["pending"] if not item.unanchorable}
+    rows = _queue_rows(manifest.get("finding_verification") or {})
+    # The initial queue has counts only. Once projected, a prior thread can
+    # absorb a candidate that is no longer part of the pending group.
+    counts = (
+        Counter(row["queue_status"] for key, row in rows.items() if key in pending)
+        if rows
+        else (manifest.get("finding_queue") or {}).get("counts", {})
+    )
+    automatic = counts.get("queued", 0) + counts.get("running", 0)
+    return len(pending), automatic, counts.get("inconclusive", 0)
+
+
+def _technical_assessment(
     manifest: dict,
     groups: dict[str, list[_FindingDecision]],
     *,
@@ -911,67 +941,106 @@ def _technical_confidence(
     total_chunks: int,
     security_failed: bool,
     dependency_failed: bool,
-) -> tuple[int, str]:
+    failure_notice: str,
+) -> tuple[int, str, tuple[str, ...]]:
+    """Assess confidence and approval independently from the same revision evidence."""
     counts = manifest["counts"]
     reviewed = counts["reviewed"]
-    limits = []
+    limits: list[tuple[int, str]] = []
+    approval_reasons: list[str] = []
+
+    def block(code: str, explanation: str, score: int = 3) -> None:
+        approval_reasons.append(code)
+        limits.append((score, explanation))
+
     if not reviewed:
-        limits.append((1, "No files were reviewed"))
+        block("no_files_reviewed", "No files were reviewed", 1)
     if not manifest["inventory_complete"]:
-        limits.append((3, "the file inventory is incomplete"))
-    if counts["failed"] or counts["pending"]:
-        limits.append((3, f"{counts['pending']} files pending and {counts['failed']} failed"))
+        block("inventory_incomplete", "the file inventory is incomplete")
+    for status in ("pending", "failed"):
+        if count := counts[status]:
+            block(f"files_{status}", f"{count} file{'s' if count != 1 else ''} {status}")
+    if not manifest.get("complete") and not (approval_reasons or manifest.get("related_pending")):
+        block("coverage_incomplete", "coverage is incomplete")
     if failed_chunks:
-        limits.append((3, f"{failed_chunks} of {total_chunks} review chunks failed"))
+        block("chunks_failed", f"{failed_chunks} of {total_chunks} review chunks failed")
+    if failure_notice:
+        block("review_failed", "the review failed")
     if security_failed:
-        limits.append((3, "the security pass did not finish"))
+        block("security_failed", "the security pass did not finish")
     if dependency_failed or manifest.get("related_pending"):
-        limits.append((3, "dependency or consumer evidence is incomplete"))
+        block("dependencies_incomplete", "dependency or consumer evidence is incomplete")
+    promotion = manifest.get("promotion_review") or {}
+    if promotion.get("scope_changed"):
+        block("scope_changed", "the release candidate changed and needs a new pin")
+    if count := promotion.get("unresolved_source"):
+        block("unresolved_source", f"{count} open source discussions on identical code")
+    if promotion.get("history_unavailable"):
+        block("history_unavailable", "the promotion history could not be checked")
+    if conflicts := promotion.get("conflicts"):
+        count = len(conflicts)
+        block(
+            "promotion_conflicts", f"{count} conflicting prior decision{'s' if count != 1 else ''}"
+        )
     verification = manifest.get("finding_verification") or {}
     queue_counts = (manifest.get("finding_queue") or {}).get("counts", {})
     automated = queue_counts.get("queued", 0) + queue_counts.get("running", 0)
     human = queue_counts.get("inconclusive", 0)
     if verification.get("prior_inventory") == "unavailable":
-        limits.append((3, "the inventory of prior PR threads could not be checked"))
+        block(
+            "prior_inventory_unavailable", "the inventory of prior PR threads could not be checked"
+        )
     if automated:
-        limits.append(
-            (3, f"finding verification in progress ({finding_progress_text(queue_counts)})")
+        block(
+            "verification_running",
+            f"finding verification in progress ({finding_progress_text(queue_counts)})",
         )
     if human:
-        limits.append(
-            (3, f"{human} {'question needs' if human == 1 else 'questions need'} human review")
+        block(
+            "human_review",
+            f"{human} {'question needs' if human == 1 else 'questions need'} human review",
         )
     if (
         manifest.get("verification_pending")
         and not (automated or human)
         and verification.get("prior_inventory") != "unavailable"
     ):
-        limits.append(
-            (
-                3,
-                "the verifier needs more evidence"
-                if groups["pending"]
-                else "the finding verifier did not finish",
-            )
+        block(
+            "verification_pending",
+            "the verifier needs more evidence"
+            if groups["pending"]
+            else "the finding verifier did not finish",
         )
     if _unresolved_lookup(verification):
-        limits.append((3, "the finding verifier's source lookup was incomplete"))
+        block("lookup_incomplete", "the finding verifier's source lookup was incomplete")
     unanchorable = [item for item in groups["pending"] if item.unanchorable]
     if unanchorable:
         count = len(unanchorable)
-        limits.append(
-            (3, f"GitHub cannot anchor {count} verified finding{'s' if count != 1 else ''}")
+        block(
+            "unanchorable",
+            f"GitHub cannot anchor {count} verified finding{'s' if count != 1 else ''}",
         )
-    count = len(groups["pending"]) - len(unanchorable) - automated - human
+    pending, verifying, possible = _pending_counts(manifest, groups)
+    # Only subtract candidates already accounted for by a blocking queue count.
+    count = pending - min(automated, verifying) - min(human, possible)
     if count > 0:
-        limits.append(
-            (3, f"{count} {'candidate needs' if count == 1 else 'candidates need'} evidence")
+        block(
+            "missing_evidence",
+            f"{count} {'candidate needs' if count == 1 else 'candidates need'} evidence",
         )
     if groups["prior"]:
         count = len(groups["prior"])
-        limits.append(
-            (3, f"{count} prior {'finding remains' if count == 1 else 'findings remain'} open")
+        block(
+            "prior_findings",
+            f"{count} prior {'finding remains' if count == 1 else 'findings remain'} open",
         )
+    # Ordinary suggestions and nitpicks remain advisory. A confirmed queue
+    # verdict must still block even if a prior thread absorbed its display row.
+    if queue_counts.get("confirmed") or any(
+        item.severity in {"warning", "blocker"} or item.category.casefold() == "security"
+        for item in groups["new"]
+    ):
+        approval_reasons.append("confirmed_findings")
     active = groups["new"] + groups["prior"] + unanchorable
     blockers = sum(item.severity == "blocker" for item in active)
     warnings = sum(item.severity == "warning" for item in active)
@@ -982,12 +1051,15 @@ def _technical_confidence(
     elif groups["new"]:
         count = len(groups["new"])
         limits.append((4, f"{count} new finding{'s' if count != 1 else ''} to review"))
+    elif queue_counts.get("confirmed") and not active:
+        limits.append((4, "confirmed findings need review"))
     reasons = [text for score, text in limits]
     if reviewed:
         reasons.insert(0, f"{reviewed} file{'s' if reviewed != 1 else ''} reviewed")
     if not limits:
         reasons.append("no open findings")
-    return min((score for score, _ in limits), default=5), ", ".join(reasons) + "."
+    score = min((score for score, _ in limits), default=5)
+    return score, ", ".join(reasons) + ".", tuple(approval_reasons)
 
 
 @dataclass
@@ -996,11 +1068,22 @@ class TechnicalVerdict:
     reason: str
     groups: dict[str, list[_FindingDecision]]
     public_titles: dict[tuple[str, int, str], str]
+    approval_reasons: tuple[str, ...]
+
+    @property
+    def approval_allowed(self) -> bool:
+        return not self.approval_reasons
+
+    @property
+    def approval_label(self) -> str:
+        return "MIRA approval: ELIGIBLE" if self.approval_allowed else "MIRA approval: BLOCKED"
 
     def record(self) -> dict:
         return {
             "score": self.score,
             "reason": self.reason,
+            "approval_allowed": self.approval_allowed,
+            "approval_reasons": list(self.approval_reasons),
             "counts": {key: len(items) for key, items in self.groups.items()},
         }
 
@@ -1064,15 +1147,17 @@ def assess_technical_review(
     security_failed: bool,
     dependency_failed: bool,
     walkthrough_confidence: WalkthroughConfidenceScore | None,
+    failure_notice: str = "",
 ) -> TechnicalVerdict:
     groups, public_titles = _finding_decisions(manifest, comments, prior, previously_resolved, held)
-    score, reason = _technical_confidence(
+    score, reason, approval_reasons = _technical_assessment(
         manifest,
         groups,
         failed_chunks=failed_chunks,
         total_chunks=total_chunks,
         security_failed=security_failed,
         dependency_failed=dependency_failed,
+        failure_notice=failure_notice,
     )
     if walkthrough_confidence is not None and walkthrough_confidence.score < score:
         score = walkthrough_confidence.score
@@ -1081,7 +1166,7 @@ def assess_technical_review(
             if public_titles
             else " " + _single_line(walkthrough_confidence.reason, 450)
         )
-    return TechnicalVerdict(score, reason, groups, public_titles)
+    return TechnicalVerdict(score, reason, groups, public_titles, approval_reasons)
 
 
 def prior_finding_records(
@@ -1557,6 +1642,111 @@ def _scope_line(impact: ImpactReport, flows: list[dict] | None) -> str:
     return "📍 **Where** · " + ", ".join(surfaces) if surfaces else ""
 
 
+def _approval_actions(verdict: TechnicalVerdict, manifest: dict) -> list[str]:
+    """Publish one consolidated task list only after the automatic checks settle."""
+    queue = (manifest.get("finding_queue") or {}).get("counts", {})
+    if verdict.approval_allowed or queue.get("queued") or queue.get("running"):
+        return []
+    reasons = set(verdict.approval_reasons)
+    lines = ["", "**Actions before approval**", ""]
+    author = []
+    if reasons & {"confirmed_findings", "unanchorable"}:
+        author.append("address the confirmed findings")
+    if prior := len(verdict.groups["prior"]):
+        author.append(f"resolve {prior} prior finding{'s' if prior != 1 else ''} with evidence")
+    if author:
+        lines.append("- **Author** · " + " and ".join(author).capitalize() + ".")
+
+    human = []
+    pending, _, overlapping = _pending_counts(manifest, verdict.groups)
+    possible = queue.get("inconclusive", 0)
+    if pending:
+        task = f"provide evidence for {pending} item{'s' if pending != 1 else ''}"
+        if possible and possible == overlapping and possible <= pending:
+            task += f", including {possible} possible finding{'s' if possible != 1 else ''}"
+        human.append(task)
+    if possible > pending or possible > overlapping:
+        human.append(f"review {possible} possible finding{'s' if possible != 1 else ''}")
+    if conflicts := (manifest.get("promotion_review") or {}).get("conflicts"):
+        count = len(conflicts)
+        human.append(f"reconcile {count} conflict{'s' if count != 1 else ''} with earlier reviews")
+    if "scope_changed" in reasons:
+        human.append("confirm the candidate in Advisory Jobs and request a full re-audit")
+    if "unresolved_source" in reasons:
+        human.append("review open conversations on the identical source PR")
+    if reasons & {"history_unavailable", "prior_inventory_unavailable"}:
+        human.append("verify the missing review history")
+    if human:
+        lines.append("- **Human review** · " + ". ".join(task.capitalize() for task in human) + ".")
+    checks = []
+    if reasons & {
+        "inventory_incomplete",
+        "coverage_incomplete",
+        "no_files_reviewed",
+        "files_pending",
+        "files_failed",
+        "chunks_failed",
+        "review_failed",
+    }:
+        checks.append("file coverage")
+    if "security_failed" in reasons:
+        checks.append("security checks")
+    if "dependencies_incomplete" in reasons:
+        checks.append("dependency checks")
+    if "lookup_incomplete" in reasons or ("verification_pending" in reasons and not pending):
+        checks.append("finding verification")
+    if checks:
+        lines.append("- **Verification** · Complete " + ", ".join(checks) + " for this revision.")
+    return lines
+
+
+def _promotion_lines(manifest: dict) -> list[str]:
+    promotion = manifest.get("promotion_review") or {}
+    lines = []
+    if promotion.get("scope_changed"):
+
+        def revision(key: str) -> str:
+            return _code_span((promotion.get(key) or "unknown")[:12])
+
+        lines.extend(
+            [
+                "",
+                f"**Promotion scope changed** · Base `{revision('anchor_base_sha')}` → `{revision('current_base_sha')}` "
+                f"· Head `{revision('anchor_head_sha')}` → `{revision('current_head_sha')}` "
+                f"· Paths · {len(promotion.get('added_paths', []))} added · {len(promotion.get('removed_paths', []))} removed",
+            ]
+        )
+    sources = promotion.get("sources") or []
+    conflicts = promotion.get("conflicts") or []
+    if not sources and not conflicts:
+        return lines
+    lines.extend(["", "<details>", "<summary>Promotion review history</summary>", ""])
+    paths = {row["path"] for row in manifest["files"]}
+    for rows, disputed in ((sources, False), (conflicts, True)):
+        for row in rows[:10]:
+            number = row["pr_number"]
+            ref = f"[PR #{number}](https://github.com/{manifest['repository']}/pull/{number})"
+            if disputed:
+                # Restrict conflict details to known public paths. An earlier
+                # rationale or title may include private consumer evidence.
+                location = ""
+                if row.get("path") in paths:
+                    location = f" · `{_code_span(row['path'])}:{row['line']}`"
+                lines.append(f"- Conflict with {ref}{location}")
+            else:
+                count = row["thread_count"]
+                lines.append(
+                    f"- {ref} · `{row['head_sha'][:12]}` · {row['mode']} · "
+                    f"{count} thread{'s' if count != 1 else ''}"
+                )
+        if len(rows) > 10:
+            lines.append(
+                f"- {len(rows) - 10} more {'conflicts' if disputed else 'sources'} in the manifest."
+            )
+    lines.extend(["", "</details>"])
+    return lines
+
+
 def _technical_cover(
     verdict: TechnicalVerdict,
     manifest: dict,
@@ -1584,6 +1774,7 @@ def _technical_cover(
         or verification.get("prior_inventory") == "unavailable"
         or _unresolved_lookup(verification)
         or not manifest.get("counts", {}).get("reviewed")
+        or set(verdict.approval_reasons) - {"confirmed_findings", "unanchorable", "prior_findings"}
     )
     blockers = [item for item in open_items if item.severity == "blocker"]
     queue_counts = (manifest.get("finding_queue") or {}).get("counts", {})
@@ -1606,15 +1797,25 @@ def _technical_cover(
         state = "🟠 Possible findings to review"
     elif incomplete:
         state = "🟠 Review incomplete"
-    elif open_items:
+    elif open_items or not verdict.approval_allowed:
         state = "⚠️ Changes to review"
     else:
         state = "✅ Review complete"
-    lines = [f"**{state}** · **Approval confidence {verdict.score}/5**"]
+    counts = manifest["counts"]
+    lines = [
+        f"**{verdict.approval_label}** · **{state}** · **Approval confidence {verdict.score}/5**",
+        "",
+        f"**File coverage** · {counts['reviewed']} reviewed · {counts['pending']} pending · {counts['failed']} failed",
+        *_approval_actions(verdict, manifest),
+    ]
     if open_items:
         primary = (blockers or open_items)[0]
         lines.extend(
-            ["", "**Next step** · " + _public_prose(primary.display_title or primary.title, 160)]
+            [
+                "",
+                "**Priority finding** · "
+                + _public_prose(primary.display_title or primary.title, 160),
+            ]
         )
         if (
             primary.reason
@@ -1623,7 +1824,7 @@ def _technical_cover(
             and not re.search(r"https?:|#[0-9]+|\.\w+:\d", primary.reason)
         ):
             lines.extend(["", _public_prose(primary.reason, 240)])
-    elif not incomplete:
+    elif not incomplete and verdict.approval_allowed:
         lines.extend(["", "No open findings."])
     candidates = verification.get("verdicts", [])
     preview = [row for row in candidates if row.get("queue_status") == "inconclusive"]
@@ -1681,6 +1882,7 @@ def _technical_cover(
             )
     if url := manifest.get("url"):
         lines.extend(["", f"[Open full review in MIRA]({url})"])
+    lines.extend(_promotion_lines(manifest))
     return lines
 
 
@@ -1697,6 +1899,7 @@ def finding_counts_text(counts: dict) -> str:
                 "needs human review" if counts.get("inconclusive") == 1 else "need human review",
             ),
         )
+        if key != "inconclusive" or counts.get(key)
     )
 
 
@@ -1707,17 +1910,11 @@ def finding_progress_text(counts: dict) -> str:
 
 
 def finding_check_lines(
-    manifest: dict, verdict: TechnicalVerdict, *, byte_budget: int
+    manifest: dict, verdict: TechnicalVerdict, *, byte_budget: int, include_actions: bool = True
 ) -> list[str]:
     """Show one item from each outcome first, sharing the existing public-source boundary."""
     verification = manifest.get("finding_verification") or {}
-    queue_rows = {
-        _decision_key(
-            row["path"], row.get("line") or 0, row.get("candidate_label", row["title"])
-        ): row
-        for row in verification.get("verdicts", [])
-        if row.get("queue_status") and row.get("title")
-    }
+    queue_rows = _queue_rows(verification)
     labels = {
         "queued": "Queued",
         "running": "In progress",
@@ -1733,17 +1930,12 @@ def finding_check_lines(
             )
             buckets.setdefault(label, []).append(decision)
     lines = [f"Technical approval confidence {verdict.score}/5 · {verdict.reason}"]
+    if include_actions:
+        lines.extend(_approval_actions(verdict, manifest))
     if manifest.get("url"):
         lines.extend(["", f"[All candidate verdicts and sources]({manifest['url']})"])
     else:
         lines.extend(["", f"Complete coverage manifest: `{manifest['id']}` (Mira dashboard)"])
-    if any(row["queue_status"] in {"confirmed", "inconclusive"} for row in queue_rows.values()):
-        lines.extend(
-            [
-                "",
-                "On the current PR revision, MIRA opens a review conversation for each confirmed finding or question requiring a human response.",
-            ]
-        )
     lines.append("")
     ordered = [(label, items[0]) for label, items in buckets.items()]
     ordered += [(label, item) for label, items in buckets.items() for item in items[1:]]
@@ -1898,7 +2090,8 @@ def replace_finding_verification(
         # independent narrative and scope precede the technical cover.
         matches = list(
             re.finditer(
-                r"^\*\*(?:🛑 Changes needed before approval|🟠 Review incomplete|🔄 Verifying findings|🟠 Possible findings to review|⚠️ Changes to review|✅ Review complete)"
+                r"^(?:\*\*MIRA approval: (?:BLOCKED|ELIGIBLE)\*\* · )?"
+                r"\*\*(?:🛑 Changes needed before approval|🟠 Review incomplete|🔄 Verifying findings|🟠 Possible findings to review|⚠️ Changes to review|✅ Review complete)"
                 r"\*\* · \*\*Approval confidence [1-5]/5\*\*$",
                 cover,
                 re.M,
@@ -1939,8 +2132,10 @@ def replace_finding_verification(
     coverage_findings = f"{counts['new']} new finding{'s' if counts['new'] != 1 else ''}"
     if possible:
         coverage_findings += f" · {possible} possible finding{'s' if possible != 1 else ''}"
+    if counts["prior"]:
+        coverage_findings += f" · {counts['prior']} prior unresolved"
     record = re.sub(
-        r"(### Coverage\n\n[^\n]*? · )\d+ new findings?\b(?: · \d+ possible findings?\b)?",
+        r"(### Coverage\n\n[^\n]*? · )\d+ new findings?\b(?: · \d+ possible findings?\b)?(?: · \d+ prior unresolved)?",
         lambda m: m[1] + coverage_findings,
         record,
         count=1,
@@ -1960,15 +2155,17 @@ def replace_finding_verification(
     ]
     if queue.get("retrying"):
         lines.append(f"{queue['retrying']} scheduled for retry after a technical error.")
-    if queue_counts.get("inconclusive"):
-        lines.append("Review the possible findings below and reply on the marked lines.")
     if retry_line:
         lines.extend(["", retry_line])
     lines.extend(["", "<details>", "<summary>🔎 Findings and evidence</summary>", ""])
     # Leave room for a later full narrative and include the existing immutable
     # file inventory even when the legacy comment is already near GitHub's cap.
     reserved = 58_000 - len((before + after + boundary + record + "\n".join(lines)).encode()) - 140
-    lines.extend(finding_check_lines(manifest, verdict, byte_budget=min(35000, reserved)))
+    lines.extend(
+        finding_check_lines(
+            manifest, verdict, byte_budget=min(35000, reserved), include_actions=False
+        )
+    )
     lines.extend(["", "</details>", end])
     updated = before + "\n".join(lines) + after + boundary + record
     return updated if len(updated.encode()) <= 63000 else None
@@ -2110,6 +2307,7 @@ def build_compact_audit_report(
                 security_failed=security_failed,
                 dependency_failed=dependency_failed,
                 walkthrough_confidence=walkthrough.confidence_score,
+                failure_notice=failure_notice,
             )
         parts.extend(
             [

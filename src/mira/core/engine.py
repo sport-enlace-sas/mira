@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 from mira.ai.audit import ReviewTrace
 from mira.analysis.severity import classify_severity
 from mira.config import MiraConfig, RelatedReviewContract
-from mira.core import review_evidence
+from mira.core import promotion, review_evidence
 from mira.core.batch_checkpoints import V4_REVISION, BatchCheckpoints, checkpoint_prefix
 from mira.core.chunker import chunk_files
 from mira.core.context import expand_context
@@ -786,6 +786,7 @@ class ReviewEngine:
         self.review_job_id = 0
         self.audit_generation = 0
         self._prior_threads: list[BotThreadRecord] = []
+        self._promotion: promotion.Promotion | None = None
         self._deferred_walkthrough: Callable[[], list[dict[str, str]]] | None = None
         self._initial_product_summary = ""
         self._technical_check_recorded = False
@@ -987,6 +988,9 @@ class ReviewEngine:
             )
         ):
             return "incomplete"
+        technical = (result.coverage_manifest or {}).get("technical_verdict") or {}
+        if technical.get("approval_allowed") is False:
+            return "findings"
         verification = (result.coverage_manifest or {}).get("finding_verification") or {}
         if pr_info.platform == "github" and any(
             row.get("disposition") == "accepted"
@@ -1096,6 +1100,16 @@ class ReviewEngine:
             summary = summary.format(mention=self._mention())
             if pr_info.platform == "github":
                 summary += f" Advisory review for `{pr_info.head_sha[:12]}`."
+                gate = (
+                    ((result.coverage_manifest if result else None) or {}).get("technical_verdict")
+                    or {}
+                ).get("approval_allowed")
+                if gate is not None:
+                    summary = (
+                        "MIRA approval: ELIGIBLE. "
+                        if gate and conclusion == "success"
+                        else "MIRA approval: BLOCKED. "
+                    ) + summary
             try:
                 assert self.provider is not None
                 await self.provider.finish_check_run(
@@ -1293,6 +1307,8 @@ class ReviewEngine:
         self._published_walkthrough_id = None
         self._has_public_review = False
         self._review_snapshot = None
+        self._promotion = None
+        self._prior_threads = []
         self._agentic_repo_tree = []
         self._agentic_source_fetcher = None
         self._progress_estimate = ""
@@ -1623,6 +1639,23 @@ class ReviewEngine:
                 ]
         except Exception as exc:
             logger.warning("Failed to compute review round: %s", exc)
+
+        if (
+            self._defer_narrative
+            and self.trace
+            and self._review_snapshot
+            and self.provider
+            and self._can_publish()
+            and promotion.is_release(pr_info)
+        ):
+            self._promotion = await promotion.prepare_promotion(
+                self.trace.writer.store,
+                self.provider,
+                pr_info,
+                self._review_snapshot,
+                self._installation_id,
+                self.bot_name or "miracodeai",
+            )
 
         # Upstream round 2+ uses an incremental diff to avoid re-flagging
         # untouched files. Corporate assurance mode deliberately opts out: a
@@ -1962,6 +1995,26 @@ class ReviewEngine:
                 )
             ):
                 result.verification_pending = manifest["verification_pending"] = True
+            records = {}
+            if self._promotion:
+                manifest["promotion_review"] = self._promotion.summary
+            if result.verification_candidates:
+                from mira.core.finding_work import queue_records
+
+                records = queue_records(result.verification_candidates)
+                evidence = self._promotion or promotion.Promotion({"conflicts": []})
+                promotion.relate_findings(evidence, pr_info, records, self._prior_threads)
+                if evidence.summary["conflicts"]:
+                    manifest["promotion_review"] = evidence.summary
+                manifest["finding_queue"] = {
+                    "counts": {
+                        "queued": len(records),
+                        "running": 0,
+                        "confirmed": 0,
+                        "rejected": 0,
+                        "inconclusive": 0,
+                    }
+                }
             technical_verdict = assess_technical_review(
                 manifest,
                 comments=result.comments,
@@ -1972,6 +2025,7 @@ class ReviewEngine:
                 total_chunks=result.total_chunks,
                 security_failed=bool(result.security_failures),
                 dependency_failed=bool(result.dependency_failures),
+                failure_notice=failure_notice,
                 walkthrough_confidence=compact_walkthrough.confidence_score
                 if compact_walkthrough
                 else None,
@@ -1989,9 +2043,8 @@ class ReviewEngine:
                 for c in technical_verdict.new_findings(result.comments)
             ]
             if result.verification_candidates:
-                from mira.core.finding_work import finding_context, queue_records
+                from mira.core.finding_work import finding_context
 
-                records = queue_records(result.verification_candidates)
                 assert self._review_snapshot is not None and self.trace is not None
                 prior_pending = not prior_inventory_available or any(
                     t.status == "unverifiable" and t.thread_id not in previously_resolved
@@ -2011,6 +2064,7 @@ class ReviewEngine:
                         "security_failed": bool(result.security_failures),
                         "dependency_failed": bool(result.dependency_failures),
                         "prior_verification_pending": prior_pending,
+                        "failure_notice": failure_notice,
                         "walkthrough_confidence": asdict(compact_walkthrough.confidence_score)
                         if compact_walkthrough and compact_walkthrough.confidence_score
                         else None,
@@ -2851,6 +2905,8 @@ class ReviewEngine:
                 policy = snapshot.policy_digest
                 if v4:
                     policy = f"{snapshot.policy_source}:{policy}"
+                if self._promotion:
+                    policy += ":promotion:" + self._promotion.digest()
                 if (v4 or self._handoff_requested is not None) and not self._reuse_previous_heads:
                     # A requested fresh audit still owns its completed work after a restart.
                     policy += f":manual-job:{self.trace.job_id}:{self.audit_generation}"
@@ -3523,6 +3579,8 @@ class ReviewEngine:
                         if scoped_evidence
                         else ""
                     )
+                    if self._promotion:
+                        discussion += self._promotion.discussion(chunk_valid_paths)
                     extra_policy = ""
                     if scoped_evidence:
                         extra_policy = "\n" + review_evidence.REVIEW_POLICY
