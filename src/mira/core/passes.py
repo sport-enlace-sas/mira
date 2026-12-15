@@ -1018,6 +1018,7 @@ async def _critique_verdicts(
     audit_verdicts: bool = False,
     sources_by_finding: list[list[RelatedContext]] | None = None,
     scenario: str = "self_critique",
+    discussion_count: int = 0,
 ) -> dict[int, dict] | None:
     """Collect each draft's grade once, independently of its eventual disposition."""
     if not comments:
@@ -1154,6 +1155,17 @@ async def _critique_verdicts(
                 },
             )
             item["required"].extend(["relation", "citations"])
+            if discussion_count:
+                item["properties"]["comparison"] = {
+                    "type": "string",
+                    "enum": [
+                        "distinct",
+                        "new_evidence",
+                        "uncertain",
+                        *(f"repeat_{i + 1}" for i in range(discussion_count)),
+                    ],
+                }
+                item["required"].append("comparison")
     try:
         raw = await critic_llm.complete_with_tools(
             messages=[{"role": "user", "content": critic_prompt}],

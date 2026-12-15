@@ -391,6 +391,11 @@ async def _consume_finding(store, app_auth, claim):
             indexing_llm=indexing,
             scope=scope,
             reason=claim["candidate"].get("evidence_request", ""),
+            **(
+                {"thread_history": history}
+                if (history := claim["candidate"].get("thread_history"))
+                else {}
+            ),
         )
         if scope.get("missing_consumer_evidence") and result.get("basis") in {
             "caller",

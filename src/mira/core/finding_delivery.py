@@ -101,6 +101,7 @@ def project_finding_verification(
             sources=decision.get("sources") or [],
         )
         for key in (
+            "thread_history",
             "code_verdict",
             "lookup_status",
             "evidence_policy",
@@ -192,6 +193,15 @@ def project_finding_verification(
                 thread["url"] = (
                     f"https://github.com/{manifest['repository']}/pull/{manifest['pr_number']}#{anchor_type}{ident}"
                 )
+            match = decision.get("thread_history") or {}
+            if (
+                match.get("reuse")
+                and receipt.get("status") == "existing"
+                and receipt.get("thread_id") == match.get("thread_id")
+                and receipt.get("comment_id") == match.get("comment_id")
+                and thread.get("url")
+            ):
+                thread["linked"] = True
             if thread["status"] in {"queued", "running"}:
                 threads_pending += 1
             row["thread_delivery"] = thread

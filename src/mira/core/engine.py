@@ -4429,9 +4429,10 @@ class ReviewEngine:
         )
         _audit_stage(audit, "noise_filter", all_comments, final_comments)
 
-        # Dedupe against still-open threads before self-critique, so we don't
-        # spend critique calls on comments we'd discard anyway.
-        if scoped_evidence or self._defer_narrative:
+        # The durable verifier needs even identical titles to detect regressions
+        # and distinct triggers before deciding whether to reuse a conversation.
+        durable = self._defer_narrative and snapshot is not None and self._installation_id
+        if (scoped_evidence or self._defer_narrative) and not durable:
             final_comments = review_evidence.drop_repeated_claims(
                 final_comments, self._prior_threads, audit
             )

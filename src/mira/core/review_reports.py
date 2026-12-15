@@ -745,6 +745,12 @@ def _finding_decisions(
     public_titles: dict[tuple[str, int, str], str] = {}
     verification = manifest.get("finding_verification") or {}
     own_repository = manifest["repository"].casefold()
+    linked = {
+        key: row["thread_history"]["thread_id"]
+        for key, row in _queue_rows(verification).items()
+        if (row.get("thread_delivery") or {}).get("linked")
+        and (row.get("thread_history") or {}).get("thread_id")
+    }
 
     foreign_context_read = any(
         isinstance(ref, dict)
@@ -840,7 +846,7 @@ def _finding_decisions(
             entry.reason = verdict.reason or entry.reason
             entry.sources = verdict.sources
             entry.display_title = verdict.display_title
-        findings[entry.key] = ("new", entry)
+        findings[entry.key] = ("prior" if entry.key in linked else "new", entry)
 
     # An interrupted verifier may leave no citations for a draft that already
     # saw private source. A pending lookup without source never exposed that data.
@@ -853,7 +859,10 @@ def _finding_decisions(
                     "See the coverage manifest for the candidate details.",
                 )
 
+    represented = {thread_id for key, thread_id in linked.items() if key in findings}
     for thread in prior:
+        if thread.thread_id in represented:
+            continue
         status = thread.status or ("fixed_by_code" if thread.fixed else "still_present")
         if thread.thread_id in previously_resolved or status in {
             "fixed_by_code",
@@ -1978,9 +1987,21 @@ def finding_check_lines(
         else:
             path = f"{item.path}:{item.line}" if item.line > 0 else item.path
             compact += f" · `{_code_span(path)}`"
-        thread_url = (row.get("thread_delivery") or {}).get("url")
+        delivery = row.get("thread_delivery") or {}
+        thread_url = delivery.get("url")
+        note = ""
+        if delivery.get("linked"):
+            closure = (row.get("thread_history") or {}).get("closure")
+            label_text = {
+                "open": "already open",
+                "intentional": "closed as intentional",
+                "fixed": "reported as fixed",
+                "false_positive": "reported as a false positive",
+                "unexplained": "closed without a recorded explanation",
+            }.get(closure, "closed after discussion")
+            note = f" · Rechecked existing finding ({label_text})"
         if thread_url:
-            compact += f" · [Open review conversation]({thread_url})"
+            compact += note + f" · [Open review conversation]({thread_url})"
         reason = " — " + _public_prose(item.reason, 400) if item.reason else ""
         line = item.markdown(label, min(byte_budget, 2200))
         if row:
@@ -1991,8 +2012,8 @@ def finding_check_lines(
             ):
                 reason = "\n  **Reported risk** · " + _public_prose(row["observation"], 400)
                 line += reason
-            if thread_url := (row.get("thread_delivery") or {}).get("url"):
-                line += f" · [Open review conversation]({thread_url})"
+            if thread_url:
+                line += note + f" · [Open review conversation]({thread_url})"
             anchor = _github_source(
                 manifest["repository"], location["sha"], location["path"], location["line"]
             )

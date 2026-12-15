@@ -512,8 +512,21 @@ async def _process_finding_delivery(store, app_auth, claim, *, grouped):
                 base_url=_GITHUB_API_URL.rstrip("/") + "/", headers=headers, timeout=20
             ) as client:
                 if grouped:
+                    from mira.core.thread_history import reuse_receipts
                     from mira.providers.github_finding_threads import deliver_finding_review
 
+                    # A closed or still-open conversation is not permission to drop a claim.
+                    # Recheck live ownership, revision, discussion and resolution under the lock.
+                    linked = {}
+                    if any(
+                        (e["verdict"].get("thread_history") or {}).get("reuse") for e in entries
+                    ):
+                        live = await provider.get_all_bot_threads(pr, author, discussion=True)
+                        linked = reuse_receipts(pr, entries, live)
+                        entries = [e for e in entries if e["key"] not in linked]
+                    if not entries:
+                        await asyncio.to_thread(finish, linked)
+                        return
                     # A preceding batch may have posted while this sender waited for the PR lock.
                     previous = await asyncio.to_thread(
                         store.previous_finding_threads, claim["repository"], pr.number, pr.head_sha
@@ -534,6 +547,7 @@ async def _process_finding_delivery(store, app_auth, claim, *, grouped):
                             manifest_url=manifest.get("url"),
                         ),
                     )
+                    receipts.update(linked)
                 else:
                     entry = entries[0]
                     receipt = await deliver_thread(
