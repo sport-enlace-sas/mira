@@ -70,6 +70,29 @@ class Promotion:
         )
 
 
+def _recorded_manifest(store, repo, number, job, base, head, manifest_id):
+    # A review with no new candidates has a trace and coverage but no queue.
+    if not manifest_id:
+        trace = store.review_trace(job) or {}
+        manifest_id = (trace.get("result") or {}).get("coverage_manifest_id")
+    report = store.review_coverage(manifest_id) if manifest_id else None
+    if (
+        report
+        and report.get("platform", "github") == "github"
+        and (
+            report.get("id"),
+            report.get("repository"),
+            report.get("pr_number"),
+            report.get("job_id"),
+            report.get("base_sha"),
+            report.get("head_sha"),
+        )
+        == (manifest_id, repo, number, job, base, head)
+    ):
+        return report
+    return None
+
+
 def _records(store, pr, snapshot, installation_id, paths):
     repo = f"{pr.owner}/{pr.repo}"
     # Old promotions have no explicit pin. Recover the oldest recorded candidate
@@ -78,20 +101,26 @@ def _records(store, pr, snapshot, installation_id, paths):
     anchor = store.state(key)
     if not anchor:
         original = store.rows(
-            "SELECT a.data FROM ai_finding_groups g JOIN ai_review_coverage a ON a.id=g.manifest_id "
-            "JOIN mira_review_jobs j ON j.id=g.job_id AND j.platform='github' AND j.owner=? AND j.repo=? "
-            "AND j.pr_number=g.pr_number AND j.installation_id=? AND j.head_sha=g.head_sha AND j.base_sha=g.base_sha "
-            "WHERE g.repository=? AND g.pr_number=? ORDER BY g.job_id,g.created_at LIMIT 1",
-            (pr.owner, pr.repo, installation_id, repo, pr.number),
+            "SELECT j.id,j.base_sha,j.head_sha,g.manifest_id FROM mira_review_jobs j "
+            "LEFT JOIN ai_finding_groups g ON g.job_id=j.id AND g.repository=? AND g.pr_number=j.pr_number "
+            "AND j.head_sha=g.head_sha AND j.base_sha=g.base_sha AND g.superseded_by='' "
+            "WHERE j.platform='github' AND j.owner=? AND j.repo=? AND j.installation_id=? "
+            "AND j.pr_number=? AND j.base_sha<>'' AND j.head_sha<>'' ORDER BY j.id, g.created_at DESC LIMIT 1",
+            (repo, pr.owner, pr.repo, installation_id, pr.number),
         )
-        previous = json.loads(original[0][0]) if original else None
         first = {"base_sha": pr.base_sha, "head_sha": pr.head_sha, "paths": sorted(paths)}
-        if previous and previous.get("inventory_complete"):
-            first = {
-                "base_sha": previous["base_sha"],
-                "head_sha": previous["head_sha"],
-                "paths": sorted(i["path"] for i in previous["files"]),
-            }
+        if original:
+            job, base, head, manifest_id = original[0]
+            if (base, head) != (pr.base_sha, pr.head_sha):
+                previous = _recorded_manifest(store, repo, pr.number, job, base, head, manifest_id)
+                # Even if the previous job is still queued, its pair owns the pin.
+                first = {
+                    "base_sha": base,
+                    "head_sha": head,
+                    "paths": sorted(i["path"] for i in previous["files"])
+                    if previous and previous.get("inventory_complete")
+                    else None,
+                }
         store.execute(
             "INSERT INTO ai_state(id,data) VALUES(?,?) ON CONFLICT(id) DO NOTHING",
             (key, json.dumps(first)),
@@ -103,19 +132,19 @@ def _records(store, pr, snapshot, installation_id, paths):
         section = parents[offset : offset + 200]
         slots = ",".join("?" for _ in section)
         rows = store.rows(
-            "SELECT j.head_sha,j.pr_number,g.manifest_id FROM mira_review_jobs j "
+            "SELECT j.head_sha,j.pr_number,j.id,j.base_sha,g.manifest_id FROM mira_review_jobs j "
             "LEFT JOIN ai_finding_groups g ON g.job_id=j.id AND g.repository=? AND g.head_sha=j.head_sha "
             "AND g.base_sha=j.base_sha AND g.pr_number=j.pr_number AND g.superseded_by='' "
             "WHERE j.platform='github' AND j.owner=? AND j.repo=? AND j.installation_id=? "
             f"AND j.pr_number<>? AND j.head_sha IN ({slots}) ORDER BY j.id DESC, g.created_at DESC",
             (repo, pr.owner, pr.repo, installation_id, pr.number, *section),
         )
-        for head, number, manifest_id in rows:
-            sources.setdefault((head, number), manifest_id)
+        for head, number, job, base, manifest_id in rows:
+            sources.setdefault((head, number), (job, base, manifest_id))
     matching = set()
-    for (head, number), manifest_id in sources.items():
-        if head == snapshot.equal_head and manifest_id:
-            meta = store.review_coverage(manifest_id)
+    for (head, number), (job, base, manifest_id) in sources.items():
+        if head == snapshot.equal_head:
+            meta = _recorded_manifest(store, repo, number, job, base, head, manifest_id)
             if (
                 meta
                 and meta.get("complete")
@@ -145,7 +174,7 @@ async def prepare_promotion(
         "removed_paths": [],
         "sources": [],
         "conflicts": [],
-        "history_unavailable": False,
+        "history_unavailable": snapshot.lineage_unavailable,
     }
     result = Promotion(summary)
     paths = {p.path for p in snapshot.paths}
@@ -158,8 +187,9 @@ async def prepare_promotion(
             anchor_base_sha=anchor["base_sha"],
             anchor_head_sha=anchor["head_sha"],
             scope_changed=(anchor["head_sha"], anchor["base_sha"]) != (pr.head_sha, pr.base_sha),
-            added_paths=sorted(paths - set(anchor["paths"])),
-            removed_paths=sorted(set(anchor["paths"]) - paths),
+            anchor_inventory_available=anchor["paths"] is not None,
+            added_paths=sorted(paths - set(anchor["paths"])) if anchor["paths"] is not None else [],
+            removed_paths=sorted(set(anchor["paths"] or []) - paths),
         )
     except Exception as exc:
         logger.warning("Promotion inventory unavailable (%s)", type(exc).__name__)
@@ -277,7 +307,7 @@ def _action(text: str):
     return negative, terms
 
 
-def _opposing(title, body, previous):
+def opposing(title, body, previous):
     prior, words = _action(previous)
     if prior is None or len(words) < 2:
         return False
@@ -313,7 +343,7 @@ def relate_findings(
             near = line and item["line"] and abs(line - item["line"]) <= 15
             if not near and not (same and not peer):
                 continue
-            if near and _opposing(title, item["body"], previous):
+            if near and opposing(title, item["body"], previous):
                 conflict = {
                     "path": item["path"],
                     "line": item["line"],

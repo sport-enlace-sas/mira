@@ -5054,3 +5054,46 @@ async def test_complete_retry_updates_the_exact_original_report_even_without_can
     assert second["complete"] and first["id"] != second["id"]
     assert second["id"] in current_report and first["id"] not in current_report
     mock_provider.post_comment.assert_not_awaited()
+
+
+async def test_pin_replaces_only_same_release_report_and_still_reviews_every_flow(
+    v4_review_job, mock_provider, mock_llm, monkeypatch
+):
+    from mira.ai.api import get_store
+    from mira.dashboard import api
+
+    monkeypatch.setenv("MIRA_PUBLIC_ORIGIN", "https://mira.example.test")
+    pr = replace(mock_provider.get_pr_info.return_value, head_branch="dev")
+    mock_provider.get_pr_info.return_value = pr
+    key = "promotion-pin:91:test/repo:1"
+    store = get_store(api._app_db)
+    store.set_state(key, {"base_sha": pr.base_sha, "head_sha": "d" * 40, "paths": ["old.py"]})
+    page = {}
+
+    async def update(pr, comment_id, markdown):
+        page[comment_id] = markdown
+
+    async def edit(pr, comment_id, rewrite, **kwargs):
+        page[comment_id] = rewrite(page[comment_id])
+        return page[comment_id] is not None
+
+    mock_provider.update_comment.side_effect = update
+    mock_provider.edit_audit_comment.side_effect = edit
+    first, _ = await v4_review_job("a", 865)
+    assert first["complete"] and first["promotion_review"]["scope_changed"]
+    assert "MIRA approval: BLOCKED" in page[1865]
+    store.set_state(
+        key,
+        {
+            "head_sha": pr.head_sha,
+            "base_sha": pr.base_sha,
+            "paths": [i["path"] for i in first["files"]],
+        },
+    )
+    second, _ = await v4_review_job("a", 865, fresh=True, generation=1)
+    assert second["complete"] and not second["promotion_review"]["scope_changed"]
+    assert first["counts"] == second["counts"] and first["counts"]["reviewed"] > 0
+    assert not any(g.get("reused") for g in second["groups"])
+    assert second["id"] in page[1865] and first["id"] not in page[1865]
+    assert "Promotion scope changed" not in page[1865]
+    mock_provider.post_comment.assert_not_awaited()

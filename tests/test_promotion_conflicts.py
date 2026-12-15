@@ -61,7 +61,12 @@ def test_opposite_suggestions_in_current_batch_and_existing_pr_are_held():
 
     positive = comment("Require visible action links")
     negative = comment("Do not require visible action links")
-    records = queue_records([positive, negative])
+    from mira.config import FilterConfig
+    from mira.core.noise_filter import filter_noise
+
+    drafts = filter_noise([positive, negative], FilterConfig())
+    assert len(drafts) == 2
+    records = queue_records(drafts)
     result = Promotion({"conflicts": []})
     relate_findings(result, PR, records, [])
     assert len(result.summary["conflicts"]) == 2

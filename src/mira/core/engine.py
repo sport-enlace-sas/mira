@@ -1997,7 +1997,10 @@ class ReviewEngine:
                 result.verification_pending = manifest["verification_pending"] = True
             records = {}
             if self._promotion:
-                manifest["promotion_review"] = self._promotion.summary
+                manifest["promotion_review"] = {
+                    **self._promotion.summary,
+                    "history_digest": self._promotion.digest(),
+                }
             if result.verification_candidates:
                 from mira.core.finding_work import queue_records
 
@@ -2005,7 +2008,10 @@ class ReviewEngine:
                 evidence = self._promotion or promotion.Promotion({"conflicts": []})
                 promotion.relate_findings(evidence, pr_info, records, self._prior_threads)
                 if evidence.summary["conflicts"]:
-                    manifest["promotion_review"] = evidence.summary
+                    manifest["promotion_review"] = {
+                        **(manifest.get("promotion_review") or {}),
+                        **evidence.summary,
+                    }
                 manifest["finding_queue"] = {
                     "counts": {
                         "queued": len(records),
@@ -2222,7 +2228,11 @@ class ReviewEngine:
             and not (result.failed_chunks or result.security_failures or result.dependency_failures)
         )
         replace_finding_report = bool(
-            (result.verification_candidates or recovered_coverage)
+            (
+                result.verification_candidates
+                or recovered_coverage
+                or (self._promotion and self.audit_generation > 0 and self._can_publish())
+            )
             and current_sha_already_recorded
             and placeholder_id
             and (self._can_publish() or self._historical_delivery_allowed())
@@ -4392,11 +4402,11 @@ class ReviewEngine:
 
         # Dedupe against still-open threads before self-critique, so we don't
         # spend critique calls on comments we'd discard anyway.
-        if scoped_evidence:
+        if scoped_evidence or self._defer_narrative:
             final_comments = review_evidence.drop_repeated_claims(
                 final_comments, self._prior_threads, audit
             )
-        if existing_comments and not scoped_evidence:
+        if existing_comments and not (scoped_evidence or self._defer_narrative):
             before_drop = final_comments
             final_comments = drop_already_posted(final_comments, existing_comments)
             _audit_stage(audit, "already_posted", before_drop, final_comments)

@@ -170,10 +170,105 @@ def test_read_git_lineage_uses_only_secondary_parents():
         if args[0] == "log":
             return f"{BASE} {SOURCE}\n{BASE} {'f' * 40}\n".encode()
         assert args[0] == "rev-parse"
-        return b"same\nsame\n"
+        return b"same\nsame\nother\n"
 
     import asyncio
 
     heads, equal = asyncio.run(merge_sources(fake_git, BASE, HEAD))
     assert heads == (SOURCE, "f" * 40)
     assert equal == SOURCE
+
+
+@pytest.mark.asyncio
+async def test_no_candidate_audits_keep_prior_pin_and_open_history(stores):
+    import json
+
+    from mira.core.promotion import prepare_promotion
+
+    db, store, _ = stores
+    snap = snapshot()
+    for number, head in [(7, SOURCE), (8, "e" * 40)]:
+        db.enqueue_review_job(
+            owner="acme",
+            repo="jobs",
+            pr_number=number,
+            head_sha=head,
+            pr_url="",
+            pr_title="Review",
+            installation_id=42,
+            is_private=True,
+        )
+        store.execute("UPDATE mira_review_jobs SET base_sha=? WHERE pr_number=?", (BASE, number))
+        job = store.rows("SELECT id FROM mira_review_jobs WHERE pr_number=?", (number,))[0][0]
+        manifest_id = f"without-queue-{number}"
+        store.save_review_coverage(
+            {
+                "id": manifest_id,
+                "created_at": 100,
+                "job_id": job,
+                "platform": "github",
+                "repository": "acme/jobs",
+                "pr_number": number,
+                "head_sha": head,
+                "base_sha": BASE,
+                "merge_base_sha": BASE,
+                "complete": True,
+                "policy_source": snap.policy_source,
+                "policy_digest": snap.policy_digest,
+                "inventory_complete": True,
+                "files": [{"path": "src/main.py"}],
+            }
+        )
+        store.execute(
+            "INSERT INTO ai_runs(id,created_at,job_id,data) VALUES(?,?,?,?)",
+            (
+                f"audit:{job}",
+                100,
+                str(job),
+                json.dumps({"result": {"coverage_manifest_id": manifest_id}}),
+            ),
+        )
+    info = await prepare_promotion(store, Provider(), PR, snap, 42, "mira")
+    assert info.summary["anchor_head_sha"] == "e" * 40
+    assert info.summary["scope_changed"]
+    assert info.summary["sources"][0]["mode"] == "identical"
+    assert info.summary["unresolved_source"] == 1
+    store.execute(
+        "UPDATE ai_runs SET data=?",
+        (json.dumps({"result": {"coverage_manifest_id": "without-queue-8"}}),),
+    )
+    mismatched = await prepare_promotion(store, Provider(), PR, snap, 42, "mira")
+    assert mismatched.summary["sources"][0]["mode"] == "related"
+
+
+@pytest.mark.asyncio
+async def test_failed_lineage_never_cancels_immutable_inventory_or_fetches_for_features(stores):
+    from mira.core.promotion import prepare_promotion
+    from mira.core.review_snapshot import release_sources
+
+    async def broken(*args):
+        raise TimeoutError("private Git data")
+
+    assert await release_sources(broken, replace(PR, head_branch="feature"), BASE) == (
+        (),
+        "",
+        False,
+    )
+    parents, equal, missing = await release_sources(broken, PR, BASE)
+    assert not parents and not equal and missing
+    snap = replace(snapshot(), merge_heads=parents, equal_head=equal, lineage_unavailable=missing)
+    review = await prepare_promotion(stores[1], Provider(), PR, snap, 42, "mira")
+    assert review.summary["history_unavailable"]
+    assert snap.diff == "exact patch" and len(snap.paths) == 2
+
+
+@pytest.mark.asyncio
+async def test_identical_earlier_parent_is_not_hidden_by_a_later_merge():
+    from mira.core.review_snapshot import merge_sources
+
+    async def fake(*args):
+        if args[0] == "log":
+            return f"{BASE} {SOURCE}\n{BASE} {'f' * 40}\n".encode()
+        return b"same\nother\nsame\n"
+
+    assert await merge_sources(fake, BASE, HEAD) == ((SOURCE, "f" * 40), "f" * 40)

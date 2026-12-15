@@ -209,7 +209,7 @@ def test_ordinary_suggestion_remains_advisory_but_security_needs_review():
     assert not sensitive.approval_allowed and "confirmed_findings" in sensitive.approval_reasons
 
 
-def test_changed_scope_is_visible_but_only_conflicting_history_requires_a_human():
+def test_changed_scope_and_conflicts_each_require_an_explicit_decision():
     promotion = {
         "anchor_base_sha": "c" * 40,
         "anchor_head_sha": "d" * 40,
@@ -224,7 +224,7 @@ def test_changed_scope_is_visible_but_only_conflicting_history_requires_a_human(
     }
     manifest = _manifest(promotion_review=promotion)
     clean = _assess(manifest)
-    assert clean.approval_allowed
+    assert not clean.approval_allowed and "scope_changed" in clean.approval_reasons
     report = _report(manifest, clean)
     cover, _, details = report.partition("<details>")
     assert "Promotion scope changed" in cover and "2 added" in cover and "1 removed" in cover

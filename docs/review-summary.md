@@ -13,3 +13,13 @@ Deliver verified GitHub findings as a native review on the audited commit. Its s
 Use the same comment for a revision's technical result and its later narrative. A narrative retry must preserve the verdict and links for the exact base and head commits. Keep an incomplete or failed narrative intelligible without generating another AI call for the cover.
 
 When changing the renderer, exercise the user-facing report with collapsed sections, the complete Markdown and a deferred update. Include clean, incomplete, security and large reports. Verify a backend-only change and a page reached by navigation even when its implementation lives in a different folder.
+
+## Release candidates and human decisions
+
+MIRA reviews the complete eligible diff for each captured base and head. A completed file inventory and the approval decision answer different questions. **MIRA approval: BLOCKED** means the review has unresolved work. **ELIGIBLE** is an advisory result for the displayed pair only. It never submits a GitHub approval. A separate agent must read the decision for the live base and head, respect branch protections and wait for CI.
+
+For same-repository promotions from dev, develop, development, staging, release or release/* into main, master, production, prod or staging, MIRA preserves the initial candidate. Changes on either side trigger a full review and a scope warning. To accept the new scope, open the latest coverage report in Advisory Jobs and choose **Pin current release and re-audit** as an administrator. Check both SHAs before confirming. The update and audit receipt are committed together with admission. A regular re-audit keeps the original pin. This does not freeze a Git branch or merge anything.
+
+MIRA checks first-parent merge ancestry against reviewed source heads and GitHub's merged PR metadata in the same installation. It feeds relevant discussions to specialists as untrusted evidence. Identical means that the merge base, resulting tree and exclusion policy agree with a completed source review. Squash and rebase can remove lineage. In that case MIRA still reviews the entire diff and never reconstructs an approval from a title. A history lookup failure leaves the audit blocked.
+
+New managed reviews continue to publish progress. Native review threads are released together once the verifier has handled every candidate, including retries. In-flight legacy groups keep their existing delivery mode. A conservative comparison of opposing recommendations on nearby lines asks a human to select the intended behavior and a regression test. The original code verdict remains available in the evidence. This comparison can miss paraphrases and cannot replace a product decision.

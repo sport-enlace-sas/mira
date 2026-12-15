@@ -15,7 +15,7 @@ import secrets
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC
@@ -1768,6 +1768,7 @@ class AppDatabase:
         trial_assignment: Assignment | None = None,
         trial_base: str = "",
         review_strategy: str = "",
+        on_admitted: Callable[[Any], None] | None = None,
     ) -> bool:
         """Queue each immutable pair once. Legacy jobs keep their head-only identity."""
         if trial_assignment and not re.fullmatch(r"[0-9a-f]{40}", trial_base):
@@ -1950,7 +1951,11 @@ class AppDatabase:
             return True
 
         with self._review_job_transaction(key) as cur:
-            return persist(cur)
+            admitted = persist(cur)
+            if admitted and on_admitted is not None:
+                # Commit coupled state before a worker can claim this exact generation.
+                on_admitted(cur)
+            return admitted
 
     def is_review_head_superseded(
         self, owner: str, repo: str, pr_number: int, head_sha: str, platform: str = "github"

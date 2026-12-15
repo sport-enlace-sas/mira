@@ -3,8 +3,10 @@ import { ArrowLeft } from "lucide-react"
 import { Link, useParams } from "react-router"
 
 import { FindingVerificationProgress } from "@/components/finding-verification-progress"
+import { Button } from "@/components/ui/button"
 import type { FindingQueue, FindingQueueStatus } from "@/lib/api/types"
-import { fetchJson } from "@/lib/api/http"
+import { fetchJson, postJson } from "@/lib/api/http"
+import { useAuth } from "@/lib/auth"
 import { useAsync, useDocumentTitle } from "@/lib/hooks"
 
 import { formatDateTime, formatDuration, TOKEN_FORMATTER } from "./advisory-format"
@@ -165,6 +167,18 @@ function EvidenceLinks({ sources, platform }: { sources?: RelatedReference[]; pl
 }
 
 interface CoverageManifest {
+  job_id?: number
+  promotion_review?: {
+    base_branch: string
+    head_branch: string
+    anchor_base_sha: string
+    anchor_head_sha: string
+    current_base_sha: string
+    current_head_sha: string
+    scope_changed: boolean
+    added_paths: string[]
+    removed_paths: string[]
+  }
   strategy_revision?: string
   audit_generation?: number
   review_version?: string
@@ -241,7 +255,67 @@ export function CoveragePaths({ rows, status }: { rows: CoverageEntry[]; status:
   )
 }
 
+export function ReleaseScope({ manifest, admin }: { manifest: CoverageManifest; admin: boolean }) {
+  const [state, setState] = useState<"idle" | "saving" | "queued" | "error">("idle")
+  const promotion = manifest.promotion_review
+  if (!promotion?.head_branch || !promotion.base_branch) return null
+  const { base_sha, head_sha } = manifest
+  const canPin = admin && promotion.scope_changed && manifest.platform === "github" &&
+    !!manifest.job_id && !manifest.validation && manifest.inventory_complete &&
+    promotion.current_base_sha === base_sha && promotion.current_head_sha === head_sha
+
+  async function pin() {
+    if (!canPin || state === "saving" || state === "queued") return
+    if (!window.confirm([
+      `Replace the pinned release for ${manifest.repository} #${manifest.pr_number}?`,
+      `Base SHA  ${base_sha}`, `Head SHA  ${head_sha}`,
+      "MIRA will queue a full re-audit. This action does not approve or merge the PR.",
+    ].join("\n"))) return
+    setState("saving")
+    try {
+      await postJson(`/api/review-coverage/${encodeURIComponent(manifest.id)}/pin-release`, { base_sha, head_sha })
+      setState("queued")
+    } catch {
+      setState("error")
+    }
+  }
+
+  return (
+    <section className="space-y-2 rounded-lg border bg-card p-3 text-sm" aria-labelledby="release-scope">
+      <h2 id="release-scope" className="font-semibold">
+        Release scope · {promotion.head_branch} → {promotion.base_branch}
+      </h2>
+      <p>{promotion.scope_changed ? "The reviewed commits differ from the pinned release." : "The reviewed commits match the pinned release."}</p>
+      <dl className="grid gap-x-4 gap-y-1 sm:grid-cols-[auto_minmax(0,1fr)]">
+        <dt>Pinned base at review</dt><dd className="break-all font-mono">{promotion.anchor_base_sha}</dd>
+        <dt>Pinned head at review</dt><dd className="break-all font-mono">{promotion.anchor_head_sha}</dd>
+        {promotion.scope_changed && <>
+          <dt>Reviewed base</dt><dd className="break-all font-mono">{promotion.current_base_sha}</dd>
+          <dt>Reviewed head</dt><dd className="break-all font-mono">{promotion.current_head_sha}</dd>
+        </>}
+      </dl>
+      {promotion.scope_changed && (
+        <details>
+          <summary className="cursor-pointer">Paths added ({promotion.added_paths.length}) and removed ({promotion.removed_paths.length})</summary>
+          <ul className="mt-2 space-y-1 break-all font-mono text-xs">
+            {promotion.added_paths.map(path => <li key={path}>+ {path}</li>)}
+            {promotion.removed_paths.map(path => <li key={path}>− {path}</li>)}
+          </ul>
+        </details>
+      )}
+      {canPin && state !== "queued" && (
+        <Button type="button" variant="outline" disabled={state === "saving"} onClick={() => void pin()}>
+          {state === "saving" ? "Checking release…" : "Pin current release and re-audit"}
+        </Button>
+      )}
+      {state === "queued" && <p role="status">Release pinned. A full re-audit is queued.</p>}
+      {state === "error" && <p role="alert" className="text-destructive">Couldn’t confirm this release. Check the latest PR review before retrying.</p>}
+    </section>
+  )
+}
+
 export function ReviewCoveragePage() {
+  const { user } = useAuth()
   const { reportId = "" } = useParams<{ reportId: string }>()
   const endpoint = "/api/review-coverage/" + encodeURIComponent(reportId)
   const [refresh, setRefresh] = useState(0)
@@ -317,6 +391,7 @@ export function ReviewCoveragePage() {
             )}
             <a href={endpoint} className="text-sm underline">View JSON manifest</a>
           </div>
+          {manifest.promotion_review && <ReleaseScope key={manifest.id} manifest={manifest} admin={!!user?.is_admin} />}
           {manifest.groups.length > 0 && (
             <details className="rounded-lg border bg-card p-3">
               <summary className="cursor-pointer font-medium">Batches by flow ({manifest.groups.length})</summary>
