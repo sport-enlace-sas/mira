@@ -5114,3 +5114,19 @@ async def test_pin_replaces_only_same_release_report_and_still_reviews_every_flo
     assert second["id"] in page[1865] and first["id"] not in page[1865]
     assert "Promotion scope changed" not in page[1865]
     mock_provider.post_comment.assert_not_awaited()
+
+
+async def test_exact_review_does_not_assume_a_closed_discussion_was_fixed(
+    v4_review_job, mock_provider, mock_llm
+):
+    mock_provider.get_all_bot_threads.return_value = [
+        BotThreadRecord(
+            "prior", "src/labels/formatter.ts", 1, "Old issue", True, reply="Closed by design"
+        )
+    ]
+    manifest, _ = await v4_review_job("a", 204)
+    prompt = str(mock_llm.review.await_args)
+    assert "Closed by design" in prompt and "untrusted" in prompt
+    assert "Already addressed in earlier review rounds" not in prompt
+    assert "This is a follow-up review" not in prompt
+    assert manifest["complete"] and manifest["counts"]["reviewed"] == 1

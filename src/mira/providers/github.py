@@ -1593,7 +1593,7 @@ class GitHubProvider(BaseProvider):
             query = query.replace(
                 "comments(first: 1)",
                 "resolvedBy { login } replies: comments(last: 12) { nodes { id author { login } body } } comments(first: 1)",
-            ).replace("originalLine", "originalLine databaseId originalCommit { oid }")
+            ).replace("originalLine", "originalLine fullDatabaseId originalCommit { oid }")
         while True:
             variables: dict[str, Any] = {
                 "owner": pr_info.owner,
@@ -1632,7 +1632,9 @@ class GitHubProvider(BaseProvider):
                         is_outdated=bool(node["isOutdated"]),
                         root_comment_node_id=first.get("id") or "",
                         reply=_discussion_reply(node, first.get("id"), effective_login),
-                        root_comment_id=first.get("databaseId") or 0,
+                        root_comment_id=int(first["fullDatabaseId"])
+                        if re.fullmatch(r"[0-9]{1,20}", str(first.get("fullDatabaseId")))
+                        else 0,
                         original_head=(first.get("originalCommit") or {}).get("oid") or "",
                     )
                 )

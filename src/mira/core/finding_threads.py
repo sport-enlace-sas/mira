@@ -524,9 +524,16 @@ async def _process_finding_delivery(store, app_auth, claim, *, grouped):
                         live = await provider.get_all_bot_threads(pr, author, discussion=True)
                         linked = reuse_receipts(pr, entries, live)
                         entries = [e for e in entries if e["key"] not in linked]
-                    if not entries:
-                        await asyncio.to_thread(finish, linked)
-                        return
+                    if linked:
+                        pending = tuple(e["key"] for e in entries)
+                        if (
+                            not await asyncio.to_thread(finish, linked, pending=pending)
+                            or not pending
+                        ):
+                            return
+                        owned = partial(
+                            store.is_finding_review_current, manifest_id, token, len(entries)
+                        )
                     # A preceding batch may have posted while this sender waited for the PR lock.
                     previous = await asyncio.to_thread(
                         store.previous_finding_threads, claim["repository"], pr.number, pr.head_sha
@@ -547,7 +554,6 @@ async def _process_finding_delivery(store, app_auth, claim, *, grouped):
                             manifest_url=manifest.get("url"),
                         ),
                     )
-                    receipts.update(linked)
                 else:
                     entry = entries[0]
                     receipt = await deliver_thread(

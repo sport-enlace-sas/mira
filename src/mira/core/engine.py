@@ -1492,7 +1492,11 @@ class ReviewEngine:
                     frozen_threads = await self.provider.get_all_bot_threads(
                         pr_info,
                         self.bot_name,
-                        **({"discussion": True} if self.trial_arm in {"v3", "v4"} else {}),
+                        **(
+                            {"discussion": True}
+                            if self._defer_narrative or self.trial_arm in {"v3", "v4"}
+                            else {}
+                        ),
                     )
                 rejection_lookup = None
                 if self._defer_narrative and self._review_snapshot is not None:
@@ -1619,7 +1623,11 @@ class ReviewEngine:
                     else await self.provider.get_all_bot_threads(
                         pr_info,
                         self.bot_name,
-                        **({"discussion": True} if self.trial_arm in {"v3", "v4"} else {}),
+                        **(
+                            {"discussion": True}
+                            if self._defer_narrative or self.trial_arm in {"v3", "v4"}
+                            else {}
+                        ),
                     )
                 )
                 prior_inventory_available = True
@@ -3499,7 +3507,13 @@ class ReviewEngine:
             pass
 
         valid_paths = {f.path for f in filtered}
-        base_existing = list(existing_comments) if existing_comments else []
+        # Exact audits must not inherit the legacy instruction that closed means fixed.
+        # Compare previous discussions as data, and route repeats only after verification.
+        if self._defer_narrative:
+            review_round, resolved_threads = 1, None
+        base_existing = (
+            list(existing_comments) if existing_comments and not self._defer_narrative else []
+        )
         from mira.ai.runtime import batch_limit
 
         semaphore = _asyncio.Semaphore(
@@ -3615,7 +3629,7 @@ class ReviewEngine:
                     )
                     discussion = (
                         review_evidence.discussion(self._prior_threads, chunk_valid_paths)
-                        if scoped_evidence
+                        if scoped_evidence or self._defer_narrative
                         else ""
                     )
                     if self._promotion:

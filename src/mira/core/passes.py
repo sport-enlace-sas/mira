@@ -1156,14 +1156,18 @@ async def _critique_verdicts(
             )
             item["required"].extend(["relation", "citations"])
             if discussion_count:
+                comparisons = {
+                    str(i + 1): {
+                        "type": "string",
+                        "enum": ["distinct", "repeat", "new_evidence", "uncertain"],
+                    }
+                    for i in range(discussion_count)
+                }
                 item["properties"]["comparison"] = {
-                    "type": "string",
-                    "enum": [
-                        "distinct",
-                        "new_evidence",
-                        "uncertain",
-                        *(f"repeat_{i + 1}" for i in range(discussion_count)),
-                    ],
+                    "type": "object",
+                    "properties": comparisons,
+                    "required": list(comparisons),
+                    "additionalProperties": False,
                 }
                 item["required"].append("comparison")
     try:

@@ -196,7 +196,9 @@ def project_finding_verification(
             match = decision.get("thread_history") or {}
             if (
                 match.get("reuse")
-                and receipt.get("status") == "existing"
+                and receipt.get("status") in {"existing", "posted"}
+                and match.get("pr_number") == manifest["pr_number"]
+                and match.get("original_head") == manifest["head_sha"]
                 and receipt.get("thread_id") == match.get("thread_id")
                 and receipt.get("comment_id") == match.get("comment_id")
                 and thread.get("url")

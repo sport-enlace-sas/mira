@@ -65,7 +65,9 @@ def test_renamed_closed_claim_rechecks_code_and_preserves_the_verdict():
     assert "Falso positivo" in prompt and "untrusted" in prompt
     assert "ENOENT" in prompt and "example" not in prompt
     for disposition in ["confirmed", "inconclusive", "rejected"]:
-        result = assess_history(history, {"disposition": disposition, "comparison": "repeat_1"})
+        result = assess_history(
+            history, {"disposition": disposition, "comparison": {"1": "repeat"}}
+        )
         assert result["disposition"] == disposition
         audit = result["thread_history"]
         assert audit["closure"] == "false_positive" and audit["comparison"] == "repeat"
@@ -115,7 +117,9 @@ def test_other_pr_changed_revision_outdated_or_different_trigger_is_not_silenced
         (prior(root_comment_id=0), PR.number),
     ]:
         history = compare(thread, number=number)["thread_history"]
-        decision = assess_history(history, {"disposition": "confirmed", "comparison": "repeat_1"})
+        decision = assess_history(
+            history, {"disposition": "confirmed", "comparison": {"1": "repeat"}}
+        )
         assert not decision["thread_history"].get("reuse")
     independent = replace(
         DRAFT, title="Guard mixed Unicode hosts", body="A combining mark splits an internal URL"
@@ -129,7 +133,7 @@ def test_open_prior_thread_survives_title_and_line_changes_without_skipping_veri
 
     history = compare(prior(is_resolved=False, reply=""))["thread_history"]
     assert history[0]["closure"] == "open"
-    result = assess_history(history, {"disposition": "confirmed", "comparison": "repeat_1"})
+    result = assess_history(history, {"disposition": "confirmed", "comparison": {"1": "repeat"}})
     assert result["thread_history"]["reuse"]
     assert result["disposition"] == "confirmed"
 
@@ -141,7 +145,7 @@ async def test_github_keeps_the_resolvers_reason_and_later_objections(monkeypatc
     provider = GitHubProvider("token")
     root = {
         "id": "root",
-        "databaseId": 91,
+        "fullDatabaseId": "4938274819",
         "author": {"login": "mira[bot]"},
         "body": "Original",
         "path": "f",
@@ -172,8 +176,8 @@ async def test_github_keeps_the_resolvers_reason_and_later_objections(monkeypatc
     query = AsyncMock(return_value=response)
     monkeypatch.setattr(provider, "_graphql_request", query)
     (thread,) = await provider.get_all_bot_threads(PR, "mira", discussion=True)
-    assert "resolvedBy" in query.await_args.args[0]
-    assert thread.original_head == PR.head_sha and thread.root_comment_id == 91
+    assert "resolvedBy" in query.await_args.args[0] and "fullDatabaseId" in query.await_args.args[0]
+    assert thread.original_head == PR.head_sha and thread.root_comment_id == 4938274819
     assert "Fixed in #7" in thread.reply and "Still broken" in thread.reply
     assert "bot text" not in thread.reply
 
@@ -185,7 +189,7 @@ async def test_pinned_verifier_compares_the_explanation_and_still_requires_code(
 
     model = AsyncMock()
     raw = json.loads(fv.decision(cites=[(fv.OWN, fv.CALLER, 2, "if validate(invoice):")]))
-    raw["verdicts"][0]["comparison"] = "repeat_1"
+    raw["verdicts"][0]["comparison"] = {"1": "repeat"}
     model.complete_with_tools.return_value = json.dumps(raw)
     finding = fv.candidate()
     previous = prior(
@@ -230,7 +234,9 @@ async def test_review_posts_only_new_claims_and_saves_every_receipt(stores, monk
     records = queue_records([draft])
     relate_findings(Promotion({"conflicts": []}), pr, records, [thread])
     context = next(iter(records.values()))["thread_history"]
-    decision = assess_history(context, {"disposition": "inconclusive", "comparison": "repeat_1"})
+    decision = assess_history(
+        context, {"disposition": "inconclusive", "comparison": {"1": "repeat"}}
+    )
     coord.verify_next(store, "inconclusive", thread_history=decision["thread_history"])
     if mixed:
         coord.verify_next(store, "confirmed")
@@ -273,7 +279,7 @@ def test_same_area_and_terms_but_a_new_trigger_cannot_be_routed_by_generic_words
         body="A build ships the wrong public directory assets after copying ENOENT messages.",
     )
     history = compare(prior(), changed)["thread_history"]
-    assert not assess_history(history, {"disposition": "confirmed", "comparison": "repeat_1"})[
+    assert not assess_history(history, {"disposition": "confirmed", "comparison": {"1": "repeat"}})[
         "thread_history"
     ]["reuse"]
 
@@ -284,7 +290,8 @@ def test_linked_receipt_is_counted_once_and_still_blocks_with_a_visible_reason()
     from mira.models import ThreadDecision
 
     decision = assess_history(
-        compare(prior())["thread_history"], {"disposition": "confirmed", "comparison": "repeat_1"}
+        compare(prior())["thread_history"],
+        {"disposition": "confirmed", "comparison": {"1": "repeat"}},
     )
     row = {
         "path": DRAFT.path,
@@ -330,3 +337,98 @@ def test_linked_receipt_is_counted_once_and_still_blocks_with_a_visible_reason()
     body = "\n".join(finding_check_lines(manifest, verdict, byte_budget=8000))
     assert "reported as a false positive" in body and "#discussion_r91" in body
     assert "versionados" not in body
+
+
+def test_repeated_across_multiple_pushes_prefers_the_verified_current_thread():
+    from mira.core.thread_history import assess_history
+
+    records = queue_records([DRAFT])
+    earlier = prior(thread_id="old", root_comment_id=83, original_head="d" * 40)
+    relate_findings(Promotion({"conflicts": []}), PR, records, [earlier, prior()])
+    context = next(iter(records.values()))["thread_history"]
+
+    def compare_with(previous, current):
+        return assess_history(
+            context, {"disposition": "confirmed", "comparison": {"1": current, "2": previous}}
+        )["thread_history"]
+
+    match = compare_with("repeat", "repeat")
+    assert match["reuse"] and match["thread_id"] == "thread"
+    assert not compare_with("repeat", "new_evidence")["reuse"]
+    assert not compare_with("repeat", "distinct")["reuse"]
+
+
+@pytest.mark.parametrize("receipt_status", ["posted", "existing"])
+def test_prior_posted_receipt_with_same_key_on_todays_sha_is_not_counted_as_new(receipt_status):
+    from mira.core.finding_delivery import project_finding_verification
+    from tests.test_finding_delivery import sample
+
+    manifest, detail, _ = sample(["confirmed"], new_format=True)
+    row = detail["items"][0]
+    row["verdict"]["thread_history"] = {
+        "thread_id": "t",
+        "comment_id": 91,
+        "reuse": True,
+        "closure": "intentional",
+        "pr_number": 14,
+        "original_head": detail["head_sha"],
+        "comparison": "repeat",
+    }
+    receipt = {"status": receipt_status, "thread_id": "t", "comment_id": 91, "surface": "inline"}
+    projected, verdict = project_finding_verification(manifest, detail, threads={"0": receipt})
+    assert projected["finding_verification"]["verdicts"][0]["thread_delivery"]["linked"]
+    assert not verdict.groups["new"] and len(verdict.groups["prior"]) == 1
+    assert not verdict.approval_allowed
+
+
+async def test_retry_freezes_linked_items_before_the_first_github_write(stores, monkeypatch):
+    from types import SimpleNamespace
+
+    from mira.core import finding_threads
+    from mira.core.thread_history import assess_history
+    from mira.providers import github_finding_threads
+
+    _, store, _ = stores
+    first, second = coord.admit(stores, "retry", [DRAFT.title, "Fresh risk"])
+    pr = replace(PR, number=7, head_sha="a" * 40)
+    thread = prior(path="src/main.py", line=1, original_head=pr.head_sha)
+    records = queue_records([replace(DRAFT, path=thread.path, line=1)])
+    relate_findings(Promotion({"conflicts": []}), pr, records, [thread])
+    history = next(iter(records.values()))["thread_history"]
+    decision = assess_history(history, {"disposition": "confirmed", "comparison": {"1": "repeat"}})
+    coord.verify_next(store, "confirmed", thread_history=decision["thread_history"])
+    coord.verify_next(store, "confirmed")
+    publish = AsyncMock(
+        side_effect=[
+            TimeoutError(),
+            {
+                second: {
+                    "status": "existing",
+                    "comment_id": 92,
+                    "thread_id": "t2",
+                    "surface": "inline",
+                }
+            },
+        ]
+    )
+    live = AsyncMock(side_effect=[[thread], [replace(thread, reply="Changed after delivery")]])
+    monkeypatch.setattr(github_finding_threads, "deliver_finding_review", publish)
+    monkeypatch.setattr(finding_threads.GitHubProvider, "get_all_bot_threads", live)
+    auth = SimpleNamespace(
+        get_bot_identity=AsyncMock(return_value="reviewer"),
+        get_installation_token=AsyncMock(return_value="fixture"),
+    )
+    claim = store.claim_finding_review()
+    await finding_threads.process_finding_review(store, auth, claim)
+    assert store.finding_thread_deliveries("retry")[first]["status"] == "existing"
+    with store.transaction(write=True) as cur:
+        cur.execute("UPDATE ai_finding_threads SET available_at=0 WHERE status='queued'")
+    retry = store.claim_finding_review()
+    assert [e["candidate_key"] for e in retry["entries"]] == [second]
+    await finding_threads.process_finding_review(store, auth, retry)
+    assert publish.await_count == 2
+    assert (
+        publish.await_args_list[0].kwargs["review_marker"]
+        == publish.await_args_list[1].kwargs["review_marker"]
+    )
+    assert store.finding_thread_deliveries("retry")[second]["comment_id"] == 92
