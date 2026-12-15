@@ -265,7 +265,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
                 )
             cur.execute(
                 self.sql(
-                    "SELECT t.candidate_key,c.candidate_data,c.status,c.verdict,t.attempt "
+                    "SELECT t.candidate_key,c.candidate_data,c.status,c.verdict,t.attempt,t.delivery "
                     "FROM ai_finding_threads t JOIN ai_finding_candidates c "
                     "ON c.manifest_id=t.manifest_id AND c.candidate_key=t.candidate_key "
                     + _REVIEW_MEMBERS
@@ -338,9 +338,12 @@ class FindingThreadOutbox(FindingVerificationQueue):
             token = uuid4().hex
             entries = []
             references = self._register_finding_thread_refs(cur, repo, number, head, keys)
-            for key, candidate, status, verdict, attempt in rows:
+            for key, candidate, status, verdict, attempt, delivery in rows:
                 entries.append(
                     {
+                        "history_checked": bool(
+                            delivery and json.loads(delivery).get("history_checked")
+                        ),
                         "candidate_key": key,
                         "candidate": json.loads(candidate),
                         "status": status,
@@ -460,17 +463,26 @@ class FindingThreadOutbox(FindingVerificationQueue):
             owned = {row[0] for row in cur.fetchall()}
             if not owned:
                 return False
-            if (
-                not receipts
-                or owned != receipts.keys() | set(pending)
-                or receipts.keys() & set(pending)
-            ):
+            if owned != receipts.keys() | set(pending) or receipts.keys() & set(pending):
                 raise ValueError("Incomplete finding review receipts")
             if pending:
                 # Freeze reused conversations before the first network write. Keep
                 # the original marker and lease for the remaining native delivery.
                 if any(r["status"] != "existing" for r in receipts.values()):
                     raise ValueError("Only verified existing threads may be split out")
+                # After a lost GitHub response always reconcile these actual submissions.
+                # A later edit or re-closure must never route them to an earlier thread.
+                cur.executemany(
+                    self.sql(
+                        "UPDATE ai_finding_threads SET delivery=? WHERE manifest_id=? AND candidate_key=? AND claim_token=?"
+                    ),
+                    [
+                        (json.dumps({"history_checked": True}), manifest_id, key, token)
+                        for key in pending
+                    ],
+                )
+                if not receipts:
+                    return True
                 cur.execute(
                     self.sql(
                         "SELECT repository,pr_number,head_sha FROM ai_finding_groups WHERE manifest_id=?"

@@ -337,6 +337,8 @@ def test_linked_receipt_is_counted_once_and_still_blocks_with_a_visible_reason()
     body = "\n".join(finding_check_lines(manifest, verdict, byte_budget=8000))
     assert "reported as a false positive" in body and "#discussion_r91" in body
     assert "versionados" not in body
+    assert "remains open" not in verdict.reason
+    assert "resolve 1 prior" not in body.lower()
 
 
 def test_repeated_across_multiple_pushes_prefers_the_verified_current_thread():
@@ -381,7 +383,10 @@ def test_prior_posted_receipt_with_same_key_on_todays_sha_is_not_counted_as_new(
     assert not verdict.approval_allowed
 
 
-async def test_retry_freezes_linked_items_before_the_first_github_write(stores, monkeypatch):
+@pytest.mark.parametrize("initial_match", [True, False])
+async def test_retry_freezes_linked_items_before_the_first_github_write(
+    stores, monkeypatch, initial_match
+):
     from types import SimpleNamespace
 
     from mira.core import finding_threads
@@ -411,7 +416,26 @@ async def test_retry_freezes_linked_items_before_the_first_github_write(stores, 
             },
         ]
     )
-    live = AsyncMock(side_effect=[[thread], [replace(thread, reply="Changed after delivery")]])
+    changed = replace(thread, is_resolved=False)
+    live = AsyncMock(side_effect=[[thread], [changed]] if initial_match else [[changed], [thread]])
+    if not initial_match:
+        publish.side_effect = [
+            TimeoutError(),
+            {
+                first: {
+                    "status": "existing",
+                    "thread_id": "new-t",
+                    "surface": "inline",
+                    "comment_id": 100,
+                },
+                second: {
+                    "status": "existing",
+                    "thread_id": "t2",
+                    "surface": "inline",
+                    "comment_id": 92,
+                },
+            },
+        ]
     monkeypatch.setattr(github_finding_threads, "deliver_finding_review", publish)
     monkeypatch.setattr(finding_threads.GitHubProvider, "get_all_bot_threads", live)
     auth = SimpleNamespace(
@@ -420,13 +444,20 @@ async def test_retry_freezes_linked_items_before_the_first_github_write(stores, 
     )
     claim = store.claim_finding_review()
     await finding_threads.process_finding_review(store, auth, claim)
-    assert store.finding_thread_deliveries("retry")[first]["status"] == "existing"
+    assert store.finding_thread_deliveries("retry")[first]["status"] == (
+        "existing" if initial_match else "queued"
+    )
     with store.transaction(write=True) as cur:
         cur.execute("UPDATE ai_finding_threads SET available_at=0 WHERE status='queued'")
     retry = store.claim_finding_review()
-    assert [e["candidate_key"] for e in retry["entries"]] == [second]
+    assert [e["candidate_key"] for e in retry["entries"]] == (
+        [second] if initial_match else [first, second]
+    )
     await finding_threads.process_finding_review(store, auth, retry)
-    assert publish.await_count == 2
+    assert publish.await_count == 2 and live.await_count == 1
+    assert store.finding_thread_deliveries("retry")[first]["comment_id"] == (
+        91 if initial_match else 100
+    )
     assert (
         publish.await_args_list[0].kwargs["review_marker"]
         == publish.await_args_list[1].kwargs["review_marker"]

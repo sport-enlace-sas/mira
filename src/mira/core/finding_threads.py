@@ -517,14 +517,18 @@ async def _process_finding_delivery(store, app_auth, claim, *, grouped):
 
                     # A closed or still-open conversation is not permission to drop a claim.
                     # Recheck live ownership, revision, discussion and resolution under the lock.
-                    linked = {}
-                    if any(
-                        (e["verdict"].get("thread_history") or {}).get("reuse") for e in entries
-                    ):
+                    unchecked = {
+                        row["candidate_key"]
+                        for row in rows
+                        if not row.get("history_checked")
+                        and (row["verdict"].get("thread_history") or {}).get("reuse")
+                    }
+                    if unchecked:
                         live = await provider.get_all_bot_threads(pr, author, discussion=True)
-                        linked = reuse_receipts(pr, entries, live)
+                        linked = reuse_receipts(
+                            pr, [e for e in entries if e["key"] in unchecked], live
+                        )
                         entries = [e for e in entries if e["key"] not in linked]
-                    if linked:
                         pending = tuple(e["key"] for e in entries)
                         if (
                             not await asyncio.to_thread(finish, linked, pending=pending)

@@ -1041,7 +1041,7 @@ def _technical_assessment(
         count = len(groups["prior"])
         block(
             "prior_findings",
-            f"{count} prior {'finding remains' if count == 1 else 'findings remain'} open",
+            f"{count} prior {'finding needs' if count == 1 else 'findings need'} attention",
         )
     # Ordinary suggestions and nitpicks remain advisory. A confirmed queue
     # verdict must still block even if a prior thread absorbed its display row.
@@ -1200,9 +1200,15 @@ def prior_finding_records(
 def _decision_lines(
     groups: dict[str, list[_FindingDecision]], manifest: dict, *, byte_budget: int
 ) -> list[str]:
+    decision_labels = dict(_DECISION_LABELS)
+    if any(
+        (row.get("thread_delivery") or {}).get("linked")
+        for row in _queue_rows(manifest.get("finding_verification") or {}).values()
+    ):
+        decision_labels["prior"] = "Prior findings needing attention"
     lines = [
         "",
-        " · ".join(f"**{label}:** {len(groups[key])}" for key, label in _DECISION_LABELS.items()),
+        " · ".join(f"**{label}:** {len(groups[key])}" for key, label in decision_labels.items()),
     ]
     if not any(groups.values()):
         return lines
@@ -1220,7 +1226,7 @@ def _decision_lines(
     )
     for key, items in groups.items():
         if items:
-            lines.append(items[0].markdown(_DECISION_LABELS[key], preview_budget))
+            lines.append(items[0].markdown(decision_labels[key], preview_budget))
     remaining = sum(max(0, len(items) - 1) for items in groups.values())
     if remaining:
         lines.extend(
@@ -1230,7 +1236,7 @@ def _decision_lines(
         shown = 0
         for key, items in groups.items():
             for item in items[1:]:
-                line = item.markdown(_DECISION_LABELS[key], byte_budget - size)
+                line = item.markdown(decision_labels[key], byte_budget - size)
                 size += len(line.encode()) + 1
                 if size > byte_budget:
                     break
@@ -1661,7 +1667,11 @@ def _approval_actions(verdict: TechnicalVerdict, manifest: dict) -> list[str]:
     author = []
     if reasons & {"confirmed_findings", "unanchorable"}:
         author.append("address the confirmed findings")
-    if prior := len(verdict.groups["prior"]):
+    verified = _queue_rows(manifest.get("finding_verification") or {})
+    if prior := sum(
+        verified.get(item.key, {}).get("queue_status") != "confirmed"
+        for item in verdict.groups["prior"]
+    ):
         author.append(f"resolve {prior} prior finding{'s' if prior != 1 else ''} with evidence")
     if author:
         lines.append("- **Author** · " + " and ".join(author).capitalize() + ".")

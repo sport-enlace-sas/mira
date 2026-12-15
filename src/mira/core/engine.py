@@ -1954,7 +1954,7 @@ class ReviewEngine:
                 continue
             if thread.is_resolved:
                 status = "resolved_before_audit"
-                reason = "The review thread was already resolved before this audit; the cause was not re-adjudicated."
+                reason = "The conversation was closed before this audit. Current findings are verified separately."
                 group = historical_resolved_threads
             else:
                 status = "unverifiable"
