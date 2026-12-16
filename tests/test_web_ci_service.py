@@ -23,7 +23,16 @@ async def test_missing_secrets_leave_server_and_auditor_untouched(monkeypatch):
     assert configure(app, Mock(), Mock()) is None
     monkeypatch.setenv("RAILWAY_ENVIRONMENT_ID", "test-environment")
     assert configure(app, None, Mock()) is None
-    assert configure(app, Mock(), Mock()) is not None
+    monkeypatch.delenv("MIRA_WEB_CHECKPOINT_REVISION", raising=False)
+    recovery = configure(app, Mock(), Mock())
+    assert recovery is not None
+    assert len(app.routes) == before
+    assert not recovery.worker.railway.configured
+    await recovery.client.aclose()
+    monkeypatch.setenv("MIRA_WEB_CHECKPOINT_REVISION", "key@2026-12-16T21:21:43.265Z")
+    enabled = configure(app, Mock(), Mock())
+    assert enabled is not None and enabled.worker.railway.configured
+    await enabled.client.aclose()
     assert any(r.path == "/github/ci/web" for r in app.routes)
 
 
@@ -138,6 +147,7 @@ async def test_runner_authentication_requires_explicit_opt_in_and_refreshes(monk
     db = Mock()
     db.get_repo.return_value = SimpleNamespace(installation_id=123)
     assert configure(app, auth, db) is None
+    monkeypatch.setenv("MIRA_WEB_CHECKPOINT_REVISION", "key@2026-12-16T21:21:43.265Z")
     monkeypatch.setenv("MIRA_WEB_RUNNER_APP", "1")
     pilot = configure(app, auth, db)
     assert pilot is not None

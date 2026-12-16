@@ -8,7 +8,7 @@ from typing import Any
 from mira.db.postgres import connect
 
 CAP_CENTS = 1000
-PREFLIGHT_CENTS = 550  # Cumulative supervised Web trials, including egress.
+PREFLIGHT_CENTS = 700  # USD 5.50 prior trials + 1.50 checkpoint build and supervised test.
 RESERVE_CENTS = 150
 _LOCK = 627012151
 _COLUMNS = "run_id, attempt, pr, source, base, revision"
