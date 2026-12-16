@@ -7,7 +7,7 @@ from typing import Any
 
 from mira.db.postgres import connect
 
-CAP_CENTS = 1000
+CAP_CENTS = 2000
 PREFLIGHT_CENTS = 850  # USD 7 prior allocation + 1.50 preinstalled image and replay.
 RESERVE_CENTS = 150
 _LOCK = 627012151
