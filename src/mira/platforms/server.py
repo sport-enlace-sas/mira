@@ -828,6 +828,8 @@ def create_app(
             if app_auth is not None:
                 await stack.enter_async_context(_review_loop_watchdog())
             await stack.enter_async_context(lifespan(app))
+            if web_pilot is not None:
+                await stack.enter_async_context(web_pilot.lifespan())
             yield
 
     app = FastAPI(title="Mira", lifespan=watched_lifespan)
@@ -932,8 +934,10 @@ def create_app(
             )
             return _json_status(status)
 
-    from mira.dashboard.api import register_dashboard
+    from mira.dashboard.api import _app_db, register_dashboard
+    from mira.web_ci.service import configure as configure_web_pilot
 
+    web_pilot = configure_web_pilot(app, app_auth, _app_db)
     register_dashboard(app)
 
     # UI dist resolution order: env override → Docker image path → repo-local.
