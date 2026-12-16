@@ -7,44 +7,54 @@ from urllib.parse import urlparse
 
 import httpx
 
-# https://docs.railway.com/sandboxes#pricing and /sandboxes/http-api
-# 24 vCPU and 24 GB at full use cost < USD 1.01 for 30 min. The guest stops
-# the runner if the interface counter reaches 1 GB. A USD 1.75 reservation is never recycled.
+# https://docs.railway.com/sandboxes#checkpoints and /sandboxes/http-api
+# A 30 minute guest at full capacity costs under USD 1.01 in compute. The runner
+# stops at 1 GB of observed egress. Reservations survive failure and restart.
 BACKBOARD = "https://backboard.railway.com"
-# Project admin credentials never enter the guest. Do not give the runner sudo,
-# access to the Docker group, or a second job. Require a readable egress counter.
-BOOTSTRAP = r"""
+CHECKPOINT = "mira-web-v1-b5f5feed07c4"
+# Check the clean guest before asking GitHub for credentials. Repeat those
+# preconditions at launch. A checkpoint never contains a registered runner.
+VERIFY_SEED = r"""
 set -eu
 test "$(id -u)" = 0
 test "$(uname -m)" = x86_64
-export DEBIAN_FRONTEND=noninteractive
-# Railway's Linux kernel lacks CONFIG_NET_SCHED. Monitor the network device
-# from the supervisor, outside the unprivileged runner and its process tree.
-iface=$(ip -4 route show default | awk 'NR == 1 {print $5}')
-meter=/sys/class/net/$iface/statistics/tx_bytes
-test -n "$iface" && test -r "$meter" || exit 1
-# The standard Ubuntu image does not include ICU, required by Runner.Listener.
-icu=$(apt-cache search '^libicu[0-9]+$' | awk 'NR==1 {print $1}')
-if test -z "$icu"; then
-  apt-get update -qq
-  icu=$(apt-cache search '^libicu[0-9]+$' | awk 'NR==1 {print $1}')
-fi
-test -n "$icu"
-# actions/cache uses zstd on Linux when available. Only ICU is required by the runner.
-apt-get install --no-install-recommends -y -qq "$icu" zstd || apt-get install --no-install-recommends -y -qq "$icu"
-useradd --create-home --shell /bin/bash miraweb
-cd /home/miraweb
-curl -fsSL --max-time 90 -o runner.tgz https://github.com/actions/runner/releases/download/v2.339.0/actions-runner-linux-x64-2.339.0.tar.gz
+test "$(cat /opt/mira-web/image)" = "__CHECKPOINT__"
+cd /opt/mira-web
 echo 'f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599  runner.tgz' | sha256sum -c -
-runuser -u miraweb -- tar xzf runner.tgz
-rm runner.tgz
+echo '030211139514896803ad41b4a3e95dfd1b8c61ceea9e7a6bd30e23a09f0cd202  restore.sh' | sha256sum -c -
+test -x restore.sh
+test -x node/bin/node
 command -v git >/dev/null
+command -v bwrap >/dev/null
 command -v setpriv >/dev/null
 command -v pkill >/dev/null
 if test -S /var/run/docker.sock && runuser -u miraweb -- test -w /var/run/docker.sock; then
   exit 1
 fi
-timeout -k 10s 22m runuser -u miraweb -- setpriv --no-new-privs env -i HOME=/home/miraweb USER=miraweb PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 ./run.sh --jitconfig "$JIT_CONFIG" &
+cd /home/miraweb
+test -d mira-web-pnpm/data/pnpm/store
+for path in .runner .credentials .credentials_rsaparams .env .git _work _diag run.sh; do
+  test ! -e "$path" && test ! -L "$path" || exit 1
+done
+""".replace("__CHECKPOINT__", CHECKPOINT)
+
+BOOTSTRAP = (
+    VERIFY_SEED
+    + r"""
+# The network meter belongs to root, outside the unprivileged runner tree.
+iface=$(ip -4 route show default | awk 'NR == 1 {print $5}')
+meter=/sys/class/net/$iface/statistics/tx_bytes
+test -n "$iface" && test -r "$meter" || exit 1
+runuser -u miraweb -- tar xzf /opt/mira-web/runner.tgz
+# setup-node looks up versions in the runner tool cache. The temp directory
+# is wiped by GitHub, so the job hook moves the package store into place later.
+tools=_work/_tool/node/24.24.0
+runuser -u miraweb -- mkdir -p "$tools"
+mv /opt/mira-web/node "$tools/x64"
+touch "$tools/x64.complete"
+timeout -k 10s 22m runuser -u miraweb -- setpriv --no-new-privs env -i \
+  HOME=/home/miraweb USER=miraweb PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
+  ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/mira-web/restore.sh ./run.sh --jitconfig "$JIT_CONFIG" &
 pid=$!
 unset JIT_CONFIG
 while kill -0 "$pid" 2>/dev/null; do
@@ -56,6 +66,7 @@ while kill -0 "$pid" 2>/dev/null; do
 done
 wait "$pid"
 """
+)
 
 
 class Railway:
@@ -97,6 +108,36 @@ class Railway:
     async def empty(self) -> bool:
         return not await self.live()
 
+    async def verify_checkpoint(self) -> None:
+        # Railway restores by mutable name. Check the environment and the pinned
+        # provider ID on both sides of creation, before handing over a JIT token.
+        pinned = os.getenv("MIRA_WEB_CHECKPOINT_ID")
+        if not pinned or not self.environment:
+            raise RuntimeError("Web checkpoint is not configured")
+        response = await self.graphql(
+            """query($env:String!) {
+                sandboxCheckpoints(environmentId:$env) { id key environmentId }
+            }""",
+            env=self.environment,
+        )
+        images = [c for c in response["sandboxCheckpoints"] if c["key"] == CHECKPOINT]
+        if (
+            len(images) != 1
+            or images[0]["id"] != pinned
+            or images[0]["environmentId"] != self.environment
+        ):
+            raise RuntimeError("Missing or replaced Web checkpoint")
+
+    async def verify_guest(self, vm: str) -> None:
+        result = await self.shell(
+            vm,
+            "POST",
+            "/http/exec",
+            json={"command": VERIFY_SEED, "timeoutSec": 8, "wait": True},
+        )
+        if result.get("exitCode") != 0 or result.get("timedOut") or result.get("running"):
+            raise RuntimeError("Web checkpoint preflight failed")
+
     async def create(self) -> str:
         # Never replay this mutation on a timeout. The queue remains in creating.
         data = await self.graphql(
@@ -105,6 +146,7 @@ class Railway:
         """,
             input={
                 "environmentId": self.environment,
+                "template": {"name": CHECKPOINT},
                 "idleTimeoutMinutes": 2,
                 "networkIsolation": "ISOLATED",
                 "resources": {"cpu": 24, "memoryGB": 24},

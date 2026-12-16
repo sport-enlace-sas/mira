@@ -1,4 +1,6 @@
 import json
+import subprocess
+from pathlib import Path
 
 import httpx
 import pytest
@@ -19,6 +21,7 @@ async def test_create_is_bounded_isolated_and_scoped_to_the_reviewer(monkeypatch
         assert "sandboxCreate" in body["query"]
         assert body["variables"]["input"] == {
             "environmentId": "test-environment",
+            "template": {"name": "mira-web-v1-b5f5feed07c4"},
             "idleTimeoutMinutes": 2,
             "networkIsolation": "ISOLATED",
             "resources": {"cpu": 24, "memoryGB": 24},
@@ -84,9 +87,9 @@ async def test_gateway_runs_one_unprivileged_runner_without_admin_tokens():
         assert "command -v git" in payload["command"]
         assert "sha256sum" in payload["command"]
         assert "statistics/tx_bytes" in payload["command"]
-        assert "libicu" in payload["command"]
-        assert 'apt-get install --no-install-recommends -y -qq "$icu" zstd' in payload["command"]
-        assert payload["command"].index(" zstd") < payload["command"].index("./run.sh")
+        assert "apt-get" not in payload["command"]
+        assert "curl " not in payload["command"]
+        assert "ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/mira-web/restore.sh" in payload["command"]
         assert "1000000000" in payload["command"]
         assert "--no-new-privs" in payload["command"]
         assert "abc123" not in payload["command"]
@@ -155,3 +158,99 @@ async def test_reconcile_only_the_runner_for_this_reservation():
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         assert await Runners(client, "org").lookup(RUN) == 456
+
+
+async def test_checkpoint_requires_a_unique_pinned_environment_image(monkeypatch):
+    from mira.web_ci.railway import Railway
+
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT_ID", "production")
+    monkeypatch.setenv("MIRA_WEB_CHECKPOINT_ID", "pinned")
+    image = {"key": "mira-web-v1-b5f5feed07c4", "id": "pinned", "environmentId": "production"}
+    images = [image]
+
+    def respond(request):
+        payload = json.loads(request.content)
+        assert "sandboxCheckpoints(" in payload["query"]
+        assert payload["variables"] == {"env": "production"}
+        return httpx.Response(200, json={"data": {"sandboxCheckpoints": images}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        r = Railway(client, "project")
+        await r.verify_checkpoint()
+        for images in (
+            [],
+            [image, image],
+            [{**image, "id": "new"}],
+            [{**image, "key": "other"}],
+            [{**image, "environmentId": "other"}],
+        ):
+            with pytest.raises(RuntimeError):
+                await r.verify_checkpoint()
+        monkeypatch.delenv("MIRA_WEB_CHECKPOINT_ID")
+        with pytest.raises(RuntimeError):
+            await Railway(client, "project").verify_checkpoint()
+
+
+async def test_restored_guest_is_checked_without_registration_secrets():
+    from unittest.mock import AsyncMock
+
+    from mira.web_ci.railway import Railway
+
+    async with httpx.AsyncClient() as client:
+        r = Railway(client, "sealed-token")
+        check = AsyncMock(return_value={"exitCode": 0, "running": False})
+        r.shell = check
+        await r.verify_guest("vm")
+        assert check.call_args.args == ("vm", "POST", "/http/exec")
+        data = check.call_args.kwargs["json"]
+        assert data["wait"] is True and data["timeoutSec"] <= 30
+        assert not data.get("env")
+        cmd = data["command"]
+        for term in (
+            ".credentials",
+            ".runner",
+            "_work",
+            "sha256sum",
+            "mira-web-pnpm",
+            "docker.sock",
+        ):
+            assert term in cmd
+        assert "JIT_CONFIG" not in cmd and "sealed-token" not in cmd
+        subprocess.run(["bash", "-n"], input=cmd, text=True, check=True)
+        for bad in ({}, {"exitCode": 1}, {"exitCode": 0, "timedOut": True}, {"running": True}):
+            check.return_value = bad
+            with pytest.raises(RuntimeError):
+                await r.verify_guest("vm")
+
+
+def test_checkpoint_recipe_and_cache_handoff(tmp_path):
+    from mira.web_ci.railway import BOOTSTRAP
+
+    root = Path(__file__).resolve().parents[1] / "deploy"
+    recipe = (root / "prepare-web-checkpoint.sh").read_text()
+    hook = root / "restore-web-cache.sh"
+    for script in (recipe, hook.read_text(), BOOTSTRAP):
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+    for marker in (
+        "sha256sum -c",
+        "sha512sum -c",
+        "pnpm-lock.yaml",
+        "--config.ignore-scripts=true",
+        "fetch",
+    ):
+        assert marker in recipe
+    assert all(
+        x not in recipe for x in ("JIT_CONFIG", "git clone", "GITHUB_TOKEN", "RAILWAY_TOKEN")
+    )
+    home = tmp_path / "home"
+    seed = home / "mira-web-pnpm" / "data" / "pnpm" / "store"
+    seed.mkdir(parents=True)
+    (seed / "pkg").write_text("pinned")
+    temp = home / "_work" / "_temp"
+    temp.mkdir(parents=True)
+    env = {"HOME": str(home), "RUNNER_TEMP": str(temp)}
+    assert subprocess.run(["bash", str(hook)], env={**env, "RUNNER_TEMP": "/tmp"}).returncode
+    subprocess.run(["bash", str(hook)], env=env, check=True)
+    assert (temp / "mira-web-pnpm/data/pnpm/store/pkg").read_text() == "pinned"
+    assert not seed.exists()
+    assert subprocess.run(["bash", str(hook)], env=env).returncode

@@ -108,3 +108,31 @@ async def test_jit_registration_timeout_reconciles_by_exact_label():
     w.runners.lookup.assert_awaited_once_with(RUN)
     w.runners.remove.assert_awaited_once_with(88)
     w.queue.finish.assert_called_once_with(RUN, "failed")
+
+
+async def test_missing_checkpoint_never_enters_ambiguous_creation():
+    w = worker()
+    w.railway.verify_checkpoint.side_effect = RuntimeError("missing image")
+    with pytest.raises(RuntimeError, match="missing image"):
+        await w.execute(RUN)
+    w.queue.creating.assert_not_called()
+    w.railway.create.assert_not_awaited()
+    w.runners.jit.assert_not_awaited()
+    w.queue.finish.assert_called_once_with(RUN, "failed")
+
+
+async def test_stale_image_cannot_register_a_runner():
+    for replaced in (True, False):
+        w = worker()
+        w.runners.lookup.return_value = None
+        if replaced:
+            w.railway.verify_checkpoint.side_effect = [None, RuntimeError("replaced image")]
+        else:
+            w.railway.verify_guest.side_effect = RuntimeError("dirty image")
+        with pytest.raises(RuntimeError, match="image"):
+            await w.execute(RUN)
+        w.railway.create.assert_awaited_once()
+        w.runners.jit.assert_not_awaited()
+        w.railway.launch.assert_not_awaited()
+        w.railway.destroy.assert_awaited_once_with("vm-1")
+        w.queue.finish.assert_called_once_with(RUN, "failed")
