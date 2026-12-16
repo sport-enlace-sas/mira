@@ -60,7 +60,8 @@ async def test_current_pr_rechecks_attempt_before_admission():
     auth.get_installation_token.assert_awaited_once_with(45)
 
 
-async def test_official_plan_and_policy_for_the_attempt_are_required():
+@pytest.mark.parametrize("workflow_status", ["in_progress", "queued"])
+async def test_official_plan_and_policy_for_the_attempt_are_required(workflow_status):
     import httpx
 
     from mira.web_ci.queue import Run
@@ -82,13 +83,15 @@ async def test_official_plan_and_policy_for_the_attempt_are_required():
         },
     ]
 
+    workflow = {"status": workflow_status, "conclusion": None}
+
     def respond(request):
         if request.url.path.endswith("/actions/runs/123"):
             return httpx.Response(
                 200,
                 json={
                     "run_attempt": 1,
-                    "status": "in_progress",
+                    **workflow,
                     "head_sha": run.source,
                     "event": "pull_request",
                     "path": ".github/workflows/pr-quality-gate.yml",
@@ -112,6 +115,15 @@ async def test_official_plan_and_policy_for_the_attempt_are_required():
         assert not await current(run)
         jobs[1]["conclusion"] = "success"
         assert await current(run)
+        for status in ("completed", "cancelled", "waiting", None):
+            workflow["status"] = status
+            assert not await current(run)
+        workflow.update(status=workflow_status, conclusion="cancelled")
+        assert not await current(run)
+        workflow["conclusion"] = None
+        jobs[2]["status"] = "queued"
+        assert not await current(run)
+        jobs[2]["status"] = "in_progress"
         # Other hosted suites can keep the workflow in progress after the
         # reservation expires. Only this attempt's reservation is relevant.
         for reason in ("failure", "cancelled", "timed_out", "skipped"):
