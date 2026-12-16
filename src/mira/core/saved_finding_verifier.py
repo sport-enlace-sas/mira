@@ -82,6 +82,8 @@ _GUARD = re.compile(
 _TEST_PATH = re.compile(
     r"(?:^|/)(?:tests?|__tests__|spec|fixtures?)/|(?:^|/)test_|[._-](?:test|spec)\.", re.I
 )
+_UI_FILE = re.compile(r"\.(?:[cm]?[jt]sx?|svelte|vue|html?)$", re.I)
+_UI_SPEC = re.compile(r"[._-](?:test|spec|e2e)\.", re.I)
 _UI_TEST_ID = re.compile(
     r"""(?:\bdata-testid\s*=\s*|\b(?:get|query|find)(?:All)?ByTestId\(\s*)["']([\w.:-]{4,96})["']"""
 )
@@ -472,6 +474,12 @@ def _historical_anchor(pr, token, scope, own_tree, finding, request):
     return path, [replace(historical, kind="historical")] if historical else []
 
 
+def _ui_ids(line: str) -> list[str]:
+    if len(line) > 400 or line.lstrip().startswith(("//", "/*", "*", "{/*", "<!--")):
+        return []
+    return _UI_TEST_ID.findall(line)
+
+
 def _inspect(
     trees, finding, request, history=(), *, anchor=None, whole_anchor=(), changed_paths=()
 ):
@@ -511,9 +519,10 @@ def _inspect(
     # A browser test in a different review batch often has no import or symbol
     # in common with the widget. Match literal selectors in pinned code only.
     selectors: set[str] = set()
-    if selected and finding.path in changed_paths:
-        selectors = set(_UI_TEST_ID.findall(selected[0].excerpt)[:4])
-    peers = 0
+    if selected and finding.path in changed_paths and _UI_FILE.search(finding.path):
+        ids = [key for _, line in _numbered_source_lines(selected[0]) for key in _ui_ids(line)]
+        selectors = set(ids[:4])
+    peers: list[RelatedContext] = []
     limited = not selected
     focused = {}
     named = set(wanted)
@@ -544,14 +553,21 @@ def _inspect(
             named_in_file = {}
             alias_calls = set()
             test = bool(_TEST_PATH.search(path))
-            if own and selectors and peers < 2 and path in changed_paths and test != anchor_is_test:
+            if (
+                own
+                and selectors
+                and path in changed_paths
+                and test != anchor_is_test
+                and _UI_FILE.search(path)
+            ):
                 for n, line in enumerate(lines, 1):
-                    if len(line) > 400 or selectors.isdisjoint(_UI_TEST_ID.findall(line)):
+                    if selectors.isdisjoint(_ui_ids(line)):
                         continue
                     peer = snippet(pr, tree.sha, path, lines, n, before=14, after=14)
                     if peer:
-                        selected.append(replace(peer, kind="ui_peer"))
-                        peers += 1
+                        peers.append(replace(peer, kind="ui_peer"))
+                        peers.sort(key=lambda r: not _UI_SPEC.search(r.path))
+                        del peers[2:]
                         break
             imports_package = bool(package and package in source)
             co_occurrence = sum(name in source for name in wanted)
@@ -635,6 +651,7 @@ def _inspect(
             for kind in ("consumer", "test", "definition"):
                 if i < len(groups[kind]):
                     selected.append(groups[kind][i][1])
+    selected[1:1] = peers
     if request:
         # A cited contract may be named in source rather than in the verifier's prose.
         docs = [
@@ -1223,7 +1240,7 @@ async def verify_saved_finding(
 
             if any(ref.kind == "ui_peer" for ref in refs):
                 note += (
-                    "This revision changes both UI code and a test using the same test ID. "
+                    "Changed sources using the same test ID may connect UI code with its test. "
                     "Compare the interaction and assertions with the implementation before "
                     "claiming either is missing. A matching ID alone cannot prove coverage. "
                 )

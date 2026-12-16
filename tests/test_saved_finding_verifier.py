@@ -142,10 +142,21 @@ async def test_changed_ui_and_browser_test_share_pinned_evidence_across_review_b
         if from_test
         else """await page.addStyleTag({content: '[data-testid="product-backdrop"] {transition: 2s}'})"""
     )
+    decoys = {
+        "tests/a.md": locator,
+        "tests/a.ts": locator,
+        "tests/b.ts": locator,
+        "tests/b.spec.ts": "// " + locator,
+        "tests/c.spec.ts": "// " + locator,
+        "src/a.md": '<div data-testid="product-backdrop" />',
+        "src/b.tsx": '// <div data-testid="product-backdrop" />',
+        "src/c.tsx": '// <div data-testid="product-backdrop" />',
+    }
     sha = save_objects(
         tmp_path,
         OWN,
         {
+            **decoys,
             component: 'if (!open) resetPointer()\n<div data-testid="product-backdrop" />\n',
             browser: "expect(dialog).toBeVisible()\n"
             + ("// Open the dialog and record its position\n" * 13 if from_test else "")
@@ -167,7 +178,7 @@ async def test_changed_ui_and_browser_test_share_pinned_evidence_across_review_b
         finding,
         model,
         {
-            "changed_paths": {component: None, browser: None, ignored: None},
+            "changed_paths": dict.fromkeys([component, browser, ignored, *decoys]),
             "coverage_exclusions": [[ignored, "Generated output"]],
         },
     )
