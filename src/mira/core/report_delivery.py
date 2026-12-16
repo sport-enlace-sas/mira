@@ -45,6 +45,8 @@ _MAX_ATTEMPTS = 3
 _FLOWS_PER_PAGE = 4
 _RETRY_SECONDS = (30, 120)
 _REPORT_TIMEOUT_SECONDS = 300
+_REPORT_WORKERS = 2
+_WORKER_RETRY_SECONDS = 5
 
 _FLOW_REPORT_TOOL = deepcopy(SUBMIT_WALKTHROUGH_TOOL)
 _FLOW_REPORT_TOOL["function"]["parameters"]["properties"]["flow_diagrams"] = {
@@ -636,49 +638,78 @@ async def attempt_report_delivery(
 async def _consume_reports(store: AIStore, app_auth: GitHubAppAuth) -> None:
     from mira.ai.runtime import current
 
+    async def deliver(job_id: int, attempt: int, report: dict) -> None:
+        config = load_config()
+        provider = GitHubProvider(
+            partial(app_auth.get_installation_token, report["installation_id"])
+        )
+        setup_error = ""
+        try:
+            llm = create_llm(llm_config_for("walkthrough", config.llm))
+        except Exception as exc:
+            llm = None
+            setup_error = type(exc).__name__
+        runtime = current()
+        meter = ReportMeter(runtime.audit_writer) if runtime is not None else None
+        if isinstance(llm, FlowProvider):
+            llm.shared.update(
+                job_id=str(job_id),
+                live_trial=report.get("trial_arm"),
+                review_strategy=report.get("review_version") or report.get("trial_arm"),
+                adaptive_audit=True,
+                background=True,
+                compact_report=bool(report.get("compact_report"))
+                or len(report.get("flows") or []) > _FLOWS_PER_PAGE,
+                pr_key=f"{report['pr']['owner']}/{report['pr']['repo']}#{report['pr']['number']}",
+                audit_trace=meter,
+            )
+        await attempt_report_delivery(
+            store,
+            job_id,
+            attempt,
+            report,
+            provider,
+            llm,
+            meter,
+            setup_error=setup_error,
+            can_continue=partial(store.review_report_delivery_allowed, job_id, report),
+        )
+
+    async def consume() -> None:
+        while True:
+            claim = None
+            try:
+                claim = await asyncio.to_thread(store.claim_review_report)
+                if claim is not None:
+                    await deliver(*claim)
+                    continue
+            except Exception as exc:
+                logger.warning("Report delivery will retry (%s)", type(exc).__name__)
+                while claim is not None:
+                    try:
+                        await asyncio.to_thread(
+                            store.update_review_report,
+                            *claim,
+                            status="pending",
+                            delay=_WORKER_RETRY_SECONDS,
+                        )
+                        break
+                    except Exception as write_error:
+                        logger.warning(
+                            "Could not return report %s to the queue (%s)",
+                            claim[0],
+                            type(write_error).__name__,
+                        )
+                        await asyncio.sleep(_WORKER_RETRY_SECONDS)
+                await asyncio.sleep(_WORKER_RETRY_SECONDS)
+                continue
+            await asyncio.sleep(1)
+
     async with store.session_lock("github-review-report-queue"):
         await asyncio.to_thread(store.recover_review_reports)
-        while True:
-            claim = await asyncio.to_thread(store.claim_review_report)
-            if claim is None:
-                await asyncio.sleep(1)
-                continue
-            job_id, attempt, report = claim
-            config = load_config()
-            provider = GitHubProvider(
-                partial(app_auth.get_installation_token, report["installation_id"])
-            )
-            setup_error = ""
-            try:
-                llm = create_llm(llm_config_for("walkthrough", config.llm))
-            except Exception as exc:
-                llm = None
-                setup_error = type(exc).__name__
-            runtime = current()
-            meter = ReportMeter(runtime.audit_writer) if runtime is not None else None
-            if isinstance(llm, FlowProvider):
-                llm.shared.update(
-                    job_id=str(job_id),
-                    live_trial=report.get("trial_arm"),
-                    review_strategy=report.get("review_version") or report.get("trial_arm"),
-                    adaptive_audit=True,
-                    background=True,
-                    compact_report=bool(report.get("compact_report"))
-                    or len(report.get("flows") or []) > _FLOWS_PER_PAGE,
-                    pr_key=f"{report['pr']['owner']}/{report['pr']['repo']}#{report['pr']['number']}",
-                    audit_trace=meter,
-                )
-            await attempt_report_delivery(
-                store,
-                job_id,
-                attempt,
-                report,
-                provider,
-                llm,
-                meter,
-                setup_error=setup_error,
-                can_continue=partial(store.review_report_delivery_allowed, job_id, report),
-            )
+        async with asyncio.TaskGroup() as workers:
+            for _ in range(_REPORT_WORKERS):
+                workers.create_task(consume())
 
 
 async def supervise_report_delivery(store: AIStore, app_auth: GitHubAppAuth) -> None:
@@ -687,4 +718,4 @@ async def supervise_report_delivery(store: AIStore, app_auth: GitHubAppAuth) -> 
             await _consume_reports(store, app_auth)
         except Exception as exc:
             logger.warning("Report delivery worker stopped (%s); resuming", type(exc).__name__)
-            await asyncio.sleep(5)
+            await asyncio.sleep(_WORKER_RETRY_SECONDS)
