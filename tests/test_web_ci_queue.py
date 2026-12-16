@@ -32,7 +32,13 @@ def request(n, *, pr=1, attempt=1):
     return Run(n, attempt, pr, "a" * 40, "b" * 40, f"{n:040x}")
 
 
-def test_duplicate_delivery_claims_one_slot(db_url):
+@pytest.fixture
+def two_slots(monkeypatch):
+    # Exercise fencing with a second attempt, independent of the live pilot balance.
+    monkeypatch.setattr("mira.web_ci.queue.PREFLIGHT_CENTS", 700)
+
+
+def test_duplicate_delivery_claims_one_slot(db_url, two_slots):
     from mira.web_ci.queue import Queue
 
     q = Queue(db_url)
@@ -52,24 +58,25 @@ def test_cap_persists_across_restart_and_failed_attempts(db_url):
     from mira.web_ci.queue import CAP_CENTS, PREFLIGHT_CENTS, RESERVE_CENTS, Queue
 
     # Includes image preparation and the supervised restore benchmark.
-    assert PREFLIGHT_CENTS == 700
+    assert PREFLIGHT_CENTS == 850
     assert RESERVE_CENTS == 150
-    assert PREFLIGHT_CENTS + 2 * RESERVE_CENTS == CAP_CENTS == 1000
+    assert PREFLIGHT_CENTS + RESERVE_CENTS == CAP_CENTS == 1000
     q = Queue(db_url)
     q.setup()
-    for i in range(2):
-        run = request(i + 1)
-        assert q.enqueue(run) == "queued"
-        assert q.claim() == run
-        q.finish(run, "failed")
+    run = request(1)
+    assert q.enqueue(run) == "queued"
+    assert q.enqueue(request(2, pr=2)) == "queued"
+    assert q.claim() == run
+    q.finish(run, "failed")
     q = Queue(db_url)
     q.setup()
     assert q.enqueue(request(3)) == "budget_exhausted"
     assert q.enqueue(request(1)) == "failed"
     assert q.claim() is None
+    assert q.enqueue(request(2, pr=2)) == "budget_exhausted"
 
 
-def test_superseded_revision_cannot_publish_success(db_url):
+def test_superseded_revision_cannot_publish_success(db_url, two_slots):
     from dataclasses import replace
 
     from mira.web_ci.queue import Queue
@@ -93,7 +100,7 @@ def test_superseded_revision_cannot_publish_success(db_url):
     assert q.claim() == new
 
 
-def test_lost_lease_never_reallocates_an_unknown_machine(db_url):
+def test_lost_lease_never_reallocates_an_unknown_machine(db_url, two_slots):
     from mira.web_ci.queue import Queue
 
     q = Queue(db_url)
@@ -109,7 +116,7 @@ def test_lost_lease_never_reallocates_an_unknown_machine(db_url):
     assert restarted.active() == (run, "starting", "vm-id", None)
 
 
-def test_recovery_fences_the_previous_worker_before_vm_creation(db_url):
+def test_recovery_fences_the_previous_worker_before_vm_creation(db_url, two_slots):
     from mira.web_ci.queue import Queue
 
     old = Queue(db_url)

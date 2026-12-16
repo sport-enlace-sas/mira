@@ -11,7 +11,7 @@ import httpx
 # A 30 minute guest at full capacity costs under USD 1.01 in compute. The runner
 # stops at 1 GB of observed egress. Reservations survive failure and restart.
 BACKBOARD = "https://backboard.railway.com"
-CHECKPOINT = "mira-web-v1-b5f5feed07c4"
+CHECKPOINT = "mira-web-v2-9c1297bcf6be"
 # Check the clean guest before asking GitHub for credentials. Repeat those
 # preconditions at launch. A checkpoint never contains a registered runner.
 VERIFY_SEED = r"""
@@ -21,7 +21,7 @@ test "$(uname -m)" = x86_64
 test "$(cat /opt/mira-web/image)" = "__CHECKPOINT__"
 cd /opt/mira-web
 echo 'f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599  runner.tgz' | sha256sum -c -
-echo '030211139514896803ad41b4a3e95dfd1b8c61ceea9e7a6bd30e23a09f0cd202  restore.sh' | sha256sum -c -
+echo '42110dbcc7fac063a5b237362c3ddeeab9dd71f1062782ce6141e3677883196e  restore.sh' | sha256sum -c -
 test -x restore.sh
 test -x node/bin/node
 command -v git >/dev/null
@@ -33,6 +33,9 @@ if test -S /var/run/docker.sock && runuser -u miraweb -- test -w /var/run/docker
 fi
 cd /home/miraweb
 test -d mira-web-pnpm/data/pnpm/store
+test -d mira-web-modules/node_modules/.pnpm
+test -d mira-web-modules/apps/frontends/gannar-web/node_modules
+echo '9c1297bcf6be32701673e4aa88e0707122c0abb32e401d9373dd40ff11695179  mira-web-modules/inputs.sha256' | sha256sum -c -
 for path in .runner .credentials .credentials_rsaparams .env .git _work _diag run.sh; do
   test ! -e "$path" && test ! -L "$path" || exit 1
 done

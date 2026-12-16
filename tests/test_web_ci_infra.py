@@ -22,7 +22,7 @@ async def test_create_is_bounded_isolated_and_scoped_to_the_reviewer(monkeypatch
         assert "sandboxCreate" in body["query"]
         assert body["variables"]["input"] == {
             "environmentId": "test-environment",
-            "template": {"name": "mira-web-v1-b5f5feed07c4"},
+            "template": {"name": "mira-web-v2-9c1297bcf6be"},
             "idleTimeoutMinutes": 2,
             "networkIsolation": "ISOLATED",
             "resources": {"cpu": 24, "memoryGB": 24},
@@ -167,7 +167,7 @@ async def test_checkpoint_requires_a_unique_pinned_environment_image(monkeypatch
     monkeypatch.setenv("RAILWAY_ENVIRONMENT_ID", "production")
     monkeypatch.setenv("MIRA_WEB_CHECKPOINT_REVISION", "pinned@2026-12-16T21:21:43.265Z")
     image = {
-        "key": "mira-web-v1-b5f5feed07c4",
+        "key": "mira-web-v2-9c1297bcf6be",
         "id": "pinned",
         "environmentId": "production",
         "createdAt": "2026-12-16T21:21:43.265Z",
@@ -220,6 +220,8 @@ async def test_restored_guest_is_checked_without_registration_secrets():
             "_work",
             "sha256sum",
             "mira-web-pnpm",
+            "mira-web-modules",
+            "inputs.sha256",
             "docker.sock",
         ):
             assert term in cmd
@@ -238,7 +240,17 @@ def test_checkpoint_recipe_and_cache_handoff(tmp_path):
     recipe = (root / "prepare-web-checkpoint.sh").read_text()
     hook = root / "restore-web-cache.sh"
     assert hashlib.sha256(hook.read_bytes()).hexdigest() + "  restore.sh" in BOOTSTRAP
-    for script in (recipe, hook.read_text(), BOOTSTRAP):
+    installed = (root / "prepare-web-modules.sh").read_text()
+    assert (
+        "9c1297bcf6be32701673e4aa88e0707122c0abb32e401d9373dd40ff11695179" in installed
+        and "9c1297bcf6be32701673e4aa88e0707122c0abb32e401d9373dd40ff11695179" in BOOTSTRAP
+    )
+    for flag in ("--offline", "--frozen-lockfile", "--ignore-scripts", "--ignore-pnpmfile"):
+        assert flag in installed
+    assert not any(
+        x in installed for x in ("JIT_CONFIG", "git clone", "GITHUB_TOKEN", "RAILWAY_TOKEN")
+    )
+    for script in (recipe, installed, hook.read_text(), BOOTSTRAP):
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
     for marker in (
         "sha256sum -c",
@@ -259,7 +271,15 @@ def test_checkpoint_recipe_and_cache_handoff(tmp_path):
     temp.mkdir(parents=True)
     env = {"HOME": str(home), "RUNNER_TEMP": str(temp)}
     assert subprocess.run(["bash", str(hook)], env={**env, "RUNNER_TEMP": "/tmp"}).returncode
+    assert subprocess.run(["bash", str(hook)], env=env).returncode
+    assert seed.exists()
+    modules = home / "mira-web-modules"
+    (modules / "node_modules").mkdir(parents=True)
+    (modules / "inputs.sha256").write_text("protected")
+    (modules / "node_modules" / "pkg").write_text("ready")
     subprocess.run(["bash", str(hook)], env=env, check=True)
+    assert (temp / "mira-web-modules/node_modules/pkg").read_text() == "ready"
+    assert not modules.exists()
     assert (temp / "mira-web-pnpm/data/pnpm/store/pkg").read_text() == "pinned"
     assert not seed.exists()
     assert subprocess.run(["bash", str(hook)], env=env).returncode
