@@ -2647,3 +2647,74 @@ async def test_verifier_waiting_for_a_fair_turn_does_not_hold_the_technical_sess
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         await runtime.audit_writer.close()
+
+
+def test_claude_native_models_resolve_aliases_without_asserting_access():
+    from mira.ai.catalog import claude_native_models
+
+    entries = claude_native_models(
+        [
+            {"value": "default", "resolvedModel": "claude-opus-8-1[1m]"},
+            {"value": "opus", "resolvedModel": "claude-opus-8-1"},
+            {"value": "claude-fable-8-2"},
+            {"value": "default"},
+            {"value": "bad-name"},
+            None,
+        ]
+    )
+    assert [m["id"] for m in entries] == ["claude-opus-8-1", "claude-fable-8-2"]
+    assert entries[0]["context_window"] == 1_000_000
+    assert all(m["status"] == "listed" and "access" not in m for m in entries)
+
+
+async def test_native_claude_catalog_daily_isolated_and_failure_safe(store, monkeypatch):
+    from types import SimpleNamespace
+
+    from mira.ai import catalog, session_usage
+
+    cid = store.save_connection(
+        ConnectionInput(name="Daily", provider="claude-cli").model_dump(), 1
+    )
+    vault = Vault(store)
+    sessions = []
+    for name in ("one", "two"):
+        cred = vault.stage(
+            cid,
+            "session",
+            {"claudeAiOauth": {"accessToken": name, "refreshToken": "original-" + name}},
+            1,
+        )
+        data, rev = vault.read(cred)
+        vault.update(cred, rev, data, {"status": "ready"})
+        sessions.append(cred)
+    vault.activate(cid, sessions[0], 1)
+    calls = []
+    now = 2_000_000_000
+    monkeypatch.setattr(catalog.time, "time", lambda: now)
+
+    async def read(secret, persist):
+        name = secret["auth"]["claudeAiOauth"]["accessToken"]
+        calls.append(name)
+        persist({"claudeAiOauth": {"accessToken": "incomplete"}})
+        return SimpleNamespace(models=[{"value": "claude-" + name}] if len(calls) <= 2 else [])
+
+    monkeypatch.setattr(session_usage, "_claude_account", read)
+    async with store.session_lock(sessions[0]):
+        await catalog.refresh_due_catalogs(store)
+        assert calls == ["two"]
+    await catalog.refresh_due_catalogs(store)
+    assert calls == ["two", "one"]
+    for cred in sessions:
+        assert vault.read(cred)[0]["auth"]["claudeAiOauth"].get("refreshToken")
+    now += 86399
+    await catalog.refresh_due_catalogs(store)
+    assert len(calls) == 2
+    now += 1
+    await catalog.refresh_due_catalogs(store)
+    assert len(calls) == 4
+    for cred, name in zip(sessions, ("one", "two"), strict=True):
+        saved = store.state("catalog:" + cred, {})
+        assert saved["models"][0]["id"] == "claude-" + name
+        assert saved["checked_at"] == now - 86400
+        assert saved["refresh_mode"] == "automatic"
+        assert saved["cause"] == "catalog_unavailable"

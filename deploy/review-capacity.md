@@ -30,3 +30,34 @@ inspected. MIRA compares the original candidate, PR, base, policy, model flow,
 complete input blobs and excerpts. It validates the quoted lines again and
 records the source SHA as `reused_from_sha`. Cases that depend on a prior
 discussion, a consumer repository or incomplete evidence require a fresh call.
+
+## Operator-run review workers
+
+The production reviewer uses the deployment policy `exact_review_strategy: v4`
+with an empty `MIRA_LIVE_TRIAL_ID`. Saved trial results keep their original
+version. The revision of an AI model flow is independent of this setting.
+
+Set `MIRA_CURRENT_FIRST=1` to defer admission of historical jobs, verification
+and reports while unmerged current reviews are running or due. A running
+historical review hands off between saved batches. A foreground waiter takes
+the next available inference turn even after background work has accumulated
+credit. Pending retries with a future backoff do not block recovery. Long
+periods of continuous foreground traffic can delay historical work.
+
+For private, operator-run CI only, `MIRA_CLAUDE_REVIEW_OWNER` names the GitHub
+owner. `MIRA_CLAUDE_REVIEW_PROFILES` is a comma-separated list of lowercase
+SHA-256 digests of `credential_id:casefolded_email` from ready, identified
+native profiles on the same connection. Use the email reported by the native
+client, trimmed and case-folded. Duplicate logins count as one profile. Assign only the operator's authorized native
+Claude Code profiles for their own repository checks. Never use this setting
+for a hosted end-user service. Use organization API credentials for that case.
+A replacement or a new profile requires explicit assignment. Unset the profile
+list to restore preferred-only behavior. This leaves interactive prompts,
+pinned diagnostics and metered billing routes unchanged. Each identified
+account gets one isolated CLI invocation at a time. The usual expiry, model
+access, pause, usage reserve and cooldown checks still apply.
+
+The catalog worker queries Claude Code initialization daily and Codex model
+discovery hourly. It skips a busy profile and checks again every five minutes.
+An empty or failed discovery retains the previous successful list. A listed
+model still needs evidence of access. Refreshing never changes a live flow.

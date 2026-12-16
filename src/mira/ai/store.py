@@ -863,7 +863,7 @@ class AIStore(FindingThreadOutbox):
                     "SELECT job_id,attempts,data FROM ai_review_reports WHERE status='pending' "
                     "AND NOT EXISTS (SELECT 1 FROM mira_review_jobs WHERE id=ai_review_reports.job_id "
                     f"AND (NOT ({review_limits.OPEN_JOB}) OR "
-                    f"(historical=1 AND NOT ({review_limits.within_budget('history')})))) "
+                    f"(historical=1 AND NOT ({review_limits.history_allowed()})))) "
                     "AND next_attempt_at<=? ORDER BY next_attempt_at,job_id LIMIT 1" + lock
                 ),
                 (time.time(),),

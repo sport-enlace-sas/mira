@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
 
+from mira.ai.account_routing import assigned_review_profiles
 from mira.ai.catalog import catalog_view, discover
 from mira.ai.login import LoginManager
 from mira.ai.models import (
@@ -164,10 +165,15 @@ def create_ai_router(db: Any) -> APIRouter:
     @router.get("/connections")
     def connections(response: Response, user: Any = view) -> list[dict]:
         response.headers["Cache-Control"] = "private, no-store"
-        return [
-            {**c, "credentials": store.credentials(c["id"], include_account=True)}
-            for c in store.connections()
-        ]
+        result = []
+        for connection in store.connections():
+            credentials = store.credentials(connection["id"], include_account=True)
+            assigned = assigned_review_profiles(store, connection)
+            for entry in credentials:
+                if entry["id"] in assigned:
+                    entry["assigned_to_reviews"] = True
+            result.append({**connection, "credentials": credentials})
+        return result
 
     @router.post("/connections")
     def create_connection(body: ConnectionInput, user: Any = manage_credentials) -> dict:

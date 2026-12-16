@@ -3,20 +3,62 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from itertools import chain
 
-from mira.ai.catalog import CODEX_CATALOG_TTL
+from mira.ai.catalog import CODEX_CATALOG_TTL, catalog_ttl
 from mira.ai.inference_slots import inference_slots
 from mira.ai.models import FlowNode
 from mira.ai.session_usage import ROUTING_RESERVE_PERCENT
 from mira.ai.store import AIStore
 
 _SESSION_MARGIN_SECONDS = 300
+
+
+def review_owner() -> str:
+    return os.getenv("MIRA_CLAUDE_REVIEW_OWNER", "").strip().casefold()
+
+
+def assigned_review_profiles(
+    store: AIStore, connection: dict, members: list[dict] | None = None
+) -> set[str]:
+    active = connection["active_credential"]
+    bindings = set(os.getenv("MIRA_CLAUDE_REVIEW_PROFILES", "").split(","))
+    if (
+        connection["provider"] != "claude-cli"
+        or not connection["enabled"]
+        or not active
+        or not review_owner()
+        or bindings == {""}
+        or store.credential_auth_mode(active) != "session"
+    ):
+        return set()
+    # A renewable credential ID alone does not establish a distinct user.
+    # Some native clients report only an email, with no stable workspace ID.
+    # Bind to that observed member and collapse duplicate sign-ins conservatively.
+    assigned = set()
+    seen = set()
+    if members is None:
+        members = store.routing_credentials(connection["id"])
+    for entry in members:
+        if entry["auth_mode"] != "session":
+            continue
+        cred = entry["id"]
+        member = store.state("account-usage:" + cred, {}).get("email")
+        if not isinstance(member, str) or "@" not in member:
+            continue
+        member = member.strip().casefold()
+        binding = hashlib.sha256(f"{cred}:{member}".encode()).hexdigest()
+        if binding in bindings and member not in seen:
+            assigned.add(cred)
+            seen.add(member)
+    return assigned
 
 
 def quota_key(provider: str, model: str) -> str:
@@ -72,6 +114,7 @@ class AccountRoute:
     selected_effort: str | None = None
     adaptive: bool = False
     blocked_reason: str = ""
+    native_review: bool = False
 
     @property
     def credential_id(self) -> str:
@@ -86,7 +129,11 @@ class AccountRoute:
     @property
     def capacity_key(self) -> str:
         # Commercial Claude keys on one billing connection share one service slot.
-        if self.account_key and self.connection["provider"] == "claude-cli":
+        if (
+            self.account_key
+            and self.connection["provider"] == "claude-cli"
+            and not self.native_review
+        ):
             return f"commercial-connection:{self.connection['id']}"
         return self.account_key or self.credential_id
 
@@ -130,6 +177,7 @@ class AccountRouter:
         *,
         compact_walkthrough: bool = False,
         adaptive: bool = False,
+        native_review: bool = False,
     ) -> list[AccountRoute]:
         primary = self.configured(connection)
         primary.adaptive = adaptive
@@ -158,13 +206,23 @@ class AccountRouter:
             if primary.credential_id
             else ("session" if provider == "codex-cli" else "")
         )
-        # Subscription and metered credentials are separate commercial routes.
-        # Consumer Claude OAuth is never added to the service pool.
-        if (provider, mode) not in {("codex-cli", "session"), ("claude-cli", "api_key")}:
+        # Native CI workers are confined to the operator's review connection.
+        # Never add a saved login to a general-purpose or metered service pool.
+        native_review = bool(
+            native_review
+            and provider == "claude-cli"
+            and mode == "session"
+            and review_owner()
+            and os.getenv("MIRA_CLAUDE_REVIEW_PROFILES")
+        )
+        if not native_review and (provider, mode) not in {
+            ("codex-cli", "session"),
+            ("claude-cli", "api_key"),
+        }:
             return [primary]
 
         compatible = []
-        for other in self.store.connections():
+        for other in [connection] if native_review else self.store.connections():
             if not other["enabled"] or any(
                 other[k] != connection[k] for k in ("provider", "base_url", "region")
             ):
@@ -173,9 +231,16 @@ class AccountRouter:
                 continue
             compatible.append(other)
         members = self.store.routing_credentials_for([c["id"] for c in compatible])
+        assigned = (
+            assigned_review_profiles(self.store, connection, members.get(connection["id"], []))
+            if native_review
+            else set()
+        )
         possible = []
         for other in compatible:
             for item in members[other["id"]]:
+                if native_review and item["id"] not in assigned:
+                    continue
                 if item["auth_mode"] == mode:
                     possible.append(
                         AccountRoute(
@@ -186,6 +251,7 @@ class AccountRouter:
                             else "alternate_account",
                             account_key=item["account_key"],
                             adaptive=adaptive,
+                            native_review=native_review,
                         )
                     )
 
@@ -219,7 +285,7 @@ class AccountRouter:
             info = next(
                 (item for item in catalog.get("models", []) if item["id"] == node.model), {}
             )
-            recent = now - (catalog.get("checked_at") or 0) < CODEX_CATALOG_TTL
+            recent = now - (catalog.get("checked_at") or 0) < catalog_ttl(catalog)
             selected = effective_node(node, provider, compact_walkthrough, info if recent else {})
             access = self._access_status(
                 states.get(f"access:{identifier}:{node.model}:{selected.reasoning_effort}", {}),
@@ -261,10 +327,9 @@ class AccountRouter:
             return None
         if access in {"verified", "quota"}:
             return 0
-        if (
-            catalog.get("status") == "listed"
-            and now - (catalog.get("checked_at") or 0) < CODEX_CATALOG_TTL
-        ):
+        if catalog.get("status") == "listed" and now - (
+            catalog.get("checked_at") or 0
+        ) < catalog_ttl(catalog):
             for item in catalog.get("models", []):
                 if item["id"] == node.model:
                     efforts = item.get("reasoning_efforts") or []
@@ -373,6 +438,10 @@ class AccountRouter:
                 if anchor["active_credential"]
                 else ("session" if anchor["provider"] == "codex-cli" else "")
             )
+            if route.native_review and route.credential_id not in assigned_review_profiles(
+                self.store, selected
+            ):
+                return "credential_changed"
             if route.account_key and anchor_mode != route.credential["auth_mode"]:
                 return "credential_changed"
             if (
@@ -438,6 +507,7 @@ class AccountRouter:
         compact_walkthrough: bool,
         adaptive: bool = False,
         prefer_starred_for_pr: bool = False,
+        native_review: bool = False,
     ) -> AsyncGenerator[tuple[int, int, FlowNode, AccountRoute], None]:
         deferred: dict[int, set[str]] = {}
         owned_by_pr: dict[int, set[str]] = {}
@@ -474,6 +544,7 @@ class AccountRouter:
                 flow_connections,
                 compact_walkthrough=compact_walkthrough,
                 adaptive=adaptive,
+                native_review=native_review,
             )
             primary = next((r for r in candidates if r.reason == "configured"), None)
             if phase == "starred":
@@ -566,7 +637,11 @@ class AccountRouter:
                         options.append(route)
                     elif adaptive and not wait:
                         deferred.setdefault(index, set()).add(route.credential_id)
-                        if phase == "starred" and route.busy_for_same_pr:
+                        if (
+                            phase == "starred"
+                            and route.busy_for_same_pr
+                            and not route.native_review
+                        ):
                             owned_by_pr.setdefault(index, set()).add(route.credential_id)
                 elif route.login_failed and accounts.get(route.account_key):
                     # Authentication belongs to the login. Quota and model

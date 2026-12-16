@@ -20,12 +20,13 @@ from mira.ai.account_routing import (
     AccountRouter,
     account_wide_limit,
     effective_node,
+    review_owner,
 )
 from mira.ai.account_routing import (
     quota_key as quota_key,
 )
 from mira.ai.audit import AuditWriter
-from mira.ai.catalog import CODEX_CATALOG_TTL
+from mira.ai.catalog import catalog_ttl
 from mira.ai.credentials import CredentialBroker
 from mira.ai.inference_slots import AccountBusy
 from mira.ai.models import SCENARIOS, FlowInput, FlowNode
@@ -240,6 +241,7 @@ class AIRuntime:
             [FlowNode.model_validate(n) for n in flow["nodes"]],
             free_only=free_only,
             adaptive=flow.get("routing") == "adaptive",
+            native_review=True,
         )
 
     def account_capacities(
@@ -249,13 +251,14 @@ class AIRuntime:
         free_only: bool = False,
         flow_connections: set[str] | None = None,
         adaptive: bool = False,
+        native_review: bool = False,
     ) -> dict[str, int]:
         connections = flow_connections or {node.connection_id for node in nodes}
         capacities = {}
         for node in nodes:
             connection = self.store.connection(node.connection_id)
             for route in self.account_router.candidates(
-                node, connection, connections, adaptive=adaptive
+                node, connection, connections, adaptive=adaptive, native_review=native_review
             ):
                 if (
                     route.connection["enabled"]
@@ -418,13 +421,37 @@ class FlowProvider:
         )
         self.last_provider = "primary"
 
+    def _native_review(self) -> bool:
+        # Only deployment-owned review jobs can reserve a second native CLI.
+        # Interactive prompts, diagnostics and other owners keep their own route.
+        owner = review_owner()
+        return bool(
+            owner
+            and self.shared.get("job_id")
+            and str(self.shared.get("pr_key") or "").casefold().startswith(owner + "/")
+            and self.scenario
+            in {
+                "review",
+                "security",
+                "indexing",
+                "dependencies",
+                "fix_verification",
+                "self_critique",
+                "summary",
+                "walkthrough",
+                "overlap",
+            }
+        )
+
     @cached_property
     def _capacities(self) -> dict[str, int]:
         flow = self.snapshot.get(self.scenario)
         if not flow:
             return {}
         return self.runtime.account_capacities(
-            self._nodes(flow), adaptive=flow.get("routing") == "adaptive"
+            self._nodes(flow),
+            adaptive=flow.get("routing") == "adaptive",
+            native_review=self._native_review(),
         )
 
     @property
@@ -938,6 +965,7 @@ class FlowProvider:
             compact_walkthrough=compact_walkthrough,
             adaptive=adaptive,
             prefer_starred_for_pr=bool(adaptive and pr_key),
+            native_review=mode == "real" and self._native_review(),
         )
         timed_out_sessions: set[str] = set()
         strategy = self.shared.get("review_strategy") or self.shared.get("live_trial")
@@ -949,7 +977,9 @@ class FlowProvider:
                 info: dict = next(
                     (m for m in catalog.get("models", []) if m["id"] == node.model), {}
                 )
-                if adaptive and time.time() - (catalog.get("checked_at") or 0) >= CODEX_CATALOG_TTL:
+                if adaptive and time.time() - (catalog.get("checked_at") or 0) >= catalog_ttl(
+                    catalog
+                ):
                     info = {}
                 configured_effort = node.reasoning_effort
                 node = (

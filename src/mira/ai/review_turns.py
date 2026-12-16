@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
 from mira.ai.inference_slots import AccountBusy
+from mira.core.review_limits import current_first
 
 # 15 seconds for background per 85 foreground seconds under contention.
 # Calls are non-preemptible. Charge the full duration before granting again.
@@ -57,7 +58,8 @@ class ReviewTurns:
                 and (
                     not self.foreground
                     or (
-                        not self._last_background
+                        not current_first()
+                        and not self._last_background
                         and not any(entry[2] for entry in self._active.values())
                         and (self._credit >= _MIN_CREDIT or now - oldest >= _MAX_WAIT)
                     )

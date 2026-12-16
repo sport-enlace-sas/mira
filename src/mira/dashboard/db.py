@@ -2012,7 +2012,7 @@ class AppDatabase:
         """Claim eligible work, preferring the foreground or the reserved history turn."""
         now = time.time()
         priority = "historical DESC" if prefer_history else "historical ASC"
-        scope = review_limits.job_scope(current_only)
+        scope = review_limits.job_scope(current_only, with_ai=hasattr(self, "_ai_store"))
         capacity = ()
         if available_stages is not None:
             scope += (
@@ -2066,7 +2066,7 @@ class AppDatabase:
     def has_claimable_review_jobs(
         self, *, current_only: bool = False, waiting_for_capacity: bool = False
     ) -> bool:
-        scope = review_limits.job_scope(current_only)
+        scope = review_limits.job_scope(current_only, with_ai=hasattr(self, "_ai_store"))
         if waiting_for_capacity:
             scope += "AND blocked_coverage_stages<>0 "
         sql = f"SELECT 1 FROM mira_review_jobs WHERE status='pending' AND next_attempt_at<=? {scope}LIMIT 1"
@@ -2085,6 +2085,17 @@ class AppDatabase:
             return self._sqlite_conn.execute(query, (job_id,)).fetchone() is not None
         with self._pg_cursor() as cur:
             cur.execute(query.replace("?", "%s"), (job_id,))
+            return cur.fetchone() is not None
+
+    def history_should_yield(self, job_id: int) -> bool:
+        if not review_limits.current_first() or not self.review_historical_delivery_allowed(job_id):
+            return False
+        query = f"SELECT 1 WHERE {review_limits.live_work(with_ai=hasattr(self, '_ai_store'))}"
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            return self._sqlite_conn.execute(query).fetchone() is not None
+        with self._pg_cursor() as cur:
+            cur.execute(query)
             return cur.fetchone() is not None
 
     def review_historical_delivery_allowed(self, job_id: int) -> bool:

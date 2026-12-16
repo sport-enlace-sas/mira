@@ -45,8 +45,36 @@ def within_budget(lane: str) -> str:
     )
 
 
-def job_scope(current_only: bool) -> str:
-    lane = "historical=0" if current_only else f"(historical=0 OR {within_budget('history')})"
+def current_first() -> bool:
+    return os.getenv("MIRA_CURRENT_FIRST") == "1"
+
+
+def live_work(*, with_ai: bool) -> str:
+    """Do not let a paused merge or a future retry hold the historical queue."""
+    now = int(time.time() * 1000) / 1000
+    technical = (
+        "EXISTS (SELECT 1 FROM mira_review_jobs WHERE historical=0 AND "
+        f"(status='running' OR (status='pending' AND next_attempt_at<={now})) AND {OPEN_JOB})"
+    )
+
+    if not with_ai:
+        return technical
+    from mira.ai.finding_queue import live_delivery_work
+
+    return f"({technical} OR {live_delivery_work(now)})"
+
+
+def history_allowed(*, with_ai: bool = True) -> str:
+    budget = within_budget("history")
+    if current_first():
+        return f"({budget} AND NOT {live_work(with_ai=with_ai)})"
+    return budget
+
+
+def job_scope(current_only: bool, *, with_ai: bool = False) -> str:
+    lane = (
+        "historical=0" if current_only else f"(historical=0 OR {history_allowed(with_ai=with_ai)})"
+    )
     return f"AND {OPEN_JOB} AND {lane} "
 
 
