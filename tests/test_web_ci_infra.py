@@ -164,8 +164,13 @@ async def test_checkpoint_requires_a_unique_pinned_environment_image(monkeypatch
     from mira.web_ci.railway import Railway
 
     monkeypatch.setenv("RAILWAY_ENVIRONMENT_ID", "production")
-    monkeypatch.setenv("MIRA_WEB_CHECKPOINT_ID", "pinned")
-    image = {"key": "mira-web-v1-b5f5feed07c4", "id": "pinned", "environmentId": "production"}
+    monkeypatch.setenv("MIRA_WEB_CHECKPOINT_REVISION", "pinned@2026-12-16T21:21:43.265Z")
+    image = {
+        "key": "mira-web-v1-b5f5feed07c4",
+        "id": "pinned",
+        "environmentId": "production",
+        "createdAt": "2026-12-16T21:21:43.265Z",
+    }
     images = [image]
 
     def respond(request):
@@ -180,13 +185,15 @@ async def test_checkpoint_requires_a_unique_pinned_environment_image(monkeypatch
         for images in (
             [],
             [image, image],
+            [{**image, "createdAt": "2026-12-16T21:21:44.265Z"}],
             [{**image, "id": "new"}],
             [{**image, "key": "other"}],
             [{**image, "environmentId": "other"}],
         ):
             with pytest.raises(RuntimeError):
                 await r.verify_checkpoint()
-        monkeypatch.delenv("MIRA_WEB_CHECKPOINT_ID")
+        images = [image]
+        monkeypatch.delenv("MIRA_WEB_CHECKPOINT_REVISION")
         with pytest.raises(RuntimeError):
             await Railway(client, "project").verify_checkpoint()
 

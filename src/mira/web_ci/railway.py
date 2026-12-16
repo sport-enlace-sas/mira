@@ -109,21 +109,21 @@ class Railway:
         return not await self.live()
 
     async def verify_checkpoint(self) -> None:
-        # Railway restores by mutable name. Check the environment and the pinned
-        # provider ID on both sides of creation, before handing over a JIT token.
-        pinned = os.getenv("MIRA_WEB_CHECKPOINT_ID")
+        # Railway can reuse the key as ID. Pin the creation timestamp as well
+        # on both sides of restoration, before handing over a JIT token.
+        pinned = os.getenv("MIRA_WEB_CHECKPOINT_REVISION")
         if not pinned or not self.environment:
             raise RuntimeError("Web checkpoint is not configured")
         response = await self.graphql(
             """query($env:String!) {
-                sandboxCheckpoints(environmentId:$env) { id key environmentId }
+                sandboxCheckpoints(environmentId:$env) { id key environmentId createdAt }
             }""",
             env=self.environment,
         )
         images = [c for c in response["sandboxCheckpoints"] if c["key"] == CHECKPOINT]
         if (
             len(images) != 1
-            or images[0]["id"] != pinned
+            or f"{images[0]['id']}@{images[0]['createdAt']}" != pinned
             or images[0]["environmentId"] != self.environment
         ):
             raise RuntimeError("Missing or replaced Web checkpoint")
