@@ -129,6 +129,55 @@ async def verify(sha, finding, model, scope=None):
     )
 
 
+@pytest.mark.parametrize("from_test", [False, True])
+async def test_changed_ui_and_browser_test_share_pinned_evidence_across_review_batches(
+    tmp_path, monkeypatch, from_test
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    component = "src/widgets/picker.tsx"
+    browser = "tests/e2e/catalog.spec.ts"
+    ignored = "tests/e2e/output.spec.ts"
+    locator = (
+        'await page.getByTestId("product-backdrop").click()'
+        if from_test
+        else """await page.addStyleTag({content: '[data-testid="product-backdrop"] {transition: 2s}'})"""
+    )
+    sha = save_objects(
+        tmp_path,
+        OWN,
+        {
+            component: 'if (!open) resetPointer()\n<div data-testid="product-backdrop" />\n',
+            browser: "expect(dialog).toBeVisible()\n"
+            + ("// Open the dialog and record its position\n" * 13 if from_test else "")
+            + locator
+            + "\n"
+            + "// Let the transition continue\n" * 8
+            + "await page.mouse.click(x, y)\nexpect(reopened).toBeTruthy()\n",
+            ignored: "page.getByTestId('product-backdrop').click()\nforbidden_example()\n",
+        },
+    )
+    path, proof = (browser, "expect(dialog)") if from_test else (component, "if (!open)")
+    finding = candidate(path)
+    finding.title = "Missing implementation" if from_test else "Missing browser test"
+    finding.body = "A click during exit may be swallowed."
+    model = AsyncMock()
+    model.complete_with_tools.return_value = decision(cites=[(OWN, path, 1, proof)])
+    await verify(
+        sha,
+        finding,
+        model,
+        {
+            "changed_paths": {component: None, browser: None, ignored: None},
+            "coverage_exclusions": [[ignored, "Generated output"]],
+        },
+    )
+    prompt = model.complete_with_tools.await_args.kwargs["messages"][0]["content"]
+    assert component in prompt and browser in prompt
+    assert "resetPointer()" in prompt and "expect(reopened)" in prompt
+    assert "forbidden_example" not in prompt
+    assert "same test ID" in prompt
+
+
 async def test_rejects_with_unchanged_caller_guard_and_searches_tests_outside_diff(frozen):
     model = AsyncMock()
     model.complete_with_tools.return_value = decision(
