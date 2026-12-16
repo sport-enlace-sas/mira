@@ -1503,7 +1503,11 @@ class ReviewEngine:
                     frozen_threads = await self.provider.get_all_bot_threads(
                         pr_info,
                         self.bot_name,
-                        **({"discussion": True} if self.trial_arm in {"v3", "v4"} else {}),
+                        **(
+                            {"discussion": True}
+                            if self._defer_narrative or self.trial_arm in {"v3", "v4"}
+                            else {}
+                        ),
                     )
                 rejection_lookup = None
                 if self._defer_narrative and self._review_snapshot is not None:
@@ -1630,7 +1634,11 @@ class ReviewEngine:
                     else await self.provider.get_all_bot_threads(
                         pr_info,
                         self.bot_name,
-                        **({"discussion": True} if self.trial_arm in {"v3", "v4"} else {}),
+                        **(
+                            {"discussion": True}
+                            if self._defer_narrative or self.trial_arm in {"v3", "v4"}
+                            else {}
+                        ),
                     )
                 )
                 prior_inventory_available = True
@@ -1957,7 +1965,7 @@ class ReviewEngine:
                 continue
             if thread.is_resolved:
                 status = "resolved_before_audit"
-                reason = "The review thread was already resolved before this audit; the cause was not re-adjudicated."
+                reason = "The conversation was closed before this audit. Current findings are verified separately."
                 group = historical_resolved_threads
             else:
                 status = "unverifiable"
@@ -3522,7 +3530,13 @@ class ReviewEngine:
             pass
 
         valid_paths = {f.path for f in filtered}
-        base_existing = list(existing_comments) if existing_comments else []
+        # Exact audits must not inherit the legacy instruction that closed means fixed.
+        # Compare previous discussions as data, and route repeats only after verification.
+        if self._defer_narrative:
+            review_round, resolved_threads = 1, None
+        base_existing = (
+            list(existing_comments) if existing_comments and not self._defer_narrative else []
+        )
         from mira.ai.runtime import batch_limit
 
         semaphore = _asyncio.Semaphore(
@@ -3638,7 +3652,7 @@ class ReviewEngine:
                     )
                     discussion = (
                         review_evidence.discussion(self._prior_threads, chunk_valid_paths)
-                        if scoped_evidence
+                        if scoped_evidence or self._defer_narrative
                         else ""
                     )
                     if self._promotion:
@@ -4457,9 +4471,10 @@ class ReviewEngine:
         )
         _audit_stage(audit, "noise_filter", all_comments, final_comments)
 
-        # Dedupe against still-open threads before self-critique, so we don't
-        # spend critique calls on comments we'd discard anyway.
-        if scoped_evidence or self._defer_narrative:
+        # The durable verifier needs even identical titles to detect regressions
+        # and distinct triggers before deciding whether to reuse a conversation.
+        durable = self._defer_narrative and snapshot is not None and self._installation_id
+        if (scoped_evidence or self._defer_narrative) and not durable:
             final_comments = review_evidence.drop_repeated_claims(
                 final_comments, self._prior_threads, audit
             )

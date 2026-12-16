@@ -343,14 +343,20 @@ def relate_findings(
     info: Promotion, pr: PRInfo, records: dict, local: list[BotThreadRecord]
 ) -> None:
     """Correlate new drafts with old discussions. Keep every draft for the code verifier."""
+    from mira.core.thread_history import shortlist
+
+    discussions = defaultdict(list)
     by_path = defaultdict(list)
     for number, t in [*info.threads, *((pr.number, t) for t in local)]:
+        discussions[t.path].append((number, t))
         by_path[t.path].append(
             (number, t.line, claim_title(t.body), t.reply or "", t.thread_id, None)
         )
     for key, item in records.items():
         by_path[item["path"]].append((pr.number, item["line"], item["title"], "", None, key))
     for key, item in records.items():
+        if history := shortlist(pr, item, discussions[item["path"]]):
+            item["thread_history"] = history
         matches = []
         title = item["title"]
         for number, line, previous, reply, thread_id, peer in by_path[item["path"]]:

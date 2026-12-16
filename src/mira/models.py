@@ -687,6 +687,8 @@ class BotThreadRecord:
     is_outdated: bool = False
     root_comment_node_id: str = ""
     reply: str = ""
+    root_comment_id: int = 0
+    original_head: str = ""
 
 
 @dataclass

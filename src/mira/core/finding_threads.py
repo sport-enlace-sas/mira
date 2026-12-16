@@ -141,6 +141,10 @@ def _audit_evidence(pr, candidate, verdict, restricted):
             seen.add(link)
         if len(evidence) == 8:
             break
+    if not restricted and verdict.get("thread_history"):
+        from mira.core.thread_history import prior_evidence
+
+        evidence.extend(prior_evidence(pr, verdict))
     if primary and not evidence:
         return primary
     contents = "\n\n".join(evidence) or "The verifier recorded no shareable source location."
@@ -513,8 +517,32 @@ async def _process_finding_delivery(store, app_auth, claim, *, grouped):
                 base_url=_GITHUB_API_URL.rstrip("/") + "/", headers=headers, timeout=20
             ) as client:
                 if grouped:
+                    from mira.core.thread_history import reuse_receipts
                     from mira.providers.github_finding_threads import deliver_finding_review
 
+                    # A closed or still-open conversation is not permission to drop a claim.
+                    # Recheck live ownership, revision, discussion and resolution under the lock.
+                    unchecked = {
+                        row["candidate_key"]
+                        for row in rows
+                        if not row.get("history_checked")
+                        and (row["verdict"].get("thread_history") or {}).get("reuse")
+                    }
+                    if unchecked:
+                        live = await provider.get_all_bot_threads(pr, author, discussion=True)
+                        linked = reuse_receipts(
+                            pr, [e for e in entries if e["key"] in unchecked], live
+                        )
+                        entries = [e for e in entries if e["key"] not in linked]
+                        pending = tuple(e["key"] for e in entries)
+                        if (
+                            not await asyncio.to_thread(finish, linked, pending=pending)
+                            or not pending
+                        ):
+                            return
+                        owned = partial(
+                            store.is_finding_review_current, manifest_id, token, len(entries)
+                        )
                     # A preceding batch may have posted while this sender waited for the PR lock.
                     previous = await asyncio.to_thread(
                         store.previous_finding_threads, claim["repository"], pr.number, pr.head_sha
