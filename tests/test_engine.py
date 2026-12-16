@@ -5254,3 +5254,84 @@ async def test_exact_review_does_not_assume_a_closed_discussion_was_fixed(
     assert "Already addressed in earlier review rounds" not in prompt
     assert "This is a follow-up review" not in prompt
     assert manifest["complete"] and manifest["counts"]["reviewed"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("security_failed", [False, True])
+async def test_v4_reaudit_repairs_failed_narrative_while_candidates_remain_blocking(
+    v4_review_job, mock_provider, mock_llm, monkeypatch, security_failed
+):
+    from mira.ai.api import get_store
+    from mira.dashboard import api
+
+    monkeypatch.setenv("MIRA_PUBLIC_ORIGIN", "https://mira.example.test")
+    store = get_store(api._app_db)
+    v4_review_job.config.review.walkthrough = True
+    job = 1886
+    mock_llm.shared["timeout_flow"] = "casino"
+    patch = _V4_PATCH.replace("src/labels", "src/casino")
+    first, _ = await v4_review_job(
+        "a", job, patch=patch, expected_failed_paths=["src/casino/formatter.ts"]
+    )
+    assert not first["complete"]
+    old = mock_provider.update_comment.await_args.args[2]
+    _, attempt, report = store.claim_review_report()
+    report.update(
+        technical_fallback=True,
+        summary_status="completed",
+        diagram_status="failed",
+        history=[{"attempt": 1, "duration_ms": 55}],
+        duration_ms=55,
+    )
+    assert store.update_review_report(job, attempt, report, status="partial")
+
+    async def edit(pr, comment_id, rewrite, **kwargs):
+        nonlocal old
+        assert comment_id == 1000 + job
+        old = rewrite(old)
+        return bool(old)
+
+    mock_provider.edit_audit_comment.side_effect = edit
+    mock_llm.shared.pop("timeout_flow")
+    mock_llm.shared["response"] = json.dumps(
+        {
+            "comments": [
+                {
+                    "path": "src/casino/formatter.ts",
+                    "line": 1,
+                    "severity": "warning",
+                    "category": "bug",
+                    "title": "Misleading status",
+                    "body": "The label reports ready while the preview is still pending.",
+                    "confidence": 0.98,
+                }
+            ],
+            "metadata": {"reviewed_files": 1},
+            "summary": "Check status.",
+        }
+    )
+    if security_failed:
+        from mira.core.passes import _chunk_failure, _SecurityScanOutcome
+
+        async def fail_security(_llm, _fallback, files, *args, **kwargs):
+            return _SecurityScanOutcome(failure=_chunk_failure(files, "Account quota exhausted"))
+
+        monkeypatch.setattr("mira.core.passes._security_scan_once", fail_security)
+    second, trace = await v4_review_job("a", job, patch=patch, fresh=True, generation=1)
+    assert v4_review_job.last_result.verification_candidates
+    if security_failed:
+        assert v4_review_job.last_result.security_failures
+        assert store.claim_review_report() is None
+        assert trace["review_verified"] is False
+        return
+    assert second["complete"]
+    assert trace["review_verified"] is False
+    assert "Verifying findings" in old
+    assert store.review_report_summaries([job])[job]["status"] == "retrying"
+    _, attempt, updated = store.claim_review_report()
+    assert attempt == 2 and updated["history"] == report["history"]
+    assert updated["comment_id"] == 1000 + job
+    assert updated["coverage_manifest_id"] == second["id"]
+    assert updated["technical_counts"]["failed_batches"] == 0
+    assert store.claim_review_report() is None
+    mock_provider.post_comment.assert_not_awaited()

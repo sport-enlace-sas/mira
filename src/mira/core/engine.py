@@ -960,6 +960,18 @@ class ReviewEngine:
         """How a comment has to address the bot for a command to be picked up."""
         return f"@{(self.bot_name or 'miracodeai').removesuffix('[bot]')}"
 
+    @staticmethod
+    def _coverage_ready(result: ReviewResult) -> bool:
+        manifest = result.coverage_manifest or {}
+        return manifest.get("complete") is True and not (
+            result.skipped_reason
+            or result.all_chunks_failed
+            or result.failed_chunks
+            or result.security_failures
+            or result.dependency_failures
+            or manifest.get("related_pending")
+        )
+
     def _check_status_key(self, pr_info: PRInfo, result: ReviewResult) -> str:
         """Pick the check-run conclusion from what the review actually did.
 
@@ -1148,17 +1160,7 @@ class ReviewEngine:
         if v4 or (check_finished and shared.get("live_trial") in {"v1", "v2", "v3"}):
             manifest = (result.coverage_manifest or {}) if result else {}
             verified = bool(
-                result
-                and manifest.get("complete") is True
-                and not (
-                    result.skipped_reason
-                    or result.all_chunks_failed
-                    or result.failed_chunks
-                    or result.security_failures
-                    or result.dependency_failures
-                    or result.verification_pending
-                    or manifest.get("related_pending")
-                )
+                result and self._coverage_ready(result) and not result.verification_pending
             )
             version_fields = {
                 "strategy_revision": V4_REVISION
@@ -2245,8 +2247,17 @@ class ReviewEngine:
             and self._deferred_walkthrough
             and self.trace
             and self.trace.result
-            and self.trace.result.get(
-                "review_verified" if self.trial_arm == "v4" else "trial_verified"
+            and (
+                self.trace.result.get(
+                    "review_verified" if self.trial_arm == "v4" else "trial_verified"
+                )
+                # Candidate verification still owns approval. A complete diff
+                # can already repair a failed explanation on the same comment.
+                or (
+                    self.trial_arm == "v4"
+                    and result.verification_candidates
+                    and self._coverage_ready(result)
+                )
             )
         )
         recovered_coverage = bool(
