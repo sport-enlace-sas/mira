@@ -57,6 +57,7 @@ class Worker:
                 if not await self.valid(run) or not await self.railway.empty():
                     return
                 group = await self.runners.group()
+                await self.railway.verify_checkpoint()
                 await asyncio.to_thread(self.queue.creating, run)
                 creating = True
                 vm = await self.railway.create()
@@ -70,6 +71,8 @@ class Worker:
                     await asyncio.sleep(2)
                 if not await self.valid(run):
                     return
+                await self.railway.verify_checkpoint()
+                await self.railway.verify_guest(vm)
                 runner, config = await self.runners.jit(run, group)
                 await asyncio.to_thread(self.queue.attach, run, vm, runner)
                 await self.railway.launch(vm, config)
@@ -107,6 +110,9 @@ class Worker:
                     if leader and leader[0]:
                         await asyncio.to_thread(self.queue.setup)
                         await self.recover()
+                        if not self.railway.configured:
+                            log.warning("MIRA Web CI disabled after recovery: missing checkpoint")
+                            return
                         while True:
                             await db.execute("SELECT 1")
                             run = await asyncio.to_thread(self.queue.claim)
