@@ -29,4 +29,3 @@ test("discussion history separates earlier closure from the current code verdict
   assert.doesNotMatch(markup, /private text/)
   assert.doesNotMatch(render({thread_history: history}), /Existing conversation/)
 })
-
