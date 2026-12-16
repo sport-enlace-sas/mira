@@ -335,7 +335,8 @@ async def test_same_pr_waits_on_the_starred_session_and_another_pr_can_use_backu
         await asyncio.gather(first, *([second] if second else []), return_exceptions=True)
 
 
-async def test_pr_tries_another_starred_connection_before_an_unstarred_login(store, monkeypatch):
+@pytest.mark.parametrize("backup_works", [True, False], ids=["account-fallback", "model-fallback"])
+async def test_pr_uses_another_account_before_switching_models(store, monkeypatch, backup_works):
     from mira.ai.review_turns import ReviewTurns
 
     anchor = connection(store, "team")
@@ -351,13 +352,18 @@ async def test_pr_tries_another_starred_connection_before_an_unstarred_login(sto
     accounts = []
 
     async def infer(client, _prompt):
-        accounts.append(client.secret["auth"]["tokens"]["account_id"])
+        accounts.append((client.effective_model, client.secret["auth"]["tokens"]["account_id"]))
+        if client.effective_model == "astra" and not backup_works:
+            raise LLMError("claude_usage_limit", model=client.effective_model)
         return '{"ok":true}'
 
     monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
-    async with turns.acquire("example/repo#7", background=False):
-        assert await asyncio.wait_for(provider.complete([]), 2) == '{"ok":true}'
-    assert accounts == ["star-two"]
+    async with turns.acquire("example/repo#8", background=False):
+        assert await asyncio.wait_for(provider.complete([]), 5) == '{"ok":true}'
+    expected = [("astra", "backup")]
+    if not backup_works:
+        expected.append(("sol", "star-two"))
+    assert accounts == expected
 
 
 async def test_pr_can_use_a_healthy_login_when_the_starred_login_is_expiring(store, monkeypatch):

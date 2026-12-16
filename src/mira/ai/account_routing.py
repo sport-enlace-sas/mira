@@ -8,6 +8,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator, Collection
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from itertools import chain
 
 from mira.ai.catalog import CODEX_CATALOG_TTL
 from mira.ai.inference_slots import inference_slots
@@ -442,16 +443,19 @@ class AccountRouter:
         owned_by_pr: dict[int, set[str]] = {}
         tried_starred_accounts: dict[int, set[str]] = {}
         if prefer_starred_for_pr:
-            # Wait behind this PR's own batches only after trying every
-            # configured preferred route. Other PRs can use the backup pool.
-            phases = ("starred", "same_pr", "alternate", "wait")
-        elif adaptive:
-            phases = ("try", "wait")
+            # Account preference is local to a model. A preferred account on
+            # the next flow node must not bypass this model's available logins.
+            available = (
+                (index, node, phase)
+                for index, node in order
+                for phase in ("starred", "same_pr", "alternate")
+            )
         else:
-            phases = ("try",)
-        schedule = ((index, node, phase) for phase in phases for index, node in order)
+            available = ((index, node, "try") for index, node in order)
+        # Busy accounts may be tried again if none of the immediate routes worked.
+        waiting = ((index, node, "wait") for index, node in order) if adaptive else ()
 
-        for position, (index, node, phase) in enumerate(schedule):
+        for position, (index, node, phase) in enumerate(chain(available, waiting)):
             wait = phase in {"same_pr", "wait"}
             waiting_ids = (owned_by_pr if phase == "same_pr" else deferred).get(index, set())
             if wait and not waiting_ids:

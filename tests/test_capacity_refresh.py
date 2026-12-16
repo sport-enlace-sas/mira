@@ -4,10 +4,12 @@ from unittest.mock import AsyncMock, Mock, call
 import pytest
 
 
-async def test_worker_reads_account_capacity_off_the_server_event_loop(monkeypatch):
+@pytest.mark.parametrize("waiting", [False, True], ids=["new-review", "security-resume"])
+async def test_worker_reads_account_capacity_off_the_server_event_loop(monkeypatch, waiting):
     from mira.ai import runtime
-    from mira.config import MiraConfig
+    from mira.config import MiraConfig, ReviewConfig
     from mira.dashboard import api
+    from mira.exceptions import CoverageStage
     from mira.platforms.server import _consume_review_jobs
 
     class JobClaimed(Exception):
@@ -17,18 +19,30 @@ async def test_worker_reads_account_capacity_off_the_server_event_loop(monkeypat
     observed = []
     ai = Mock()
 
-    def read_capacity():
+    def read_capacity(**_options):
         observed.append(get_ident())
-        return 1
+        return CoverageStage.SECURITY if waiting else 1
 
-    ai.review_capacity.side_effect = read_capacity
+    if waiting:
+        ai.review_capacity.return_value = 0
+        ai.available_coverage_stages.side_effect = read_capacity
+    else:
+        ai.review_capacity.side_effect = read_capacity
     db = Mock()
+    db.has_claimable_review_jobs.side_effect = lambda **opts: (
+        waiting if opts.get("waiting_for_capacity") else True
+    )
     db.claim_next_review_job.side_effect = JobClaimed
     monkeypatch.setattr(runtime, "current", lambda: ai)
     monkeypatch.setattr(api, "_app_db", db)
     with pytest.raises(JobClaimed):
-        await _consume_review_jobs(Mock(), "mira", MiraConfig(), worker=2)
+        await _consume_review_jobs(
+            Mock(), "mira", MiraConfig(review=ReviewConfig(queue_workers=4)), worker=4
+        )
     assert len(observed) == 1 and observed[0] != main_thread
+    assert db.claim_next_review_job.call_args.kwargs["available_stages"] == (
+        CoverageStage.SECURITY if waiting else 0
+    )
 
 
 @pytest.mark.parametrize("first_error", [None, ValueError("session was removed")])

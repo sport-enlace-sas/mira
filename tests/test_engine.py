@@ -4323,6 +4323,8 @@ def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
         handoff_requested=None,
         description="",
         attempt=1,
+        pause_for_capacity=False,
+        resume_after_capacity=False,
     ):
         pr = replace(
             mock_provider.get_pr_info.return_value,
@@ -4356,7 +4358,10 @@ def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
         engine.trial_arm = "v4"
         engine.audit_generation = generation
         engine.restore_private_report = restore_private
+        engine.resume_after_capacity = resume_after_capacity
         result = await engine.review_pr(pr.url, pr_info=pr)
+        if pause_for_capacity:
+            await engine.save_coverage_continuation()
         run.last_result = result
         trace.finish("completed")
         assert result.coverage_manifest and set(result.failed_paths) == set(expected_failed_paths)
@@ -4364,6 +4369,74 @@ def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
 
     run.config = config
     return run
+
+
+@pytest.mark.parametrize("historical", [False, True], ids=["current", "archived"])
+async def test_v4_resumes_saved_batches_after_a_prolonged_capacity_wait(
+    v4_review_job, mock_llm, mock_provider, monkeypatch, historical
+):
+    import time
+
+    from mira.core import engine as review_engine
+    from mira.core.passes import _chunk_failure, _SecurityScanOutcome
+    from mira.dashboard import api
+    from mira.exceptions import CoverageStage
+
+    db = api._app_db
+    v4_review_job.config.review.walkthrough = True
+    pr = mock_provider.get_pr_info.return_value
+    assert db.enqueue_review_job(
+        owner=pr.owner,
+        repo=pr.repo,
+        pr_number=pr.number,
+        head_sha="a" * 40,
+        pr_url=pr.url,
+        pr_title=pr.title,
+        installation_id=91,
+        is_private=True,
+    )
+    job = db.claim_next_review_job()
+    security_waits = True
+    context_windows = []
+    plan = review_engine.plan_flow_chunks
+
+    def record_plan(files, context_window, *args, **kwargs):
+        context_windows.append(context_window)
+        return plan(files, context_window, *args, **kwargs)
+
+    async def security(_llm, _fallback, files, *_args, **_kwargs):
+        if security_waits:
+            return _SecurityScanOutcome(failure=_chunk_failure(files, "Account quota exhausted"))
+        return _SecurityScanOutcome([])
+
+    monkeypatch.setattr("mira.core.passes._security_scan_once", security)
+    monkeypatch.setattr(review_engine, "plan_flow_chunks", record_plan)
+    await v4_review_job("a", job.id, pause_for_capacity=True)
+    mock_provider.start_check_run.assert_awaited_once()
+    db.finish_review_job(job.id, retry=True, blocked_stages=CoverageStage.SECURITY)
+    later = time.time() + 8 * 24 * 3600
+    monkeypatch.setattr("mira.ai.store.time.time", lambda: later)
+    mock_llm.snapshot["review"]["version"] += 1
+    v4_review_job.config.llm.max_context_tokens += 15_000
+    resumed = db.claim_next_review_job(available_stages=CoverageStage.SECURITY)
+    assert resumed.blocked_coverage_stages == CoverageStage.SECURITY
+    await v4_review_job(
+        "a", job.id, attempt=resumed.attempts, pause_for_capacity=True, resume_after_capacity=True
+    )
+    mock_provider.start_check_run.assert_awaited_once()
+    db.finish_review_job(job.id, retry=True, blocked_stages=CoverageStage.SECURITY)
+    later += 120
+    security_waits = False
+    resumed = db.claim_next_review_job(available_stages=CoverageStage.SECURITY)
+    manifest, _ = await v4_review_job(
+        "a", job.id, attempt=resumed.attempts, resume_after_capacity=True, private=historical
+    )
+    assert manifest["complete"]
+    assert all(group["reused"] for group in manifest["groups"])
+    assert len(context_windows) == 3 and len(set(context_windows)) == 1
+    assert mock_provider.start_check_run.await_count == (1 if historical else 2)
+    assert v4_review_job.last_result.needs_publication_on_return is historical
+    assert mock_llm.review.await_count == 1
 
 
 @pytest.mark.parametrize("state", ["pending", "completed", "in_flight"])
