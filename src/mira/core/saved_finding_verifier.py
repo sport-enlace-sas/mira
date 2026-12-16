@@ -82,6 +82,11 @@ _GUARD = re.compile(
 _TEST_PATH = re.compile(
     r"(?:^|/)(?:tests?|__tests__|spec|fixtures?)/|(?:^|/)test_|[._-](?:test|spec)\.", re.I
 )
+_UI_FILE = re.compile(r"\.(?:[cm]?[jt]sx?|svelte|vue|html?)$", re.I)
+_UI_SPEC = re.compile(r"[._-](?:test|spec|e2e)\.", re.I)
+_UI_TEST_ID = re.compile(
+    r"""(?:\bdata-testid\s*=\s*|\b(?:get|query|find)(?:All)?ByTestId\(\s*)["']([\w.:-]{4,96})["']"""
+)
 _NEGATIVE_SEARCH = re.compile(
     r"\b(?:no (?:\w+ ){0,3}(?:evidence|callers?|uses?|usages?|consumers?|tests?|matches)"
     r"(?: (?:was|were|could be|can be))? (?:found|observed|located|seen|identified|shows?|demonstrates?)|"
@@ -469,7 +474,15 @@ def _historical_anchor(pr, token, scope, own_tree, finding, request):
     return path, [replace(historical, kind="historical")] if historical else []
 
 
-def _inspect(trees, finding, request, history=(), *, anchor=None, whole_anchor=()):
+def _ui_ids(line: str) -> list[str]:
+    if len(line) > 400 or line.lstrip().startswith(("//", "/*", "*", "{/*", "<!--")):
+        return []
+    return _UI_TEST_ID.findall(line)
+
+
+def _inspect(
+    trees, finding, request, history=(), *, anchor=None, whole_anchor=(), changed_paths=()
+):
     _, own_tree, _ = trees[0]
     if anchor is None:
         anchor = own_tree.read(finding.path)
@@ -489,6 +502,7 @@ def _inspect(trees, finding, request, history=(), *, anchor=None, whole_anchor=(
     imports = source_imports(finding.path, anchor, set(own_tree.blobs)) if anchor else {}
     selected: list[RelatedContext] = []
     own_pr = trees[0][0]
+    anchor_is_test = bool(_TEST_PATH.search(finding.path))
     if anchor:
         head = snippet(
             own_pr,
@@ -497,10 +511,18 @@ def _inspect(trees, finding, request, history=(), *, anchor=None, whole_anchor=(
             git_source_lines(anchor),
             finding.line,
             before=12,
-            after=12,
+            # A test declaration can precede its first interaction by several setup lines.
+            after=24 if anchor_is_test and finding.path in changed_paths else 12,
         )
         if head and head.excerpt:
             selected.append(replace(head, kind="anchor"))
+    # A browser test in a different review batch often has no import or symbol
+    # in common with the widget. Match literal selectors in pinned code only.
+    selectors: set[str] = set()
+    if selected and finding.path in changed_paths and _UI_FILE.search(finding.path):
+        ids = [key for _, line in _numbered_source_lines(selected[0]) for key in _ui_ids(line)]
+        selectors = set(ids[:4])
+    peers: list[RelatedContext] = []
     limited = not selected
     focused = {}
     named = set(wanted)
@@ -516,7 +538,8 @@ def _inspect(trees, finding, request, history=(), *, anchor=None, whole_anchor=(
         explicit = {path for path, numbers in requested.items() if any(numbers)}
         groups: dict[str, list[tuple[tuple, RelatedContext]]] = defaultdict(list)
         hits = focused[tree.repository] = {}
-        for path, source in tree.matches(terms, linked | explicit):
+        search = [*terms, *sorted(selectors)] if own and selectors else terms
+        for path, source in tree.matches(search, linked | explicit):
             if source is None:
                 limited = True
                 continue
@@ -530,6 +553,22 @@ def _inspect(trees, finding, request, history=(), *, anchor=None, whole_anchor=(
             named_in_file = {}
             alias_calls = set()
             test = bool(_TEST_PATH.search(path))
+            if (
+                own
+                and selectors
+                and path in changed_paths
+                and test != anchor_is_test
+                and _UI_FILE.search(path)
+            ):
+                for n, line in enumerate(lines, 1):
+                    if selectors.isdisjoint(_ui_ids(line)):
+                        continue
+                    peer = snippet(pr, tree.sha, path, lines, n, before=14, after=14)
+                    if peer:
+                        peers.append(replace(peer, kind="ui_peer"))
+                        peers.sort(key=lambda r: not _UI_SPEC.search(r.path))
+                        del peers[2:]
+                        break
             imports_package = bool(package and package in source)
             co_occurrence = sum(name in source for name in wanted)
             if imports_package and word:
@@ -612,6 +651,7 @@ def _inspect(trees, finding, request, history=(), *, anchor=None, whole_anchor=(
             for kind in ("consumer", "test", "definition"):
                 if i < len(groups[kind]):
                     selected.append(groups[kind][i][1])
+    selected[1:1] = peers
     if request:
         # A cited contract may be named in source rather than in the verifier's prose.
         docs = [
@@ -661,7 +701,7 @@ def _inspect(trees, finding, request, history=(), *, anchor=None, whole_anchor=(
     return refs, limited
 
 
-def _initial_evidence(trees, finding, request, history):
+def _initial_evidence(trees, finding, request, history, changed_paths=()):
     tree = trees[0][1]
     anchor = tree.read(finding.path) or ""
     units = select_units(tree, finding.path, anchor, [finding.line], "", set(), target=True)
@@ -672,7 +712,15 @@ def _initial_evidence(trees, finding, request, history):
         first = next(pages)
         if not first.fragment and next(pages, None) is None:
             whole = first.refs
-    refs, limited = _inspect(trees, finding, request, history, anchor=anchor, whole_anchor=whole)
+    refs, limited = _inspect(
+        trees,
+        finding,
+        request,
+        history,
+        anchor=anchor,
+        whole_anchor=whole,
+        changed_paths=changed_paths,
+    )
     return refs, limited, unit
 
 
@@ -1134,7 +1182,7 @@ async def verify_saved_finding(
             )
         finding = replace(finding, path=path)
         refs, limited, unit = await asyncio.to_thread(
-            _initial_evidence, trees, finding, request, history
+            _initial_evidence, trees, finding, request, history, scope.get("changed_paths") or {}
         )
         own = f"{pr.owner}/{pr.repo}"
         anchored = any(ref.kind == "anchor" for ref in refs)
@@ -1190,6 +1238,12 @@ async def verify_saved_finding(
             )
             from mira.ai.runtime import FlowProvider
 
+            if any(ref.kind == "ui_peer" for ref in refs):
+                note += (
+                    "Changed sources using the same test ID may connect UI code with its test. "
+                    "Compare the interaction and assertions with the implementation before "
+                    "claiming either is missing. A matching ID alone cannot prove coverage. "
+                )
             reuse = None
             if (
                 complete

@@ -960,6 +960,18 @@ class ReviewEngine:
         """How a comment has to address the bot for a command to be picked up."""
         return f"@{(self.bot_name or 'miracodeai').removesuffix('[bot]')}"
 
+    @staticmethod
+    def _coverage_ready(result: ReviewResult) -> bool:
+        manifest = result.coverage_manifest or {}
+        return manifest.get("complete") is True and not (
+            result.skipped_reason
+            or result.all_chunks_failed
+            or result.failed_chunks
+            or result.security_failures
+            or result.dependency_failures
+            or manifest.get("related_pending")
+        )
+
     def _check_status_key(self, pr_info: PRInfo, result: ReviewResult) -> str:
         """Pick the check-run conclusion from what the review actually did.
 
@@ -1100,6 +1112,27 @@ class ReviewEngine:
         elif run_id is not None:
             conclusion, title, summary = self._CHECK_CONCLUSIONS[status_key]
             summary = summary.format(mention=self._mention())
+            manifest = (result.coverage_manifest if result else None) or {}
+            if (
+                status_key == "incomplete"
+                and result
+                and result.verification_pending
+                and self._coverage_ready(result)
+                and manifest.get("inventory_complete")
+                and all(
+                    f.get("status") in {"reviewed", "ignored"} for f in manifest.get("files", [])
+                )
+                and not any(r.get("kind") == "pending" for r in manifest.get("related_context", []))
+            ):
+                prior = (manifest.get("finding_verification") or {}).get("prior_findings") or []
+                title = "Finding verification incomplete"
+                summary = (
+                    "The eligible diff is covered. Check the outstanding evidence in the prior "
+                    "review threads and the review report before approval."
+                    if any(row.get("status") == "unverifiable" for row in prior)
+                    else "The eligible diff is covered. Finding verification is still incomplete. "
+                    "Check the review report before approval."
+                )
             if pr_info.platform == "github":
                 summary += f" Advisory review for `{pr_info.head_sha[:12]}`."
                 gate = (
@@ -1148,17 +1181,7 @@ class ReviewEngine:
         if v4 or (check_finished and shared.get("live_trial") in {"v1", "v2", "v3"}):
             manifest = (result.coverage_manifest or {}) if result else {}
             verified = bool(
-                result
-                and manifest.get("complete") is True
-                and not (
-                    result.skipped_reason
-                    or result.all_chunks_failed
-                    or result.failed_chunks
-                    or result.security_failures
-                    or result.dependency_failures
-                    or result.verification_pending
-                    or manifest.get("related_pending")
-                )
+                result and self._coverage_ready(result) and not result.verification_pending
             )
             version_fields = {
                 "strategy_revision": V4_REVISION
@@ -2245,8 +2268,17 @@ class ReviewEngine:
             and self._deferred_walkthrough
             and self.trace
             and self.trace.result
-            and self.trace.result.get(
-                "review_verified" if self.trial_arm == "v4" else "trial_verified"
+            and (
+                self.trace.result.get(
+                    "review_verified" if self.trial_arm == "v4" else "trial_verified"
+                )
+                # Candidate verification still owns approval. A complete diff
+                # can already repair a failed explanation on the same comment.
+                or (
+                    self.trial_arm == "v4"
+                    and result.verification_candidates
+                    and self._coverage_ready(result)
+                )
             )
         )
         recovered_coverage = bool(
