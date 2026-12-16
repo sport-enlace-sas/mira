@@ -12,7 +12,7 @@ El piloto usa una reserva persistente en PostgreSQL y una sola VM de pruebas ef�
 
 ## Presupuesto y capacidad
 
-El [presupuesto del código](../src/mira/web_ci/queue.py) se conserva en la base de datos. Los US$10 incluyen una reserva conjunta de US$3 para los ensayos manuales supervisados y cuatro de US$1,75 para intentos automáticos. Los fallos consumen reserva y los reenvíos del mismo intento no crean otra. No borrar filas, rotar la base ni reiniciar el presupuesto durante el piloto.
+El [presupuesto del código](../src/mira/web_ci/queue.py) se conserva en la base de datos. Los US$10 incluyen una reserva conjunta de US$4,75 para los ensayos supervisados de los PR #1466 y #1474 y tres de US$1,75 para intentos automáticos. Los fallos consumen reserva y los reenvíos del mismo intento no crean otra. No borrar filas, rotar la base ni reiniciar el presupuesto durante el piloto.
 
 Cada lote usa una sola máquina de hasta 24 vCPU y 24 GB, el [máximo estándar de Pro](https://docs.railway.com/sandboxes#sandbox-size). A plena carga, 30 minutos suponen aproximadamente US$1 de cómputo según las [tarifas de Sandbox](https://docs.railway.com/sandboxes#pricing). El supervisor limita la ejecución, vigila el tráfico enviado por la interfaz y detiene el runner al alcanzar 1 GB observado. La VM tiene un plazo de inactividad de dos minutos. La reserva es conservadora y no equivale a una garantía de facturación individual. El control de gasto del espacio de trabajo abarca otros servicios. No reducirlo para este ensayo.
 

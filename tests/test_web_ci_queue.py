@@ -51,19 +51,19 @@ def test_duplicate_delivery_claims_one_slot(db_url):
 def test_cap_persists_across_restart_and_failed_attempts(db_url):
     from mira.web_ci.queue import CAP_CENTS, PREFLIGHT_CENTS, RESERVE_CENTS, Queue
 
-    # Include the supervised repeat of PR 1466 without exceeding the whole pilot.
-    assert PREFLIGHT_CENTS >= 300
-    assert PREFLIGHT_CENTS + 4 * RESERVE_CENTS <= CAP_CENTS == 1000
+    # Reserve supervised trials on PRs 1466 and 1474 before any automatic job.
+    assert PREFLIGHT_CENTS == 475
+    assert PREFLIGHT_CENTS + 3 * RESERVE_CENTS == CAP_CENTS == 1000
     q = Queue(db_url)
     q.setup()
-    for i in range(4):
+    for i in range(3):
         run = request(i + 1)
         assert q.enqueue(run) == "queued"
         assert q.claim() == run
         q.finish(run, "failed")
     q = Queue(db_url)
     q.setup()
-    assert q.enqueue(request(5)) == "budget_exhausted"
+    assert q.enqueue(request(4)) == "budget_exhausted"
     assert q.enqueue(request(1)) == "failed"
     assert q.claim() is None
 
