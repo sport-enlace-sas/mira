@@ -52,7 +52,8 @@ def test_cap_persists_across_restart_and_failed_attempts(db_url):
     from mira.web_ci.queue import CAP_CENTS, PREFLIGHT_CENTS, RESERVE_CENTS, Queue
 
     # Reserve supervised trials on PRs 1466 and 1474 before any automatic job.
-    assert PREFLIGHT_CENTS == 475
+    assert PREFLIGHT_CENTS == 550
+    assert RESERVE_CENTS == 150
     assert PREFLIGHT_CENTS + 3 * RESERVE_CENTS == CAP_CENTS == 1000
     q = Queue(db_url)
     q.setup()
