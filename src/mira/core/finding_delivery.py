@@ -104,6 +104,7 @@ def project_finding_verification(
         for key in (
             "thread_history",
             "code_verdict",
+            "reused_from_sha",
             "lookup_status",
             "evidence_policy",
             "basis",

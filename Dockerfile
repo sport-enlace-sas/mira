@@ -1,7 +1,7 @@
 ARG CODEX_VERSION=0.170.0
 
 # ── Stage 1: build the React UI ───────────────────────────────────
-FROM node:20-slim AS ui-builder
+FROM mirror.gcr.io/library/node:20-slim AS ui-builder
 ARG CODEX_VERSION
 ARG CLAUDE_CODE_VERSION=2.1.282
 WORKDIR /ui
@@ -13,7 +13,7 @@ COPY ui/mira/ ./
 RUN npm run build
 
 # ── Stage 2: pinned OpenCodeReview delegation binary ───────────────
-FROM golang:1.25-bookworm AS ocr-builder
+FROM mirror.gcr.io/library/golang:1.25-bookworm AS ocr-builder
 ARG OPEN_CODE_REVIEW_COMMIT=7a571b78d3493b249f6ad14d835c6a79a0a67d2e
 RUN git clone https://github.com/alibaba/open-code-review.git /src/ocr \
  && cd /src/ocr \
@@ -22,7 +22,7 @@ RUN git clone https://github.com/alibaba/open-code-review.git /src/ocr \
  && CGO_ENABLED=0 go build -trimpath -buildvcs=true -o /out/ocr ./cmd/opencodereview
 
 # ── Stage 3: backend + bundled UI ─────────────────────────────────
-FROM python:3.12-slim
+FROM mirror.gcr.io/library/python:3.12-slim
 ARG CODEX_VERSION
 ENV MIRA_CODEX_CLI_VERSION=$CODEX_VERSION
 LABEL org.opencontainers.image.source="https://github.com/miracodeai/mira"

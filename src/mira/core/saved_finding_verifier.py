@@ -708,6 +708,8 @@ def _contextual_proof(finding, basis, cites, refs):
 def _evidence_key(tree, scope, finding, refs, directions):
     # The lookup itself always runs on the new pin. Require the ENTIRE blob of
     # every input, not just the cited line or a matching candidate title.
+    if scope.get("force_full_review"):
+        return None
     sources = []
     for ref in refs:
         if ref.repository != tree.repository or ref.sha != tree.sha or ref.path not in tree.blobs:
@@ -1198,7 +1200,7 @@ async def verify_saved_finding(
                 and not scope.get("missing_consumer_evidence")
                 and isinstance(llm, FlowProvider)
                 and llm.shared.get("finding_verification")
-                and not llm.shared.get("force_full_review")
+                and llm.shared.get("verification_policy")
             ):
                 reuse = (
                     llm.runtime.store,
@@ -1207,6 +1209,8 @@ async def verify_saved_finding(
                         "pr": [own, pr.number, pr.base_sha],
                         "scope": scope,
                         "strategy": llm.shared.get("review_strategy"),
+                        "policy": llm.shared["verification_policy"],
+                        "force_full_review": llm.shared.get("force_full_review", True),
                         "scenario": llm.scenario,
                         "flow": llm.snapshot.get(llm.scenario),
                     },

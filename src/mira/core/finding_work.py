@@ -151,6 +151,13 @@ async def finding_context(
         "head_sha": pr.head_sha,
         "installation_id": installation_id,
         "marker_base_sha": pr.base_sha,
+        "verification_policy": [
+            manifest.get("policy_digest"),
+            manifest.get("strategy_revision"),
+            manifest.get("audit_generation", 0),
+        ]
+        if manifest.get("policy_digest")
+        else None,
         "bot_name": bot_name,
         "trial_arm": trial_arm if trial_arm != "v4" else "",
         "review_version": manifest.get("review_version") or trial_arm,
@@ -371,6 +378,8 @@ async def _consume_finding(store, app_auth, claim):
                 # Reuse the managed session reservation without sharing the
                 # identity of a worker running the PR's technical review.
                 finding_verification=True,
+                force_full_review=context.get("force_full_review", True),
+                verification_policy=context.get("verification_policy"),
                 worker=_LAST_REVIEW_WORKER_ID + verifier_worker
                 if verifier_worker is not None
                 else None,

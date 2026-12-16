@@ -867,6 +867,12 @@ class FlowProvider:
         credential_id: str | None = None,
         **kwargs: Any,
     ) -> Any:
+        if (
+            mode == "real"
+            and self.scenario == "learning"
+            and not await asyncio.to_thread(self.runtime.store.learning_budget_available)
+        ):
+            raise LLMError("daily_learning_budget")
         flow = flow or self.snapshot.get(self.scenario)
         if not flow:
             raise LLMError("ai_scenario_unassigned", scenario=self.scenario)

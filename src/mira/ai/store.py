@@ -826,7 +826,8 @@ class AIStore(FindingThreadOutbox):
             "SELECT 1 FROM mira_review_jobs WHERE id=? AND platform='github' "
             "AND owner=? AND repo=? AND pr_number=? AND installation_id=? AND head_sha=? "
             "AND (base_sha=? OR (base_sha='' AND snapshot_data='')) "
-            "AND status IN ('pending','running','completed','failed') AND error<>'cancelled_by_user'",
+            "AND status IN ('pending','running','completed','failed') AND error<>'cancelled_by_user' "
+            f"AND {review_limits.OPEN_JOB}",
             (
                 job_id,
                 pr["owner"],
@@ -844,6 +845,14 @@ class AIStore(FindingThreadOutbox):
             "UPDATE ai_review_reports SET status='pending' WHERE status='running'",
         )
 
+    def learning_budget_available(self) -> bool:
+        return bool(self.rows("SELECT 1 WHERE " + review_limits.within_budget("learning")))
+
+    def review_report_is_historical(self, job_id: int) -> bool:
+        return bool(
+            self.rows("SELECT 1 FROM mira_review_jobs WHERE id=? AND historical=1", (job_id,))
+        )
+
     def claim_review_report(self) -> tuple[int, int, dict] | None:
         # The supervisor owns interruption recovery. Consumers claim distinct
         # rows, even if they poll at the same time.
@@ -853,7 +862,8 @@ class AIStore(FindingThreadOutbox):
                 self.sql(
                     "SELECT job_id,attempts,data FROM ai_review_reports WHERE status='pending' "
                     "AND NOT EXISTS (SELECT 1 FROM mira_review_jobs WHERE id=ai_review_reports.job_id "
-                    f"AND NOT ({review_limits.OPEN_JOB})) "
+                    f"AND (NOT ({review_limits.OPEN_JOB}) OR "
+                    f"(historical=1 AND NOT ({review_limits.within_budget('history')})))) "
                     "AND next_attempt_at<=? ORDER BY next_attempt_at,job_id LIMIT 1" + lock
                 ),
                 (time.time(),),

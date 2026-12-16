@@ -688,9 +688,18 @@ async def _observe_review_version(app_auth, payload, owner: str, repo: str, numb
         return
     checked_at = time.time()
     try:
-        current = await asyncio.wait_for(
-            app_auth.get_pull(installation, owner, repo, number), timeout=10
-        )
+        signed = payload.get("pull_request") or {}
+        # Unlike a plain close or draft, a GitHub merge is irreversible.
+        if (
+            payload.get("action") == "closed"
+            and signed.get("merged") is True
+            and signed.get("number") == number
+        ):
+            current = signed
+        else:
+            current = await asyncio.wait_for(
+                app_auth.get_pull(installation, owner, repo, number), timeout=10
+            )
         if not current:
             return
         head = (current.get("head") or {}).get("sha", "")

@@ -658,6 +658,7 @@ async def _consume_reports(store: AIStore, app_auth: GitHubAppAuth) -> None:
                 review_strategy=report.get("review_version") or report.get("trial_arm"),
                 adaptive_audit=True,
                 background=True,
+                is_historical=partial(store.review_report_is_historical, job_id),
                 compact_report=bool(report.get("compact_report"))
                 or len(report.get("flows") or []) > _FLOWS_PER_PAGE,
                 pr_key=f"{report['pr']['owner']}/{report['pr']['repo']}#{report['pr']['number']}",

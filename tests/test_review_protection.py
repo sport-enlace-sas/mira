@@ -126,7 +126,7 @@ async def test_only_identical_pinned_evidence_reuses_a_verified_local_grade(
 
     monkeypatch.setattr(verifier, "_critique_verdicts", grade)
 
-    async def check(char, blob, version=1):
+    async def check(char, blob, version=1, manual=False):
         sha = char * 40
         source = RelatedContext("acme/repo", sha, "test.py", "1: return -1", "anchor")
         tree = SimpleNamespace(repository="acme/repo", sha=sha, blobs={"test.py": (blob, 75)})
@@ -137,7 +137,11 @@ async def test_only_identical_pinned_evidence_reuses_a_verified_local_grade(
             [source],
             "",
             [],
-            reuse=(store, tree, {"pr": "acme/repo#5", "flow": version}),
+            reuse=(
+                store,
+                tree,
+                {"pr": "acme/repo#5", "flow": version, "force_full_review": manual},
+            ),
         )
 
     first = await check("a", b"123")
@@ -147,4 +151,93 @@ async def test_only_identical_pinned_evidence_reuses_a_verified_local_grade(
     assert second["reused_from_sha"] == "a" * 40
     await check("c", b"321")
     await check("d", b"321", version=2)
-    assert calls == ["a" * 40, "c" * 40, "d" * 40]
+    await check("e", b"321", version=2, manual=True)
+    await check("f", b"321", version=2, manual=True)
+    assert calls == [x * 40 for x in "acdef"]
+
+
+def test_historical_reports_wait_out_budget_and_stay_paused_on_merge(
+    version_db, tmp_path, monkeypatch
+):
+    from dataclasses import asdict
+
+    db = version_db
+    store = AIStore(db, tmp_path / "ai")
+    pr = admission.PR
+    assert admission.enqueue(db)
+    old = db.claim_next_review_job()
+    assert admission.enqueue(db, replace(pr, head_sha=admission.HEAD_B), when=101)
+    store.enqueue_review_report(
+        old.id, {"pr": asdict(pr), "technical_duration_ms": 200, "installation_id": 20}
+    )
+    monkeypatch.setenv("MIRA_HISTORY_DAILY_TOKENS", "0")
+    assert store.claim_review_report() is None
+    monkeypatch.setenv("MIRA_HISTORY_DAILY_TOKENS", "5000")
+    assert store.claim_review_report()[0] == old.id
+    assert store.review_report_is_historical(old.id)
+    store.recover_review_reports()
+    assert db.observe_review_version(
+        pr.owner,
+        pr.repo,
+        pr.number,
+        head=admission.HEAD_B,
+        base=pr.base_sha,
+        eligible=False,
+        checked_at=time.time() + 1,
+        legacy_cancel_reason="pr_merged",
+    )
+    assert store.claim_review_report() is None
+
+
+async def test_nonqueued_learning_stops_before_inference_at_daily_limit(
+    version_db, tmp_path, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    import pytest
+
+    from mira.ai.runtime import AIRuntime, FlowProvider
+    from mira.config import LLMConfig
+    from mira.exceptions import LLMError
+    from tests.test_ai_vault_flows import chain, connection, mock_broker
+
+    store = AIStore(version_db, tmp_path / "ai")
+    cid, _ = connection(store)
+    chain(store, cid, models=("fable",))
+    runtime = AIRuntime(store)
+    invoke = AsyncMock(return_value="hello")
+    mock_broker(runtime, invoke)
+    llm = FlowProvider(runtime, LLMConfig(), "learning", runtime.snapshot())
+    monkeypatch.setenv("MIRA_LEARNING_DAILY_TOKENS", "0")
+    with pytest.raises(LLMError, match="learning budget"):
+        await llm.complete([{"role": "user", "content": "Learn"}])
+    invoke.assert_not_awaited()
+
+
+async def test_merged_webhook_pauses_even_during_github_outage(version_db, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from mira.platforms.github import webhook
+
+    db = version_db
+    assert admission.enqueue(db)
+    monkeypatch.setattr(webhook, "_get_app_db", lambda: db)
+    await webhook._observe_review_version(
+        SimpleNamespace(get_pull=AsyncMock(side_effect=OSError("unavailable"))),
+        {
+            "action": "closed",
+            "installation": {"id": 20},
+            "pull_request": {
+                "merged": True,
+                "number": 5,
+                "head": {"sha": admission.HEAD_A},
+                "base": {"sha": admission.BASE_A},
+            },
+        },
+        "acme",
+        "repo",
+        5,
+    )
+    assert db.claim_next_review_job() is None
+    assert db.list_review_jobs()[0].error == "pr_merged_paused"

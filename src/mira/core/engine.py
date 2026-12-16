@@ -2102,6 +2102,7 @@ class ReviewEngine:
                         else None,
                     },
                 )
+                context["force_full_review"] = not self._reuse_previous_heads
                 context["initial_comment_id"] = (
                     placeholder_id if type(placeholder_id) is int else None
                 )
