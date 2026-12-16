@@ -105,6 +105,9 @@ def configure(app: FastAPI, auth: GitHubAppAuth | None, db: AppDatabase) -> Pilo
     client = httpx.AsyncClient(timeout=10, follow_redirects=False, trust_env=False)
     queue = Queue(url)
     current = Current(client, db, auth)
-    mount(app, queue, current)
+    railway = Railway(client, project)
+    # Without a checkpoint we still need to reconcile a guest from the previous deploy.
+    if railway.configured:
+        mount(app, queue, current)
     runners = Runners(client, registrar or current.installation_token)
-    return Pilot(Worker(queue, Railway(client, project), runners, current), client)
+    return Pilot(Worker(queue, railway, runners, current), client)

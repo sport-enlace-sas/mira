@@ -136,3 +136,21 @@ async def test_stale_image_cannot_register_a_runner():
         w.railway.launch.assert_not_awaited()
         w.railway.destroy.assert_awaited_once_with("vm-1")
         w.queue.finish.assert_called_once_with(RUN, "failed")
+
+
+async def test_unconfigured_leader_recovers_without_spending_a_slot(monkeypatch):
+    import psycopg
+
+    w = worker()
+    w.railway.configured = False
+    w.queue.takeover.return_value = (RUN, "ready", "vm-1", 77)
+    w.queue.claim.side_effect = asyncio.CancelledError()
+    db = AsyncMock()
+    db.__aenter__.return_value = db
+    db.execute.return_value.fetchone.return_value = (True,)
+    monkeypatch.setattr(psycopg.AsyncConnection, "connect", AsyncMock(return_value=db))
+    await asyncio.wait_for(w.supervise(), timeout=2)
+    w.railway.destroy.assert_awaited_once_with("vm-1")
+    w.runners.remove.assert_awaited_once_with(77)
+    w.queue.release_recovered.assert_called_once_with(RUN)
+    w.queue.claim.assert_not_called()

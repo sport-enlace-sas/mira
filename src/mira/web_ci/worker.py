@@ -110,6 +110,9 @@ class Worker:
                     if leader and leader[0]:
                         await asyncio.to_thread(self.queue.setup)
                         await self.recover()
+                        if not self.railway.configured:
+                            log.warning("MIRA Web CI disabled after recovery: missing checkpoint")
+                            return
                         while True:
                             await db.execute("SELECT 1")
                             run = await asyncio.to_thread(self.queue.claim)

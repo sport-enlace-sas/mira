@@ -1,3 +1,4 @@
+import hashlib
 import json
 import subprocess
 from pathlib import Path
@@ -236,6 +237,7 @@ def test_checkpoint_recipe_and_cache_handoff(tmp_path):
     root = Path(__file__).resolve().parents[1] / "deploy"
     recipe = (root / "prepare-web-checkpoint.sh").read_text()
     hook = root / "restore-web-cache.sh"
+    assert hashlib.sha256(hook.read_bytes()).hexdigest() + "  restore.sh" in BOOTSTRAP
     for script in (recipe, hook.read_text(), BOOTSTRAP):
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
     for marker in (

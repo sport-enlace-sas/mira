@@ -74,6 +74,7 @@ class Railway:
         self.client = client
         self.headers = {"Project-Access-Token": project_token}
         self.environment = os.getenv("RAILWAY_ENVIRONMENT_ID")
+        self.revision = os.getenv("MIRA_WEB_CHECKPOINT_REVISION", "")
         self.session: tuple[str, str, str, float] | None = None
 
     async def graphql(self, query: str, **variables: Any) -> dict[str, Any]:
@@ -108,11 +109,15 @@ class Railway:
     async def empty(self) -> bool:
         return not await self.live()
 
+    @property
+    def configured(self) -> bool:
+        identity, _, created = self.revision.partition("@")
+        return bool(identity.strip() and created.strip())
+
     async def verify_checkpoint(self) -> None:
         # Railway can reuse the key as ID. Pin the creation timestamp as well
         # on both sides of restoration, before handing over a JIT token.
-        pinned = os.getenv("MIRA_WEB_CHECKPOINT_REVISION")
-        if not pinned or not self.environment:
+        if not self.configured or not self.environment:
             raise RuntimeError("Web checkpoint is not configured")
         response = await self.graphql(
             """query($env:String!) {
@@ -123,7 +128,7 @@ class Railway:
         images = [c for c in response["sandboxCheckpoints"] if c["key"] == CHECKPOINT]
         if (
             len(images) != 1
-            or f"{images[0]['id']}@{images[0]['createdAt']}" != pinned
+            or f"{images[0]['id']}@{images[0]['createdAt']}" != self.revision
             or images[0]["environmentId"] != self.environment
         ):
             raise RuntimeError("Missing or replaced Web checkpoint")
