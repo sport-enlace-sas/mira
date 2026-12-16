@@ -547,6 +547,15 @@ async def test_every_receipt_reusing_a_reply_thread_keeps_its_thread_id(stores, 
     ]
 
 
+async def wait_for_posted_reviews(store, manifest):
+    async with asyncio.timeout(3):
+        while True:
+            receipts = await asyncio.to_thread(store.finding_thread_deliveries, manifest)
+            if receipts and all(item["status"] == "posted" for item in receipts.values()):
+                return receipts
+            await asyncio.sleep(0.01)
+
+
 async def test_supervisor_uses_one_native_delivery_and_persists_each_receipt(stores, monkeypatch):
     from mira.core import finding_threads
     from mira.providers import github_finding_threads
@@ -588,22 +597,66 @@ async def test_supervisor_uses_one_native_delivery_and_persists_each_receipt(sto
         lambda **kw: http_client(transport=httpx.MockTransport(forbid_legacy_request), **kw),
     )
 
-    async def stop(_):
-        raise asyncio.CancelledError
-
-    monkeypatch.setattr(finding_threads.asyncio, "sleep", stop)
     app = SimpleNamespace(
         get_bot_identity=AsyncMock(return_value="audit-bot"),
         get_installation_token=AsyncMock(return_value="fixture"),
     )
-    with pytest.raises(asyncio.CancelledError):
-        await finding_threads.supervise_finding_threads(store, app)
+    worker = asyncio.create_task(finding_threads.supervise_finding_threads(store, app))
+    try:
+        receipts = await wait_for_posted_reviews(store, "worker")
+    finally:
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
     assert groups == [[good, question]]
     assert (summary_inputs[0]["manifest_id"], summary_inputs[0]["manifest_url"]) == ("worker", None)
-    assert [row["review_id"] for row in store.finding_thread_deliveries("worker").values()] == [
-        12,
-        12,
-    ]
+    assert [row["review_id"] for row in receipts.values()] == [12, 12]
+
+
+async def test_supervisor_delivers_another_pr_while_a_native_review_is_pending(stores, monkeypatch):
+    from mira.core import finding_threads
+    from mira.providers import github_finding_threads
+
+    _, store, _ = stores
+    first, second = "slow-pr", "ready-pr"
+    (slow_key,) = admit(stores, first, ["guard"])
+    verify_next(store, "confirmed")
+    ready_keys = admit(stores, second, ["permission", "policy"], number=8)
+    verify_next(store, "confirmed")
+    verify_next(store, "confirmed")
+    slow_started, release_slow = asyncio.Event(), asyncio.Event()
+
+    async def publish(client, pr, entries, **kwargs):
+        assert await kwargs["can_publish"]()
+        if pr.number == 7:
+            slow_started.set()
+            await release_slow.wait()
+        else:
+            await slow_started.wait()
+        return {
+            entry["key"]: {"status": "posted", "surface": "review_summary", "review_id": pr.number}
+            for entry in entries
+        }
+
+    monkeypatch.setattr(github_finding_threads, "deliver_finding_review", publish)
+    app = SimpleNamespace(
+        get_bot_identity=AsyncMock(return_value="audit-bot"),
+        get_installation_token=AsyncMock(return_value="fixture"),
+    )
+    worker = asyncio.create_task(finding_threads.supervise_finding_threads(store, app))
+    try:
+        await asyncio.wait_for(slow_started.wait(), 3)
+        receipts = await wait_for_posted_reviews(store, second)
+        assert {key: item["review_id"] for key, item in receipts.items()} == dict.fromkeys(
+            ready_keys, 8
+        )
+        assert store.finding_thread_deliveries(first)[slow_key]["status"] == "running"
+        release_slow.set()
+        assert (await wait_for_posted_reviews(store, first))[slow_key]["review_id"] == 7
+    finally:
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
 
 
 @pytest.mark.parametrize("reaudit", [False, True], ids=["same-manifest", "reaudit"])

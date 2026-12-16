@@ -32,7 +32,7 @@ from mira.ai.models import SCENARIOS, FlowInput, FlowNode
 from mira.ai.review_turns import ReviewTurns
 from mira.ai.store import AIStore, ConflictError, CredentialNotFound, new_id
 from mira.config import LLMConfig, load_config
-from mira.exceptions import LLMError
+from mira.exceptions import CoverageStage, LLMError
 from mira.llm.utils import OUTPUT_LANGUAGE
 
 _runtime: AIRuntime | None = None
@@ -217,6 +217,13 @@ class AIRuntime:
         """Count distinct available accounts in the assigned review flow."""
         return len(self._scenario_capacities("review"))
 
+    def available_coverage_stages(self) -> CoverageStage:
+        stages = CoverageStage(0)
+        for stage in CoverageStage:
+            if self._scenario_capacities(stage.name.lower(), free_only=True):
+                stages |= stage
+        return stages
+
     def finding_verification_capacity(self) -> int:
         # Account capacities are deduplicated across both flows. Claude API
         # routes may only select accounts explicitly present in their own flow.
@@ -224,13 +231,14 @@ class AIRuntime:
         accounts.update(self._scenario_capacities("fix_verification"))
         return sum(accounts.values())
 
-    def _scenario_capacities(self, scenario: str) -> dict[str, int]:
+    def _scenario_capacities(self, scenario: str, *, free_only: bool = False) -> dict[str, int]:
         flow_id = self.store.assignments().get(scenario)
         if not flow_id:
             return {}
         flow = self.store.flow(flow_id)
         return self.account_capacities(
             [FlowNode.model_validate(n) for n in flow["nodes"]],
+            free_only=free_only,
             adaptive=flow.get("routing") == "adaptive",
         )
 
@@ -692,10 +700,13 @@ class FlowProvider:
                                     active_id, ReviewTurns(capacity=capacity)
                                 )
                                 historical = self.shared.get("is_historical")
+                                archived = bool(historical and await asyncio.to_thread(historical))
+                                if self.scenario == "learning":
+                                    run["budget_lane"] = "learning"
+                                elif archived:
+                                    run["budget_lane"] = "history"
                                 background = bool(
-                                    self.shared.get("background")
-                                    or (historical and await asyncio.to_thread(historical))
-                                    or deferred
+                                    self.shared.get("background") or archived or deferred
                                 )
                                 rank = 2 if self.scenario == "learning" else int(deferred)
                                 step["turn_rank"] = rank
@@ -856,6 +867,12 @@ class FlowProvider:
         credential_id: str | None = None,
         **kwargs: Any,
     ) -> Any:
+        if (
+            mode == "real"
+            and self.scenario == "learning"
+            and not await asyncio.to_thread(self.runtime.store.learning_budget_available)
+        ):
+            raise LLMError("daily_learning_budget")
         flow = flow or self.snapshot.get(self.scenario)
         if not flow:
             raise LLMError("ai_scenario_unassigned", scenario=self.scenario)

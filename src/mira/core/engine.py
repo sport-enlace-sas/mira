@@ -783,6 +783,8 @@ class ReviewEngine:
         self._defer_narrative = False
         self.trial_arm = ""
         self.restore_private_report = False
+        self.resume_after_capacity = False
+        self._check_run_id: int | None = None
         self.review_job_id = 0
         self.audit_generation = 0
         self._prior_threads: list[BotThreadRecord] = []
@@ -1292,6 +1294,10 @@ class ReviewEngine:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def save_coverage_continuation(self) -> None:
+        if self._coverage_checkpoints is not None:
+            await self._coverage_checkpoints.save_continuation()
+
     async def review_pr(self, pr_url: str, *, pr_info: PRInfo | None = None) -> ReviewResult:
         """Fetch PR metadata, publish a check run, and run the review pipeline."""
         if not self.provider:
@@ -1317,6 +1323,7 @@ class ReviewEngine:
         self._initial_product_summary = ""
         self._technical_check_recorded = False
         self._technical_duration_ms = None
+        self._coverage_checkpoints: BatchCheckpoints | None = None
         self._defer_narrative = bool(
             # Older PRs and reviews admitted outside a live trial have no arm.
             # Delivery and evidence guarantees belong to every managed exact review.
@@ -1330,9 +1337,11 @@ class ReviewEngine:
 
         import asyncio
 
-        run_id = await self._start_check(pr_info)
+        self._check_run_id = (
+            None if self.resume_after_capacity else await self._start_check(pr_info)
+        )
         try:
-            result = await self._review_pr(pr_info, run_id=run_id)
+            result = await self._review_pr(pr_info, run_id=self._check_run_id)
             if (
                 self._version_delivery_guarded
                 and self.config.review.exact_push_history
@@ -1349,8 +1358,8 @@ class ReviewEngine:
                     marker,
                     "This commit moved to the historical queue. Mira will resume from its saved batches.",
                 )
-            if run_id is not None:
-                await self._finish_check(pr_info, run_id, "historical_handoff", None)
+            if self._check_run_id is not None:
+                await self._finish_check(pr_info, self._check_run_id, "historical_handoff", None)
             raise
         except (asyncio.CancelledError, ReviewSnapshotChanged):
             if self.trace and self._progress_comment:
@@ -1365,12 +1374,12 @@ class ReviewEngine:
                     cancelled=True,
                 )
             if not self._technical_check_recorded:
-                await self._finish_check(pr_info, run_id, "cancelled", None)
-            elif self.trace and run_id is not None:
+                await self._finish_check(pr_info, self._check_run_id, "cancelled", None)
+            elif self.trace and self._check_run_id is not None:
                 await asyncio.to_thread(
                     self.trace.writer.store.remember_finding_check_cancellation,
                     f"{pr_info.owner}/{pr_info.repo}",
-                    run_id,
+                    self._check_run_id,
                 )
             raise
         except Exception as exc:
@@ -1381,17 +1390,19 @@ class ReviewEngine:
                     pr_info, comment_id, marker, self._format_failure_notice(exc)
                 )
             if not self._technical_check_recorded:
-                await self._finish_check(pr_info, run_id, "failure", None)
+                await self._finish_check(pr_info, self._check_run_id, "failure", None)
             raise
         if not self._technical_check_recorded:
             status = self._check_status_key(pr_info, result) if self._can_publish() else "cancelled"
-            await self._finish_check(pr_info, run_id, status, result)
+            await self._finish_check(pr_info, self._check_run_id, status, result)
         result.needs_publication_on_return |= bool(
             self._version_delivery_guarded
             and result.coverage_manifest
-            and run_id is None
-            and self._published_walkthrough_id is None
-            and not self._has_public_review
+            and self._check_run_id is None
+            and (
+                self.resume_after_capacity
+                or (self._published_walkthrough_id is None and not self._has_public_review)
+            )
         )
         return result
 
@@ -1492,7 +1503,11 @@ class ReviewEngine:
                     frozen_threads = await self.provider.get_all_bot_threads(
                         pr_info,
                         self.bot_name,
-                        **({"discussion": True} if self.trial_arm in {"v3", "v4"} else {}),
+                        **(
+                            {"discussion": True}
+                            if self._defer_narrative or self.trial_arm in {"v3", "v4"}
+                            else {}
+                        ),
                     )
                 rejection_lookup = None
                 if self._defer_narrative and self._review_snapshot is not None:
@@ -1619,7 +1634,11 @@ class ReviewEngine:
                     else await self.provider.get_all_bot_threads(
                         pr_info,
                         self.bot_name,
-                        **({"discussion": True} if self.trial_arm in {"v3", "v4"} else {}),
+                        **(
+                            {"discussion": True}
+                            if self._defer_narrative or self.trial_arm in {"v3", "v4"}
+                            else {}
+                        ),
                     )
                 )
                 prior_inventory_available = True
@@ -1946,7 +1965,7 @@ class ReviewEngine:
                 continue
             if thread.is_resolved:
                 status = "resolved_before_audit"
-                reason = "The review thread was already resolved before this audit; the cause was not re-adjudicated."
+                reason = "The conversation was closed before this audit. Current findings are verified separately."
                 group = historical_resolved_threads
             else:
                 status = "unverifiable"
@@ -1966,6 +1985,12 @@ class ReviewEngine:
 
         technical_verdict = None
         public_result = result
+        if self.resume_after_capacity and not (
+            result.failed_chunks or result.security_failures or result.dependency_failures
+        ):
+            # Incompatible fallback routes can pass a capacity probe. Only
+            # open another GitHub check if the missing coverage actually ran.
+            self._check_run_id = run_id = await self._start_check(pr_info)
         if result.coverage_manifest and not self.dry_run:
             from mira.core.coverage_report import build_coverage_manifest, save_coverage_manifest
 
@@ -2077,6 +2102,7 @@ class ReviewEngine:
                         else None,
                     },
                 )
+                context["force_full_review"] = not self._reuse_previous_heads
                 context["initial_comment_id"] = (
                     placeholder_id if type(placeholder_id) is int else None
                 )
@@ -2937,7 +2963,7 @@ class ReviewEngine:
                         prefix,
                         **(
                             {"job_id": self.trace.job_id}
-                            if self._handoff_requested is not None
+                            if self._version_delivery_guarded or self._handoff_requested is not None
                             else {}
                         ),
                     )
@@ -2958,9 +2984,10 @@ class ReviewEngine:
                     checkpoints,
                     handoff_requested=self._handoff_requested,
                     continuation=(self.trace.job_id, self.audit_generation, self.trace.attempt)
-                    if self._handoff_requested is not None
+                    if self._version_delivery_guarded or self._handoff_requested is not None
                     else None,
                 )
+                self._coverage_checkpoints = cache
             except Exception:
                 logger.debug("Review checkpoints unavailable", exc_info=True)
 
@@ -2988,7 +3015,7 @@ class ReviewEngine:
             )
             if not isinstance(context_window, int):
                 context_window = self.config.llm.max_context_tokens
-            if cache and self._handoff_requested is not None:
+            if cache and (self._version_delivery_guarded or self._handoff_requested is not None):
                 plan_key = cache.key("plan", [], continuation=True)
                 saved = cache.previous.get(plan_key, {}) if cache.resuming_handoff else {}
                 if type(saved.get("context_window")) is int:
@@ -3385,10 +3412,15 @@ class ReviewEngine:
                             )
             return ""
 
-        code_context_block, file_history = await _asyncio.gather(
-            self._track_stage("indexing", _prepare_context()),
-            self._track_stage("ingestion", _fetch_file_history()),
-        )
+        async def _prepare_review_context():
+            return await _asyncio.gather(
+                self._track_stage("indexing", _prepare_context()),
+                self._track_stage("ingestion", _fetch_file_history()),
+            )
+
+        if snapshot is None:
+            # The legacy security tools may use the source and tree set up here.
+            code_context_block, file_history = await _prepare_review_context()
         scoped_context: dict[str | int, _asyncio.Task[str]] = {}
         scope_by_domain: dict[str, list[FileDiff]] = {}
         if snapshot is not None:
@@ -3499,7 +3531,13 @@ class ReviewEngine:
             pass
 
         valid_paths = {f.path for f in filtered}
-        base_existing = list(existing_comments) if existing_comments else []
+        # Exact audits must not inherit the legacy instruction that closed means fixed.
+        # Compare previous discussions as data, and route repeats only after verification.
+        if self._defer_narrative:
+            review_round, resolved_threads = 1, None
+        base_existing = (
+            list(existing_comments) if existing_comments and not self._defer_narrative else []
+        )
         from mira.ai.runtime import batch_limit
 
         semaphore = _asyncio.Semaphore(
@@ -3615,7 +3653,7 @@ class ReviewEngine:
                     )
                     discussion = (
                         review_evidence.discussion(self._prior_threads, chunk_valid_paths)
-                        if scoped_evidence
+                        if scoped_evidence or self._defer_narrative
                         else ""
                     )
                     if self._promotion:
@@ -4186,6 +4224,11 @@ class ReviewEngine:
             return leaves
 
         async def run_chunks() -> list[tuple[int, _ChunkOutcome]]:
+            nonlocal code_context_block, file_history
+            if snapshot is not None:
+                # With a fixed snapshot, only code review needs this context.
+                # Keep it in this task so independent scans can start immediately.
+                code_context_block, file_history = await _prepare_review_context()
             outcomes = await self._track_stage("review", run_batches())
             if self.trace and any(outcome.failure for _, outcome in outcomes):
                 self.trace.stage_failed("review")
@@ -4429,9 +4472,10 @@ class ReviewEngine:
         )
         _audit_stage(audit, "noise_filter", all_comments, final_comments)
 
-        # Dedupe against still-open threads before self-critique, so we don't
-        # spend critique calls on comments we'd discard anyway.
-        if scoped_evidence or self._defer_narrative:
+        # The durable verifier needs even identical titles to detect regressions
+        # and distinct triggers before deciding whether to reuse a conversation.
+        durable = self._defer_narrative and snapshot is not None and self._installation_id
+        if (scoped_evidence or self._defer_narrative) and not durable:
             final_comments = review_evidence.drop_repeated_claims(
                 final_comments, self._prior_threads, audit
             )

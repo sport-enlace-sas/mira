@@ -241,9 +241,9 @@ async def save_coverage_manifest(
             context_digest = hashlib.sha256(
                 json.dumps(
                     {
-                        key: row.get("evidence_request")
+                        key: [row.get("evidence_request"), row.get("thread_history")]
                         for key, row in candidates.items()
-                        if row.get("evidence_request")
+                        if row.get("evidence_request") or row.get("thread_history")
                     },
                     sort_keys=True,
                 ).encode()

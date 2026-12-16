@@ -30,8 +30,11 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from mira.ai.finding_queue import FINDING_QUEUE_SCHEMA
 from mira.ai.finding_thread_outbox import FINDING_THREAD_SCHEMA, FindingThreadOutbox
 from mira.ai.models import PERMISSIONS, FlowInput
+from mira.core import review_limits
 
-SCHEMA = """
+SCHEMA = (
+    review_limits.SCHEMA
+    + """
 CREATE TABLE IF NOT EXISTS ai_connections (
  id TEXT PRIMARY KEY, data TEXT NOT NULL, active_credential TEXT NOT NULL DEFAULT ''
 );
@@ -87,6 +90,7 @@ CREATE TABLE IF NOT EXISTS ai_audit (
 CREATE TABLE IF NOT EXISTS ai_permissions (user_id INTEGER PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ai_state (id TEXT PRIMARY KEY, data TEXT NOT NULL);
 """
+)
 
 
 class ConflictError(ValueError):
@@ -710,6 +714,14 @@ class AIStore(FindingThreadOutbox):
                 ],
             )
             for run in runs:
+                if spend := review_limits.spend_row(run):
+                    cur.execute(
+                        self.sql(
+                            "INSERT INTO mira_review_spend VALUES(?,?,?,?) ON CONFLICT(run_id) DO UPDATE "
+                            "SET tokens=excluded.tokens WHERE mira_review_spend.tokens<excluded.tokens"
+                        ),
+                        spend,
+                    )
                 if "job_metrics" not in run:
                     continue
                 # Queue delivery is at-least-once. Record each attempt's
@@ -814,7 +826,8 @@ class AIStore(FindingThreadOutbox):
             "SELECT 1 FROM mira_review_jobs WHERE id=? AND platform='github' "
             "AND owner=? AND repo=? AND pr_number=? AND installation_id=? AND head_sha=? "
             "AND (base_sha=? OR (base_sha='' AND snapshot_data='')) "
-            "AND status IN ('pending','running','completed','failed') AND error<>'cancelled_by_user'",
+            "AND status IN ('pending','running','completed','failed') AND error<>'cancelled_by_user' "
+            f"AND {review_limits.OPEN_JOB}",
             (
                 job_id,
                 pr["owner"],
@@ -832,14 +845,26 @@ class AIStore(FindingThreadOutbox):
             "UPDATE ai_review_reports SET status='pending' WHERE status='running'",
         )
 
+    def learning_budget_available(self) -> bool:
+        return bool(self.rows("SELECT 1 WHERE " + review_limits.within_budget("learning")))
+
+    def review_report_is_historical(self, job_id: int) -> bool:
+        return bool(
+            self.rows("SELECT 1 FROM mira_review_jobs WHERE id=? AND historical=1", (job_id,))
+        )
+
     def claim_review_report(self) -> tuple[int, int, dict] | None:
-        # The supervisor lease makes claim and interruption recovery exclusive
-        # across replicas. Row status prevents a duplicate claim as well.
-        with self.transaction() as cur:
+        # The supervisor owns interruption recovery. Consumers claim distinct
+        # rows, even if they poll at the same time.
+        lock = "" if self.db._backend == "sqlite" else " FOR UPDATE SKIP LOCKED"
+        with self.transaction(write=True) as cur:
             cur.execute(
                 self.sql(
                     "SELECT job_id,attempts,data FROM ai_review_reports WHERE status='pending' "
-                    "AND next_attempt_at<=? ORDER BY next_attempt_at,job_id LIMIT 1"
+                    "AND NOT EXISTS (SELECT 1 FROM mira_review_jobs WHERE id=ai_review_reports.job_id "
+                    f"AND (NOT ({review_limits.OPEN_JOB}) OR "
+                    f"(historical=1 AND NOT ({review_limits.within_budget('history')})))) "
+                    "AND next_attempt_at<=? ORDER BY next_attempt_at,job_id LIMIT 1" + lock
                 ),
                 (time.time(),),
             )

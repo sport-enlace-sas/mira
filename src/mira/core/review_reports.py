@@ -745,6 +745,12 @@ def _finding_decisions(
     public_titles: dict[tuple[str, int, str], str] = {}
     verification = manifest.get("finding_verification") or {}
     own_repository = manifest["repository"].casefold()
+    linked = {
+        key: row["thread_history"]["thread_id"]
+        for key, row in _queue_rows(verification).items()
+        if (row.get("thread_delivery") or {}).get("linked")
+        and (row.get("thread_history") or {}).get("thread_id")
+    }
 
     foreign_context_read = any(
         isinstance(ref, dict)
@@ -840,7 +846,7 @@ def _finding_decisions(
             entry.reason = verdict.reason or entry.reason
             entry.sources = verdict.sources
             entry.display_title = verdict.display_title
-        findings[entry.key] = ("new", entry)
+        findings[entry.key] = ("prior" if entry.key in linked else "new", entry)
 
     # An interrupted verifier may leave no citations for a draft that already
     # saw private source. A pending lookup without source never exposed that data.
@@ -853,7 +859,10 @@ def _finding_decisions(
                     "See the coverage manifest for the candidate details.",
                 )
 
+    represented = {thread_id for key, thread_id in linked.items() if key in findings}
     for thread in prior:
+        if thread.thread_id in represented:
+            continue
         status = thread.status or ("fixed_by_code" if thread.fixed else "still_present")
         if thread.thread_id in previously_resolved or status in {
             "fixed_by_code",
@@ -1032,7 +1041,7 @@ def _technical_assessment(
         count = len(groups["prior"])
         block(
             "prior_findings",
-            f"{count} prior {'finding remains' if count == 1 else 'findings remain'} open",
+            f"{count} prior {'finding needs' if count == 1 else 'findings need'} attention",
         )
     # Ordinary suggestions and nitpicks remain advisory. A confirmed queue
     # verdict must still block even if a prior thread absorbed its display row.
@@ -1191,9 +1200,15 @@ def prior_finding_records(
 def _decision_lines(
     groups: dict[str, list[_FindingDecision]], manifest: dict, *, byte_budget: int
 ) -> list[str]:
+    decision_labels = dict(_DECISION_LABELS)
+    if any(
+        (row.get("thread_delivery") or {}).get("linked")
+        for row in _queue_rows(manifest.get("finding_verification") or {}).values()
+    ):
+        decision_labels["prior"] = "Prior findings needing attention"
     lines = [
         "",
-        " · ".join(f"**{label}:** {len(groups[key])}" for key, label in _DECISION_LABELS.items()),
+        " · ".join(f"**{label}:** {len(groups[key])}" for key, label in decision_labels.items()),
     ]
     if not any(groups.values()):
         return lines
@@ -1211,7 +1226,7 @@ def _decision_lines(
     )
     for key, items in groups.items():
         if items:
-            lines.append(items[0].markdown(_DECISION_LABELS[key], preview_budget))
+            lines.append(items[0].markdown(decision_labels[key], preview_budget))
     remaining = sum(max(0, len(items) - 1) for items in groups.values())
     if remaining:
         lines.extend(
@@ -1221,7 +1236,7 @@ def _decision_lines(
         shown = 0
         for key, items in groups.items():
             for item in items[1:]:
-                line = item.markdown(_DECISION_LABELS[key], byte_budget - size)
+                line = item.markdown(decision_labels[key], byte_budget - size)
                 size += len(line.encode()) + 1
                 if size > byte_budget:
                     break
@@ -1652,7 +1667,11 @@ def _approval_actions(verdict: TechnicalVerdict, manifest: dict) -> list[str]:
     author = []
     if reasons & {"confirmed_findings", "unanchorable"}:
         author.append("address the confirmed findings")
-    if prior := len(verdict.groups["prior"]):
+    verified = _queue_rows(manifest.get("finding_verification") or {})
+    if prior := sum(
+        verified.get(item.key, {}).get("queue_status") != "confirmed"
+        for item in verdict.groups["prior"]
+    ):
         author.append(f"resolve {prior} prior finding{'s' if prior != 1 else ''} with evidence")
     if author:
         lines.append("- **Author** · " + " and ".join(author).capitalize() + ".")
@@ -1978,9 +1997,17 @@ def finding_check_lines(
         else:
             path = f"{item.path}:{item.line}" if item.line > 0 else item.path
             compact += f" · `{_code_span(path)}`"
-        thread_url = (row.get("thread_delivery") or {}).get("url")
+        delivery = row.get("thread_delivery") or {}
+        thread_url = delivery.get("url")
+        note = ""
+        if delivery.get("linked"):
+            closure = (row.get("thread_history") or {}).get("closure")
+            from mira.core.thread_history import closure_label
+
+            label_text = closure_label(closure)
+            note = f" · Rechecked existing finding ({label_text})"
         if thread_url:
-            compact += f" · [Open review conversation]({thread_url})"
+            compact += note + f" · [Open review conversation]({thread_url})"
         reason = " — " + _public_prose(item.reason, 400) if item.reason else ""
         line = item.markdown(label, min(byte_budget, 2200))
         if row:
@@ -1991,8 +2018,8 @@ def finding_check_lines(
             ):
                 reason = "\n  **Reported risk** · " + _public_prose(row["observation"], 400)
                 line += reason
-            if thread_url := (row.get("thread_delivery") or {}).get("url"):
-                line += f" · [Open review conversation]({thread_url})"
+            if thread_url:
+                line += note + f" · [Open review conversation]({thread_url})"
             anchor = _github_source(
                 manifest["repository"], location["sha"], location["path"], location["line"]
             )

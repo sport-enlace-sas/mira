@@ -90,7 +90,10 @@ interface FindingVerdict {
   anchor?: RelatedReference
   historical_sources?: RelatedReference[]
   inspected_sources?: InspectedSource[]
-  thread_delivery?: { status: string; url?: string; error?: string }
+  thread_delivery?: { status: string; url?: string; error?: string; linked?: boolean }
+  thread_history?: {
+    outcomes?: { pr_number: number; comment_id: number; closure: string; comparison: string }[]
+  }
   queue_status?: FindingQueueStatus
   attempt?: number
   next_attempt_at?: number
@@ -100,6 +103,41 @@ interface FindingVerdict {
     duration_ms?: number; input_tokens?: number; output_tokens?: number; tokens_partial?: boolean
   } }[]
   highlights?: (RelatedReference & { quote: string })[]
+}
+
+const closureLabels: Record<string, string> = {
+  open: "Open at review time",
+  fixed: "Reported as fixed",
+  intentional: "Closed as intentional",
+  false_positive: "Reported as a false positive",
+  unexplained: "Closed without an explanation",
+  other: "Closed after discussion",
+}
+
+const comparisonLabels: Record<string, string> = {
+  repeat: "Same issue",
+  distinct: "Different issue",
+  new_evidence: "New evidence",
+  uncertain: "Unclear match",
+}
+
+export function DiscussionHistory({ item }: { item: FindingVerdict }) {
+  const history = item.thread_history?.outcomes
+  if (!history?.length) return null
+  return (
+    <details className="rounded-md border px-3 py-2 text-xs">
+      <summary className="cursor-pointer font-medium">
+        {item.thread_delivery?.linked ? "Existing conversation" : "Prior discussions checked"} · {history.length}
+      </summary>
+      <ul className="mt-2 space-y-1 text-muted-foreground">
+        {history.map((row, index) => (
+          <li key={index}>
+            PR #{row.pr_number} · {closureLabels[row.closure] ?? "Unknown closure"} · {comparisonLabels[row.comparison] ?? "Unclear match"}
+          </li>
+        ))}
+      </ul>
+    </details>
+  )
 }
 
 const priorStatuses = {
@@ -372,14 +410,14 @@ export function ReviewCoveragePage() {
             <p className="text-sm">{manifest.complete ? "File coverage complete" : "File coverage incomplete"} · {formatDateTime(manifest.created_at)}</p>
             {queue && <FindingVerificationProgress queue={queue} />}
             {queue && (queue.counts.confirmed > 0 || queue.counts.inconclusive > 0) && (
-              <p className="text-sm">On the current PR revision, MIRA opens a review conversation for each confirmed finding or question requiring a human response.</p>
+              <p className="text-sm">MIRA links repeated findings to existing conversations when it can verify the match. New issues and questions get their own threads.</p>
             )}
             {manifest.technical_verdict && (
               <div className="space-y-1 rounded-md border px-3 py-2 text-sm">
                 <p className="font-medium">Technical approval confidence · {manifest.technical_verdict.score}/5</p>
                 <p>{manifest.technical_verdict.reason}</p>
                 <p className="text-muted-foreground">
-                  New {manifest.technical_verdict.counts.new} · Previously reported and still open {manifest.technical_verdict.counts.prior}
+                  New {manifest.technical_verdict.counts.new} · Prior findings needing attention {manifest.technical_verdict.counts.prior}
                   {" · "}{queue ? "Unresolved evidence" : "Pending verification"} {manifest.technical_verdict.counts.pending} · Dismissed {manifest.technical_verdict.counts.discarded}
                 </p>
               </div>
@@ -501,6 +539,7 @@ export function ReviewCoveragePage() {
                       {item.observation && item.queue_status !== "rejected" && <p>{item.observation}</p>}
                       <p>{item.reason}</p>
                       {item.question && <p className="font-medium">{item.question}</p>}
+                      <DiscussionHistory item={item} />
                       {item.thread_delivery?.url
                         ? <a className="underline" href={item.thread_delivery.url} target="_blank" rel="noreferrer">Open GitHub conversation</a>
                         : item.thread_delivery && <p className="text-xs text-muted-foreground">

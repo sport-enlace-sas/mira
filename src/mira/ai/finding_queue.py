@@ -12,6 +12,8 @@ from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from mira.core import review_limits
+
 FINDING_QUEUE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS ai_finding_groups (
  manifest_id TEXT PRIMARY KEY REFERENCES ai_review_coverage(id), job_id BIGINT NOT NULL,
@@ -90,7 +92,7 @@ _RECOVER_PARENT = (
     + " AND j.status IN ('completed','failed') AND j.historical=0 AND j.error<>'cancelled_by_user'"
 )
 _CANCELLED_PARENT = f"EXISTS (SELECT 1 FROM mira_review_jobs j WHERE {_PARENT_SCOPE} AND j.error='cancelled_by_user')"
-_NOT_CANCELLED = "NOT " + _CANCELLED_PARENT
+_NOT_CANCELLED = "NOT " + _CANCELLED_PARENT + " AND " + review_limits.OPEN_GROUP
 _CURRENT_GROUP = (
     "g.attached=1 AND g.superseded_by='' AND EXISTS (SELECT 1 FROM mira_review_jobs j WHERE "
     + _PARENT_SCOPE
@@ -491,8 +493,23 @@ class FindingVerificationQueue:
         scope_filter = {
             "any": "",
             "current": " AND " + _CURRENT_GROUP,
+            "new_current": " AND " + _CURRENT_GROUP,
             "history": " AND NOT (" + _CURRENT_GROUP + ")",
         }[lane]
+        if lane in {"any", "history"}:
+            scope_filter += (
+                " AND (" + _CURRENT_GROUP + " OR " + review_limits.within_budget("history") + ")"
+            )
+        first_candidate = (
+            " AND NOT EXISTS (SELECT 1 FROM ai_finding_groups active "
+            "JOIN ai_finding_candidates busy ON busy.manifest_id=active.manifest_id "
+            "WHERE active.repository=g.repository AND active.pr_number=g.pr_number "
+            "AND active.base_sha=g.base_sha AND active.head_sha=g.head_sha "
+            "AND busy.status='running' AND busy.lease_until>?)"
+            if lane == "new_current"
+            else ""
+        )
+        active_lease = (now,) if first_candidate else ()
         # A backlog of snapshots belongs to one PR. Old installations can have
         # groups without a turn row until their first claim after the upgrade.
         cur.execute(
@@ -503,11 +520,12 @@ class FindingVerificationQueue:
                 "WHERE g.finished_count<g.candidate_count AND "
                 + _NOT_CANCELLED
                 + scope_filter
+                + first_candidate
                 + " AND EXISTS (SELECT 1 FROM ai_finding_candidates c WHERE c.manifest_id=g.manifest_id AND "
                 + _FINDING_DUE
                 + ") ORDER BY COALESCE(t.last_turn,0),g.created_at,g.manifest_id LIMIT 1"
             ),
-            (now, now),
+            (*active_lease, now, now),
         )
         turn = cur.fetchone()
         if turn is None:
@@ -541,9 +559,11 @@ class FindingVerificationQueue:
         )
         priority = (
             f"CASE {candidate_severity} WHEN 'BLOCKER' THEN 0 WHEN 'WARNING' THEN 1 ELSE 2 END,"
-            if lane == "current"
+            if lane in {"current", "new_current"}
             else ""
         )
+        # GitHub may change the current pair between choosing a turn and a row.
+        # Recheck both the revision and the active lease before assigning it.
         cur.execute(
             self.sql(
                 "SELECT c.manifest_id,g.job_id,g.context_data,c.candidate_key,c.candidate_data,c.attempt,c.status "
@@ -553,13 +573,14 @@ class FindingVerificationQueue:
                 + " AND "
                 + _NOT_CANCELLED
                 + scope_filter
+                + first_candidate
                 + " ORDER BY CASE WHEN g.head_sha=? AND (g.base_sha=? OR ?='') THEN ? ELSE 0 END,"
                 "COALESCE(NULLIF(g.last_claimed_at,0),g.created_at),g.created_at,g.manifest_id,"
                 + priority
                 + "c.available_at,c.position "
                 "LIMIT 1" + self._finding_lock(" OF c SKIP LOCKED")
             ),
-            (repository, number, now, now, head, base, base, current_rank),
+            (repository, number, now, now, *active_lease, head, base, base, current_rank),
         )
         row = cur.fetchone()
         if row is not None:

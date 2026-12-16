@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from enum import IntFlag
+
 # Import directly from the module, not the mira.llm package, to avoid a
 # circular import: mira.llm.__init__ imports mira.config which imports
 # mira.exceptions.
@@ -33,12 +35,28 @@ class ReviewBatchHandoff(MiraError):
     """The review drained its active batches and can resume on a history worker."""
 
 
+class CoverageStage(IntFlag):
+    """Technical review stages that can be waiting for independent AI flows."""
+
+    NONE = 0
+    REVIEW = 1
+    SECURITY = 2
+    DEPENDENCIES = 4
+
+
 class ReviewCoverageRetry(MiraError):
     """An exact review still has uncovered work after a transient provider failure."""
 
-    def __init__(self, retry_at: float) -> None:
+    def __init__(
+        self, retry_at: float, *, blocked_stages: CoverageStage = CoverageStage.NONE
+    ) -> None:
         super().__init__("Unfinished coverage will be retried when a review account is available.")
         self.retry_at = retry_at
+        self.blocked_stages = blocked_stages
+
+    @property
+    def waiting_for_capacity(self) -> bool:
+        return bool(self.blocked_stages)
 
 
 class LLMError(MiraError):

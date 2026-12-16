@@ -107,6 +107,35 @@ query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
 }
 """
 
+
+def _discussion_reply(node: dict, root: str, bot: str) -> str:
+    """Keep the resolver's explanation even if someone else spoke last."""
+    replies = []
+    resolver = _normalize_login((node.get("resolvedBy") or {}).get("login") or "")
+    for item in (node.get("replies") or {}).get("nodes") or []:
+        login = (item.get("author") or {}).get("login") or ""
+        body = str(item.get("body") or "").strip()
+        if (
+            item.get("id") == root
+            or not login
+            or not body
+            or login.casefold().endswith("[bot]")
+            or _normalize_login(login) == _normalize_login(bot)
+        ):
+            continue
+        replies.append((_normalize_login(login), body))
+    if not replies:
+        return ""
+    last = replies[-1][1]
+    earlier = next(
+        (text for who, text in reversed(replies) if who == resolver and len(text) > 12),
+        replies[0][1],
+    )
+    if earlier == last:
+        return last[:640]
+    return earlier[:440] + "\nLater reply: " + last[:190]
+
+
 _REVIEW_THREADS_QUERY = """
 query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
   viewer { login }
@@ -1563,8 +1592,8 @@ class GitHubProvider(BaseProvider):
         if discussion:
             query = query.replace(
                 "comments(first: 1)",
-                "replies: comments(last: 4) { nodes { id author { login } body } } comments(first: 1)",
-            )
+                "resolvedBy { login } replies: comments(last: 12) { nodes { id author { login } body } } comments(first: 1)",
+            ).replace("originalLine", "originalLine fullDatabaseId originalCommit { oid }")
         while True:
             variables: dict[str, Any] = {
                 "owner": pr_info.owner,
@@ -1602,17 +1631,11 @@ class GitHubProvider(BaseProvider):
                         is_resolved=bool(node["isResolved"]),
                         is_outdated=bool(node["isOutdated"]),
                         root_comment_node_id=first.get("id") or "",
-                        reply=next(
-                            (
-                                str(item.get("body") or "")[:480]
-                                for item in reversed((node.get("replies") or {}).get("nodes") or [])
-                                if item.get("id") != first.get("id")
-                                and item.get("author")
-                                and _normalize_login(item["author"]["login"])
-                                != _normalize_login(effective_login)
-                            ),
-                            "",
-                        ),
+                        reply=_discussion_reply(node, first.get("id"), effective_login),
+                        root_comment_id=int(first["fullDatabaseId"])
+                        if re.fullmatch(r"[0-9]{1,20}", str(first.get("fullDatabaseId")))
+                        else 0,
+                        original_head=(first.get("originalCommit") or {}).get("oid") or "",
                     )
                 )
 

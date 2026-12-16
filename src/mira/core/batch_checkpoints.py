@@ -74,9 +74,7 @@ class BatchCheckpoints:
             if self._handoff_task is None and self._should_yield():
                 # Latch the decision while saving it. A PR may return to this
                 # pair before the queue dispatches its next claim.
-                self._handoff_task = asyncio.create_task(
-                    self.save(self._handoff_key, {"segment": self._segment})
-                )
+                self._handoff_task = asyncio.create_task(self.save_continuation())
             if self._handoff_task is not None and await self._handoff_task:
                 raise ReviewBatchHandoff("Historical review drained its active batches")
         self._active += 1
@@ -90,6 +88,11 @@ class BatchCheckpoints:
 
     def _should_yield(self) -> bool:
         return bool(not self._save_failed and self._handoff_requested and self._handoff_requested())
+
+    async def save_continuation(self) -> bool:
+        return bool(
+            self._handoff_key and await self.save(self._handoff_key, {"segment": self._segment})
+        )
 
     @staticmethod
     def _digest(parts: list) -> str:

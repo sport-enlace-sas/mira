@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from typing import Any
 
+from mira.core import review_limits
 from mira.core.live_trial import SCHEMA as LIVE_TRIAL_SCHEMA
 from mira.core.live_trial import Assignment
 
@@ -540,6 +541,13 @@ class ReviewJob:
     publish_on_return: bool = False
     review_strategy: str = ""
     audit_generation: int = 0
+    capacity_deferrals: int = 0
+    blocked_coverage_stages: int = 0
+
+    @property
+    def chargeable_attempts(self) -> int:
+        """Attempts that count toward the review's technical retry budget."""
+        return self.attempts - self.capacity_deferrals
 
 
 @dataclass
@@ -588,6 +596,8 @@ CREATE TABLE IF NOT EXISTS mira_review_pr_observations (
     PRIMARY KEY (platform, owner, repo, pr_number)
 );
 """
+_SQLITE_SCHEMA += review_limits.SCHEMA
+_PG_SCHEMA += review_limits.SCHEMA
 _SQLITE_SCHEMA += LIVE_TRIAL_SCHEMA
 _PG_SCHEMA += LIVE_TRIAL_SCHEMA
 _SQLITE_SCHEMA += _REVIEW_OBSERVATION_SCHEMA
@@ -778,6 +788,8 @@ class AppDatabase:
             ("historical", "INTEGER NOT NULL DEFAULT 0"),
             ("publish_on_return", "INTEGER NOT NULL DEFAULT 0"),
             ("deferred_full_reaudit", "INTEGER NOT NULL DEFAULT 0"),
+            ("capacity_deferrals", "INTEGER NOT NULL DEFAULT 0"),
+            ("blocked_coverage_stages", "INTEGER NOT NULL DEFAULT 0"),
             ("version_time", "DOUBLE PRECISION NOT NULL DEFAULT 0"),
         ):
             if name not in review_job_cols:
@@ -963,6 +975,12 @@ class AppDatabase:
                 )
                 cur.execute(
                     "ALTER TABLE mira_review_jobs ADD COLUMN IF NOT EXISTS deferred_full_reaudit INTEGER NOT NULL DEFAULT 0"
+                )
+                cur.execute(
+                    "ALTER TABLE mira_review_jobs ADD COLUMN IF NOT EXISTS capacity_deferrals INTEGER NOT NULL DEFAULT 0"
+                )
+                cur.execute(
+                    "ALTER TABLE mira_review_jobs ADD COLUMN IF NOT EXISTS blocked_coverage_stages INTEGER NOT NULL DEFAULT 0"
                 )
                 cur.execute(
                     "ALTER TABLE mira_review_jobs ADD COLUMN IF NOT EXISTS version_time DOUBLE PRECISION NOT NULL DEFAULT 0"
@@ -1863,6 +1881,9 @@ class AppDatabase:
                 "ON CONFLICT(platform, owner, repo, pr_number, head_sha,base_sha) DO UPDATE SET "
                 "status=CASE WHEN mira_review_jobs.status='cancelling' THEN 'cancelling' ELSE 'pending' END, "
                 "attempts=CASE WHEN mira_review_jobs.status='cancelling' THEN mira_review_jobs.attempts ELSE 0 END, "
+                "capacity_deferrals=CASE WHEN mira_review_jobs.status='cancelling' "
+                "THEN mira_review_jobs.capacity_deferrals ELSE 0 END, "
+                "blocked_coverage_stages=0, "
                 "error=CASE WHEN mira_review_jobs.status='cancelling' THEN 'pr_reopen_requested' ELSE '' END, "
                 "next_attempt_at=excluded.next_attempt_at, "
                 "force_full_review=excluded.force_full_review, "
@@ -1982,14 +2003,27 @@ class AppDatabase:
         )
 
     def claim_next_review_job(
-        self, *, prefer_history: bool = False, current_only: bool = False
+        self,
+        *,
+        prefer_history: bool = False,
+        current_only: bool = False,
+        available_stages: int | None = None,
     ) -> ReviewJob | None:
         """Claim eligible work, preferring the foreground or the reserved history turn."""
         now = time.time()
         priority = "historical DESC" if prefer_history else "historical ASC"
-        scope = "AND historical=0 " if current_only else ""
+        scope = review_limits.job_scope(current_only)
+        capacity = ()
+        if available_stages is not None:
+            scope += (
+                "AND (blocked_coverage_stages=0 OR deferred_full_reaudit=1 "
+                "OR (blocked_coverage_stages & ?)<>0) "
+            )
+            capacity = (int(available_stages),)
         claim = (
             "status='running', attempts=CASE WHEN deferred_full_reaudit=1 THEN 1 ELSE attempts+1 END, "
+            "capacity_deferrals=CASE WHEN deferred_full_reaudit=1 THEN 0 ELSE capacity_deferrals END, "
+            "blocked_coverage_stages=CASE WHEN deferred_full_reaudit=1 THEN 0 ELSE blocked_coverage_stages END, "
             "force_full_review=CASE WHEN deferred_full_reaudit=1 THEN TRUE ELSE force_full_review END, "
             "audit_generation=audit_generation+deferred_full_reaudit, "
             "publish_on_return=CASE WHEN deferred_full_reaudit=1 THEN 0 ELSE publish_on_return END, "
@@ -1997,7 +2031,8 @@ class AppDatabase:
         )
         fields = (
             "platform,owner,repo,pr_number,head_sha,pr_url,pr_title,installation_id,is_private,"
-            "attempts,force_full_review,snapshot_data,historical,base_sha,publish_on_return,review_strategy,audit_generation"
+            "attempts,force_full_review,snapshot_data,historical,base_sha,publish_on_return,review_strategy,"
+            "audit_generation,capacity_deferrals,blocked_coverage_stages"
         )
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
@@ -2007,7 +2042,7 @@ class AppDatabase:
                 "WHERE status='pending' AND next_attempt_at<=? "
                 f"{scope}ORDER BY {priority}, next_attempt_at, created_at,id LIMIT 1) "
                 f"RETURNING id,{fields}",
-                (now, now),
+                (now, now, *capacity),
             ).fetchone()
             self._sqlite_conn.commit()
         else:
@@ -2015,10 +2050,10 @@ class AppDatabase:
                 cur.execute(
                     "WITH next_job AS (SELECT id FROM mira_review_jobs "
                     "WHERE status='pending' AND next_attempt_at<=%s "
-                    f"{scope}ORDER BY {priority}, next_attempt_at, created_at,id FOR UPDATE SKIP LOCKED LIMIT 1) "
+                    f"{scope.replace('?', '%s')}ORDER BY {priority}, next_attempt_at, created_at,id FOR UPDATE SKIP LOCKED LIMIT 1) "
                     f"UPDATE mira_review_jobs j SET {claim}, updated_at=%s "
                     f"FROM next_job WHERE j.id=next_job.id RETURNING j.id,{fields}",
-                    (now, now),
+                    (now, *capacity, now),
                 )
                 row = cur.fetchone()
             self._pg_commit()
@@ -2028,8 +2063,12 @@ class AppDatabase:
             *row[:11], bool(row[11]), row[12], bool(row[13]), row[14], bool(row[15]), *row[16:]
         )
 
-    def has_claimable_review_jobs(self, *, current_only: bool = False) -> bool:
-        scope = "AND historical=0 " if current_only else ""
+    def has_claimable_review_jobs(
+        self, *, current_only: bool = False, waiting_for_capacity: bool = False
+    ) -> bool:
+        scope = review_limits.job_scope(current_only)
+        if waiting_for_capacity:
+            scope += "AND blocked_coverage_stages<>0 "
         sql = f"SELECT 1 FROM mira_review_jobs WHERE status='pending' AND next_attempt_at<=? {scope}LIMIT 1"
         now = (time.time(),)
         if self._backend == "sqlite":
@@ -2122,6 +2161,20 @@ class AppDatabase:
                 "AND historical<>CASE WHEN ?=1 AND head_sha=? AND base_sha=? THEN 0 ELSE 1 END",
                 (int(eligible), head, base, *key, int(eligible), head, base),
             )
+            if not eligible and legacy_cancel_reason == "pr_merged":
+                execute(
+                    "INSERT INTO mira_merged_review_pauses(repository,pr_number,observed_at) "
+                    "VALUES(?,?,?) ON CONFLICT(repository,pr_number) DO NOTHING",
+                    (f"{owner}/{repo}", number, checked_at),
+                )
+                # The normal lifecycle monitor releases in-flight workers. Leave
+                # their checkpoints resumable, without spending a retry.
+                execute(
+                    "UPDATE mira_review_jobs SET status='pending', error='pr_merged_paused', "
+                    "updated_at=? WHERE platform=? AND owner=? AND repo=? AND pr_number=? "
+                    "AND snapshot_data<>'' AND status IN ('pending','running')",
+                    (time.time(), *key),
+                )
             if not eligible and legacy_cancel_reason:
                 execute(
                     "UPDATE mira_review_jobs SET status=CASE WHEN status IN ('running','cancelling') "
@@ -2195,16 +2248,24 @@ class AppDatabase:
         self._update_review_jobs(
             "UPDATE mira_review_jobs SET status=CASE WHEN deferred_full_reaudit=1 THEN 'pending' "
             "WHEN historical=1 THEN 'completed' "
-            "WHEN attempts<3 THEN 'pending' ELSE 'failed' END, publish_on_return=1, "
+            "WHEN attempts-capacity_deferrals<3 THEN 'pending' ELSE 'failed' END, publish_on_return=1, "
+            "blocked_coverage_stages=0, "
             "error=CASE WHEN deferred_full_reaudit=1 OR historical=1 THEN '' ELSE 'github_delivery_pending' END, "
-            "next_attempt_at=? + CASE WHEN deferred_full_reaudit=1 THEN 0 WHEN historical=0 AND attempts=1 THEN 10 "
-            "WHEN historical=0 AND attempts=2 THEN 20 ELSE 0 END,updated_at=? WHERE id=? "
+            "next_attempt_at=? + CASE WHEN deferred_full_reaudit=1 OR historical=1 THEN 0 "
+            "WHEN attempts-capacity_deferrals=1 THEN 10 WHEN attempts-capacity_deferrals=2 THEN 20 "
+            "ELSE 0 END,updated_at=? WHERE id=? "
             "AND snapshot_data<>'' AND status='running'",
             (now, now, job_id),
         )
 
     def finish_review_job(
-        self, job_id: int, *, error: str = "", retry: bool = False, retry_at: float = 0
+        self,
+        job_id: int,
+        *,
+        error: str = "",
+        retry: bool = False,
+        retry_at: float = 0,
+        blocked_stages: int = 0,
     ) -> None:
         """Complete a job, or schedule a bounded exponential retry.
 
@@ -2218,6 +2279,8 @@ class AppDatabase:
         finish = (
             "UPDATE mira_review_jobs SET status=CASE WHEN deferred_full_reaudit=1 THEN 'pending' ELSE ? END, "
             "error=CASE WHEN deferred_full_reaudit=1 THEN '' ELSE ? END, "
+            "capacity_deferrals=capacity_deferrals+?, "
+            "blocked_coverage_stages=CASE WHEN deferred_full_reaudit=1 THEN 0 ELSE ? END, "
             "next_attempt_at=CASE WHEN deferred_full_reaudit=1 THEN ? ELSE ? END, updated_at=?, "
             "publish_on_return=CASE WHEN ?='completed' THEN 0 ELSE publish_on_return END "
             "WHERE id=? AND status='running'"
@@ -2225,7 +2288,8 @@ class AppDatabase:
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
             row = self._sqlite_conn.execute(
-                "SELECT attempts FROM mira_review_jobs WHERE id=? AND status='running'", (job_id,)
+                "SELECT attempts-capacity_deferrals FROM mira_review_jobs WHERE id=? AND status='running'",
+                (job_id,),
             ).fetchone()
             if row is None:
                 return
@@ -2235,6 +2299,8 @@ class AppDatabase:
                 (
                     status,
                     safe_error,
+                    int(bool(blocked_stages)),
+                    int(blocked_stages),
                     now,
                     max(now + delay, retry_at if retry else 0),
                     now,
@@ -2246,7 +2312,8 @@ class AppDatabase:
         else:
             with self._pg_cursor() as cur:
                 cur.execute(
-                    "SELECT attempts FROM mira_review_jobs WHERE id=%s AND status='running' FOR UPDATE",
+                    "SELECT attempts-capacity_deferrals FROM mira_review_jobs "
+                    "WHERE id=%s AND status='running' FOR UPDATE",
                     (job_id,),
                 )
                 row = cur.fetchone()
@@ -2258,6 +2325,8 @@ class AppDatabase:
                     (
                         status,
                         safe_error,
+                        int(bool(blocked_stages)),
+                        int(blocked_stages),
                         now,
                         max(now + delay, retry_at if retry else 0),
                         now,
@@ -2277,7 +2346,8 @@ class AppDatabase:
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
             cur = self._sqlite_conn.execute(
-                "UPDATE mira_review_jobs SET status='pending', attempts=0, error='', "
+                "UPDATE mira_review_jobs SET status='pending', attempts=0, capacity_deferrals=0, "
+                "blocked_coverage_stages=0, error='', "
                 "provider_used='', fallback_used=0, models_attempted='', next_attempt_at=?, updated_at=? "
                 "WHERE id=? AND status IN ('failed','pending')",
                 (now, now, job_id),
@@ -2286,7 +2356,8 @@ class AppDatabase:
             return cur.rowcount > 0
         with self._pg_cursor() as cur:
             cur.execute(
-                "UPDATE mira_review_jobs SET status='pending', attempts=0, error='', "
+                "UPDATE mira_review_jobs SET status='pending', attempts=0, capacity_deferrals=0, "
+                "blocked_coverage_stages=0, error='', "
                 "provider_used='', fallback_used=FALSE, models_attempted='', "
                 "next_attempt_at=%s, updated_at=%s "
                 "WHERE id=%s AND status IN ('failed','pending') RETURNING id",
@@ -2368,6 +2439,7 @@ class AppDatabase:
             "WITH next_job AS (SELECT owner,repo,reply_comment_id FROM mira_thread_feedback_jobs "
             "WHERE attempts<? AND ((status='pending' AND next_attempt_at<=?) "
             "OR (status='running' AND lease_until<=?)) "
+            f"AND {review_limits.within_budget('learning')} "
             f"{scope}ORDER BY next_attempt_at,created_at,reply_comment_id LIMIT 1{lock}) "
             "UPDATE mira_thread_feedback_jobs SET status='running', attempts=attempts+1, "
             "last_error=CASE WHEN status='running' THEN 'lease_expired' ELSE last_error END, "
@@ -2505,6 +2577,8 @@ class AppDatabase:
             "UPDATE mira_review_jobs SET "
             "status=CASE WHEN error='pr_reopen_requested' THEN 'pending' ELSE 'cancelled' END, "
             "attempts=CASE WHEN error='pr_reopen_requested' THEN 0 ELSE attempts END, "
+            "capacity_deferrals=CASE WHEN error='pr_reopen_requested' THEN 0 ELSE capacity_deferrals END, "
+            "blocked_coverage_stages=0, "
             "error=CASE WHEN error='pr_reopen_requested' THEN '' ELSE error END, "
             "updated_at=? WHERE status='cancelling'" + condition,
             args,
@@ -2514,7 +2588,8 @@ class AppDatabase:
         now = time.time()
         return bool(
             self._update_review_jobs(
-                "UPDATE mira_review_jobs SET status='pending', attempts=0, error='', "
+                "UPDATE mira_review_jobs SET status='pending', attempts=0, capacity_deferrals=0, "
+                "blocked_coverage_stages=0, error='', "
                 "provider_used='', fallback_used=FALSE, models_attempted='', "
                 "next_attempt_at=?, updated_at=? WHERE id=? AND status='cancelled' "
                 "AND (snapshot_data<>'' OR NOT EXISTS (SELECT 1 FROM mira_review_jobs newer "

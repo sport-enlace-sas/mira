@@ -29,6 +29,10 @@ LLM_ERROR_MESSAGES: dict[str, ErrorMessage] = {
         full="AI flow exhausted; diagnostic run {run_id}",
         safe="All nodes failed. Check the AI run details",
     ),
+    "daily_learning_budget": ErrorMessage(
+        full="Daily learning budget reached",
+        safe="Learning is paused until the next UTC day.",
+    ),
     "ai_scenario_unassigned": ErrorMessage(
         full="AI scenario {scenario} has no assigned flow",
         safe="No AI flow is assigned to this scenario",
