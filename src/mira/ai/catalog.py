@@ -20,6 +20,7 @@ from mira.llm.codex_cli import _SAFE_ENV_KEYS, CodexCLIProvider
 
 logger = logging.getLogger(__name__)
 CODEX_CATALOG_TTL = 3600
+CLAUDE_CATALOG_TTL = 24 * 3600
 CODEX_CATALOG_POLL_INTERVAL = 300
 
 
@@ -30,13 +31,35 @@ def _codex_catalog_due(catalog: dict, version: str, now: float) -> bool:
     return now - (catalog.get("last_attempt_at") or 0) >= interval
 
 
+def catalog_ttl(catalog: dict) -> int:
+    return (
+        CLAUDE_CATALOG_TTL if catalog.get("discovery") == "claude:initialize" else CODEX_CATALOG_TTL
+    )
+
+
+def _due(provider: str, catalog: dict, now: float) -> bool:
+    if provider == "codex-cli":
+        return _codex_catalog_due(catalog, os.environ.get("MIRA_CODEX_CLI_VERSION", ""), now)
+    if catalog.get("cause"):
+        return now - (catalog.get("last_attempt_at") or 0) >= CODEX_CATALOG_POLL_INTERVAL
+    return (
+        catalog.get("discovery") != "claude:initialize"
+        or now - (catalog.get("checked_at") or 0) >= CLAUDE_CATALOG_TTL
+    )
+
+
 async def refresh_due_codex_catalogs(store: AIStore) -> None:
-    """Refresh eligible Codex accounts without waiting behind a review."""
-    version = os.environ.get("MIRA_CODEX_CLI_VERSION", "")
+    await refresh_due_catalogs(store, provider="codex-cli")
+
+
+async def refresh_due_catalogs(store: AIStore, *, provider: str | None = None) -> None:
+    """Refresh eligible native clients without waiting behind a review."""
     for connection in store.connections():
+        if provider and provider != connection["provider"]:
+            continue
         for credential_id in _catalog_accounts(store, connection):
             cached = store.state(f"catalog:{credential_id}", {})
-            if not _codex_catalog_due(cached, version, time.time()):
+            if not _due(connection["provider"], cached, time.time()):
                 continue
             try:
                 await discover(store, connection["id"], credential_id, automatic=True)
@@ -44,12 +67,16 @@ async def refresh_due_codex_catalogs(store: AIStore) -> None:
                 continue
             except ValueError as error:
                 # A session can be removed, rotated, or temporarily inaccessible.
-                logger.warning("Automatic Codex catalog refresh skipped: %s", type(error).__name__)
+                logger.warning("Automatic model catalog refresh skipped: %s", type(error).__name__)
 
 
 def _catalog_accounts(store: AIStore, connection: dict) -> list[str]:
     active = connection["active_credential"]
-    if connection["provider"] != "codex-cli" or not connection["enabled"] or not active:
+    if (
+        connection["provider"] not in {"codex-cli", "claude-cli"}
+        or not connection["enabled"]
+        or not active
+    ):
         return []
     mode = store.credential_auth_mode(active)
     return [
@@ -59,12 +86,12 @@ def _catalog_accounts(store: AIStore, connection: dict) -> list[str]:
     ]
 
 
-async def maintain_codex_catalogs(store: AIStore) -> None:
+async def maintain_catalogs(store: AIStore) -> None:
     while True:
         try:
-            await refresh_due_codex_catalogs(store)
+            await refresh_due_catalogs(store)
         except Exception as error:
-            logger.warning("Automatic Codex catalog refresh failed: %s", type(error).__name__)
+            logger.warning("Automatic model catalog refresh failed: %s", type(error).__name__)
         await asyncio.sleep(CODEX_CATALOG_POLL_INTERVAL)
 
 
@@ -157,6 +184,32 @@ async def codex_models(secret: dict, persist: Callable[[dict], None]) -> list[di
             if not cursor:
                 break
         return models
+
+
+def claude_native_models(models: list) -> list[dict]:
+    """Keep resolved native IDs, never prose, aliases or account data."""
+    found: dict[str, dict] = {}
+    for item in models:
+        if not isinstance(item, dict):
+            continue
+        value = item.get("resolvedModel") or item.get("value")
+        if not isinstance(value, str):
+            continue
+        identifier = value.removesuffix("[1m]")
+        if not re.fullmatch(r"claude-[a-z0-9][a-z0-9.-]{0,119}", identifier):
+            continue
+        entry = found.setdefault(
+            identifier,
+            {
+                "id": identifier,
+                "name": identifier,
+                "source": "claude:initialize",
+                "status": "listed",
+            },
+        )
+        if value.endswith("[1m]"):
+            entry["context_window"] = 1_000_000
+    return list(found.values())
 
 
 def curated(provider: str) -> list[dict]:
@@ -297,14 +350,14 @@ async def discover(
         if automatic:
             # Recheck inside the lock in case another process refreshed or rotated it.
             connection = store.connection(connection_id)
-            if credential_id not in _catalog_accounts(store, connection) or not _codex_catalog_due(
-                cached, version, time.time()
+            if credential_id not in _catalog_accounts(store, connection) or not _due(
+                connection["provider"], cached, time.time()
             ):
                 return cached
         secret, revision = vault.read(credential_id)
         provider = connection["provider"]
         try:
-            if provider == "codex-cli":
+            if provider in {"codex-cli", "claude-cli"}:
 
                 def persist(refreshed: dict) -> None:
                     nonlocal revision
@@ -312,7 +365,15 @@ async def discover(
                     vault.update(credential_id, revision, secret)
                     revision += 1
 
-                models = await codex_models(secret, persist)
+                if provider == "codex-cli":
+                    models = await codex_models(secret, persist)
+                else:
+                    from mira.ai.session_usage import _claude_account
+
+                    account = await _claude_account(secret, persist)
+                    models = claude_native_models(account.models)
+                if not models:
+                    raise ValueError("The native client did not return a model catalog")
             elif provider in {"openai", "responses"}:
                 async with httpx.AsyncClient(timeout=20) as client:
                     response = await client.get(
@@ -359,8 +420,12 @@ async def discover(
             result = {
                 "models": models,
                 "checked_at": time.time(),
-                "status": "listed" if provider != "claude-cli" else "unverified",
+                "status": "listed",
             }
+            if provider == "claude-cli":
+                result["discovery"] = "claude:initialize"
+        except ConflictError:
+            raise
         except Exception:
             # Retain the last successful list if the provider is temporarily unavailable.
             result = {
@@ -373,7 +438,9 @@ async def discover(
         result["last_attempt_at"] = time.time()
         if provider == "codex-cli":
             result["client_version"] = version
-            if automatic:
-                result["refresh_mode"] = "automatic"
+        if automatic:
+            result["refresh_mode"] = "automatic"
+        else:
+            result.pop("refresh_mode", None)
         store.set_state(key, result)
         return result

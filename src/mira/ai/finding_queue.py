@@ -498,7 +498,7 @@ class FindingVerificationQueue:
         }[lane]
         if lane in {"any", "history"}:
             scope_filter += (
-                " AND (" + _CURRENT_GROUP + " OR " + review_limits.within_budget("history") + ")"
+                " AND (" + _CURRENT_GROUP + " OR " + review_limits.history_allowed() + ")"
             )
         first_candidate = (
             " AND NOT EXISTS (SELECT 1 FROM ai_finding_groups active "

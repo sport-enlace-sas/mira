@@ -2087,6 +2087,17 @@ class AppDatabase:
             cur.execute(query.replace("?", "%s"), (job_id,))
             return cur.fetchone() is not None
 
+    def history_should_yield(self, job_id: int) -> bool:
+        if not review_limits.current_first() or not self.review_historical_delivery_allowed(job_id):
+            return False
+        query = f"SELECT 1 WHERE {review_limits.live_work()}"
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            return self._sqlite_conn.execute(query).fetchone() is not None
+        with self._pg_cursor() as cur:
+            cur.execute(query)
+            return cur.fetchone() is not None
+
     def review_historical_delivery_allowed(self, job_id: int) -> bool:
         """An admitted historical snapshot may finish while its job remains owned."""
         query = (

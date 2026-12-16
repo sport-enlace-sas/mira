@@ -241,3 +241,29 @@ async def test_merged_webhook_pauses_even_during_github_outage(version_db, monke
     )
     assert db.claim_next_review_job() is None
     assert db.list_review_jobs()[0].error == "pr_merged_paused"
+
+
+def test_live_pr_preempts_history_without_erasing_evidence(version_db, tmp_path, monkeypatch):
+    from dataclasses import asdict
+
+    monkeypatch.setenv("MIRA_CURRENT_FIRST", "1")
+    db = version_db
+    store = AIStore(db, tmp_path / "ai")
+    assert admission.enqueue(db)
+    old = db.list_review_jobs()[0]
+    assert admission.enqueue(db, replace(admission.PR, head_sha=admission.HEAD_B), when=101)
+    store.enqueue_review_report(
+        old.id, {"pr": asdict(admission.PR), "technical_duration_ms": 200, "installation_id": 20}
+    )
+    store.enqueue_finding_verifications(*finding())
+    current = db.claim_next_review_job(prefer_history=True)
+    assert current.head_sha == admission.HEAD_B
+    assert not db.history_should_yield(current.id)
+    assert db.claim_next_review_job() is None
+    assert not db.has_claimable_review_jobs()
+    assert store.claim_review_report() is None
+    assert store.claim_finding_verification(lane="history") is None
+    db.finish_review_job(current.id)
+    assert store.claim_review_report()[0] == old.id
+    assert store.claim_finding_verification(lane="history")
+    assert db.claim_next_review_job().head_sha == admission.HEAD_A

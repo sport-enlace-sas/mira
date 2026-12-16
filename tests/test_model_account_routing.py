@@ -904,3 +904,82 @@ async def test_managed_codex_keeps_other_account_available_when_original_connect
     assert runtime.finding_verification_capacity() == 2
     assert await runtime.provider(LLMConfig()).complete([]) == '{"ok":true}'
     assert calls == [("beta", "astra")]
+
+
+def _review_profiles(store, monkeypatch):
+    import hashlib
+
+    anchor = store.save_connection(
+        ConnectionInput(name="Native CI", provider="claude-cli").model_dump(), 1
+    )
+    vault = Vault(store)
+    profiles = []
+    for account in ("one", "two", "unassigned"):
+        auth = {"claudeAiOauth": {"accessToken": account, "refreshToken": "test-" + account}}
+        cred = vault.stage(anchor, "session", auth, 1)
+        secret, revision = vault.read(cred)
+        vault.update(cred, revision, secret, {"status": "ready"})
+        vault.remember_account(cred, "claude-cli", "org", account)
+        if account == "one":
+            vault.activate(anchor, cred, 1)
+        if account != "unassigned":
+            key = store.credential_capacity(cred, "")["account_key"]
+            profiles.append(hashlib.sha256(f"{cred}:{key}".encode()).hexdigest())
+        for model in ("astra", "sol"):
+            store.set_state(f"access:{cred}:{model}:off", {"status": "verified"})
+    monkeypatch.setenv("MIRA_CLAUDE_REVIEW_PROFILES", ",".join(profiles))
+    monkeypatch.setenv("MIRA_CLAUDE_REVIEW_OWNER", "acme")
+    adaptive_flow(store, anchor)
+    return anchor
+
+
+@pytest.mark.parametrize("second", ["acme/repo#1", "acme/repo#2"])
+async def test_operator_claude_reviews_run_isolated_native_profiles(store, monkeypatch, second):
+    anchor = _review_profiles(store, monkeypatch)
+    selected = store.connection(anchor)["active_credential"]
+    runtime = AIRuntime(store)
+    started = asyncio.Queue()
+    finish = asyncio.Event()
+
+    async def infer(client, prompt):
+        started.put_nowait(
+            (client.secret["auth"]["claudeAiOauth"]["accessToken"], client.effective_model)
+        )
+        await finish.wait()
+        return '{"ok":true}'
+
+    async def review(key):
+        provider = runtime.provider(LLMConfig())
+        provider.shared.update(pr_key=key, job_id="17", review_strategy="v4", worker=1)
+        return await provider.complete([])
+
+    monkeypatch.setattr(ManagedClaude, "_run_codex", infer)
+    assert runtime.review_capacity() == 2
+    tasks = [asyncio.create_task(review("acme/repo#1"))]
+    try:
+        assert await asyncio.wait_for(started.get(), 3) == ("one", "sol")
+        tasks.append(asyncio.create_task(review(second)))
+        assert await asyncio.wait_for(started.get(), 3) == ("two", "sol")
+    finally:
+        finish.set()
+        await asyncio.gather(*tasks)
+    assert store.connection(anchor)["active_credential"] == selected
+
+
+def test_claude_review_profiles_are_explicit_and_scoped(store, monkeypatch):
+    from mira.ai.account_routing import assigned_review_profiles
+
+    anchor = _review_profiles(store, monkeypatch)
+    runtime = AIRuntime(store)
+    assert len(assigned_review_profiles(store, store.connection(anchor))) == 2
+
+    def slots(key, scenario="review"):
+        client = runtime.provider(LLMConfig()).for_scenario(scenario)
+        client.shared.update(pr_key=key, job_id="17", review_strategy="v4")
+        return client.batch_slots
+
+    assert slots("acme/repo#1") == 2
+    assert slots("acme-copy/repo#1") == slots("") == slots("acme/repo#1", "conversation") == 1
+    monkeypatch.delenv("MIRA_CLAUDE_REVIEW_PROFILES")
+    assert not assigned_review_profiles(store, store.connection(anchor))
+    assert slots("acme/repo#1") == 1

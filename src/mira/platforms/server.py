@@ -318,7 +318,9 @@ async def _run_cancellable_review(
             return "completed_privately"
         # A push, draft or base move can change lanes during the GitHub read.
         # Yield before paying for a batch. Never interrupt an in-flight inference.
-        if _current_only(policy, worker) and db.review_historical_delivery_allowed(job.id):
+        if (
+            _current_only(policy, worker) and db.review_historical_delivery_allowed(job.id)
+        ) or db.history_should_yield(job.id):
             return False
         info = captured
     elif policy.retains_review_versions() and info is not None:
@@ -412,7 +414,11 @@ async def _run_cancellable_review(
             or not getattr(job, "force_full_review", False),
             handoff_requested=(
                 lambda: (
-                    _current_only(policy, worker) and db.review_historical_delivery_allowed(job.id)
+                    (
+                        _current_only(policy, worker)
+                        and db.review_historical_delivery_allowed(job.id)
+                    )
+                    or db.history_should_yield(job.id)
                 )
             )
             if captured and policy.queue_workers == 4
@@ -695,7 +701,7 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         from mira.ai.api import get_store
         from mira.ai.capacity_refresh import maintain_session_limits
-        from mira.ai.catalog import maintain_codex_catalogs
+        from mira.ai.catalog import maintain_catalogs
         from mira.analysis.thread_learning import supervise_thread_feedback
         from mira.core.finding_delivery import supervise_finding_publication
         from mira.core.finding_threads import supervise_finding_threads
@@ -812,7 +818,7 @@ def create_app(
             )
         )
 
-        catalog_task = asyncio.create_task(maintain_codex_catalogs(get_store(_app_db)))
+        catalog_task = asyncio.create_task(maintain_catalogs(get_store(_app_db)))
         limits_task = asyncio.create_task(maintain_session_limits(get_store(_app_db)))
         try:
             yield

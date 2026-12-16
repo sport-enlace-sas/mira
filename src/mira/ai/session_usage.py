@@ -33,6 +33,7 @@ class _Account:
     plan: str | None = None
     workspace: str | None = None
     windows: list[dict] = field(default_factory=list)
+    models: list[dict] = field(default_factory=list)
 
 
 def _email(value: object) -> str | None:
@@ -228,6 +229,8 @@ async def _claude_account(secret: dict, persist: Callable[[dict], None]) -> _Acc
         try:
             async with asyncio.timeout(CLIENT_TIMEOUT):
                 initial = await control("initialize")
+                if isinstance(initial.get("models"), list):
+                    result.models = initial["models"]
                 profile = initial.get("account") or {}
                 result.email = _email(profile.get("email"))
                 result.name = _name(profile.get("displayName") or profile.get("accountName"))

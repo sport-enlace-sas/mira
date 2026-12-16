@@ -7,6 +7,7 @@ export type Credential = {
   kind: string
   status: string
   renewable: boolean
+  assigned_to_reviews?: boolean
   checked_at: number | null
   expires_at?: number | null
   account?: SessionAccount

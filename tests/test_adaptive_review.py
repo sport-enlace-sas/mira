@@ -718,3 +718,23 @@ async def test_finding_context_reserves_parent_for_the_changed_hook():
     )
     assert status == "searched" and [r.symbol for r in refs] == ["usePaymentData", "PaymentCashier"]
     assert set(lookups[0]) == {"usePaymentData", "UsePaymentData", "usePreloadPayments"}
+
+
+async def test_current_first_turns_never_promote_waiting_history(monkeypatch):
+    monkeypatch.setenv("MIRA_CURRENT_FIRST", "1")
+    now = [0]
+    turns = ReviewTurns(lambda: now[0])
+    order = []
+
+    async def run(key, background):
+        async with turns.acquire(key, background=background):
+            order.append(key)
+
+    async with turns.acquire("busy", background=False):
+        past = asyncio.create_task(run("history", True))
+        await asyncio.sleep(0)
+        now[0] = 900
+        live = asyncio.create_task(run("live", False))
+        await asyncio.sleep(0)
+    await asyncio.gather(past, live)
+    assert order == ["live", "history"]

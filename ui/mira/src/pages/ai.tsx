@@ -263,7 +263,12 @@ function SessionCard({
   )
   const [prompt, setPrompt] = useState("")
   const active = session.id === connection.active_credential
-  const autoCatalog = active && connection.enabled && connection.provider === "codex-cli" && session.status === "ready"
+  const nativeCatalog = connection.provider === "codex-cli" || connection.provider === "claude-cli"
+  const autoCatalog = nativeCatalog && connection.enabled && session.status === "ready" && (
+    active || (session.kind === "session" && connection.credentials?.some((item) =>
+      item.id === connection.active_credential && item.kind === "session"
+    ))
+  )
   const expired = !!session.expires_at && session.expires_at <= now
   const providerName = providerNames[connection.provider] || connection.provider
   const label = credentialKind[session.kind] || "Session"
@@ -367,6 +372,9 @@ function SessionCard({
                 >
                   Preferred
                 </Badge>
+              )}
+              {session.assigned_to_reviews && (
+                <Badge variant="outline" className={successTone}>Assigned to PR reviews</Badge>
               )}
             </div>
             {(accountName || plan || price || apiBilled) && (
@@ -630,7 +638,7 @@ function SessionCard({
                 <RefreshCw className="size-3.5" /> Refresh catalog
               </Button>
               <div className="space-y-1 text-xs text-muted-foreground">
-                {autoCatalog && <p>Refreshes automatically every hour</p>}
+                {autoCatalog && <p>{connection.provider === "claude-cli" ? "Refreshes automatically every day" : "Refreshes automatically every hour"}</p>}
                 {modelCatalog?.checked_at != null && <p>Last successful check · {date(modelCatalog.checked_at)}</p>}
                 {modelCatalog?.cause === "catalog_unavailable" && (
                   <p role="status">The provider did not respond to the last request. Showing the last available list.</p>
@@ -645,9 +653,10 @@ function SessionCard({
                 {models.map((entry) => (
                   <div key={entry.id} className="space-y-1 p-3 text-xs">
                     <p className="font-mono break-all">{entry.id}</p>
-                    {connection.provider === "codex-cli" && (
+                    {nativeCatalog && (
                       <p className="text-muted-foreground">
-                        {entry.source === "codex:model/list" ? "Listed by Codex" : "MIRA reference"}
+                        {entry.source === "codex:model/list" ? "Listed by Codex"
+                          : entry.source === "claude:initialize" ? "Listed by Claude Code" : "MIRA reference"}
                       </p>
                     )}
                     {Object.entries(entry.access || {}).map(
