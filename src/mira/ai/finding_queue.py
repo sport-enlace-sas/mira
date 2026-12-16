@@ -103,6 +103,25 @@ _CURRENT_GROUP = (
     "AND o.checked_at>=j.version_time AND "
     "(o.eligible=0 OR o.base_sha<>g.base_sha OR o.head_sha<>g.head_sha)))"
 )
+
+
+def live_delivery_work(now: float) -> str:
+    """Keep the current version's verification and delivery ahead of any backlog."""
+    return (
+        "EXISTS (SELECT 1 FROM ai_finding_groups g WHERE "
+        "g.finished_count<g.candidate_count AND "
+        + _CURRENT_GROUP
+        + " AND "
+        + _NOT_CANCELLED
+        + " AND EXISTS (SELECT 1 FROM ai_finding_candidates cf WHERE cf.manifest_id=g.manifest_id "
+        f"AND (cf.status='running' OR (cf.status='queued' AND cf.available_at<={now}))))"
+        " OR EXISTS (SELECT 1 FROM ai_review_reports r JOIN mira_review_jobs "
+        "ON mira_review_jobs.id=r.job_id WHERE mira_review_jobs.historical=0 "
+        f"AND (r.status='running' OR (r.status='pending' AND r.next_attempt_at<={now})) "
+        f"AND {review_limits.OPEN_JOB})"
+    )
+
+
 _CANDIDATE_ACTIVE = (
     " AND EXISTS (SELECT 1 FROM ai_finding_groups g WHERE g.manifest_id=ai_finding_candidates.manifest_id AND "
     + _NOT_CANCELLED

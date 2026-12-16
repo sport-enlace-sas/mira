@@ -361,6 +361,12 @@ async def discover(
 
                 def persist(refreshed: dict) -> None:
                     nonlocal revision
+                    if provider == "claude-cli":
+                        auth = refreshed.get("claudeAiOauth") or {}
+                        if not auth.get("accessToken") or (
+                            secret.get("renewable") and not auth.get("refreshToken")
+                        ):
+                            return
                     secret["auth"] = refreshed
                     vault.update(credential_id, revision, secret)
                     revision += 1

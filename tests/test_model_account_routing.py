@@ -906,7 +906,7 @@ async def test_managed_codex_keeps_other_account_available_when_original_connect
     assert calls == [("beta", "astra")]
 
 
-def _review_profiles(store, monkeypatch):
+def _review_profiles(store, monkeypatch, *, duplicate=False):
     import hashlib
 
     anchor = store.save_connection(
@@ -919,12 +919,14 @@ def _review_profiles(store, monkeypatch):
         cred = vault.stage(anchor, "session", auth, 1)
         secret, revision = vault.read(cred)
         vault.update(cred, revision, secret, {"status": "ready"})
-        vault.remember_account(cred, "claude-cli", "org", account)
+        member = ("one" if duplicate else account) + "@example.test"
+        store.set_state(
+            "account-usage:" + cred, {"email": member, "status": "ready", "checked_at": time.time()}
+        )
         if account == "one":
             vault.activate(anchor, cred, 1)
         if account != "unassigned":
-            key = store.credential_capacity(cred, "")["account_key"]
-            profiles.append(hashlib.sha256(f"{cred}:{key}".encode()).hexdigest())
+            profiles.append(hashlib.sha256(f"{cred}:{member}".encode()).hexdigest())
         for model in ("astra", "sol"):
             store.set_state(f"access:{cred}:{model}:off", {"status": "verified"})
     monkeypatch.setenv("MIRA_CLAUDE_REVIEW_PROFILES", ",".join(profiles))
@@ -983,3 +985,13 @@ def test_claude_review_profiles_are_explicit_and_scoped(store, monkeypatch):
     monkeypatch.delenv("MIRA_CLAUDE_REVIEW_PROFILES")
     assert not assigned_review_profiles(store, store.connection(anchor))
     assert slots("acme/repo#1") == 1
+
+
+def test_duplicate_native_logins_are_one_review_slot(store, monkeypatch):
+    from mira.ai.account_routing import assigned_review_profiles
+
+    anchor = _review_profiles(store, monkeypatch, duplicate=True)
+    assert AIRuntime(store).review_capacity() == 1
+    for member in store.routing_credentials(anchor):
+        store.set_state("account-usage:" + member["id"], {})
+    assert not assigned_review_profiles(store, store.connection(anchor))

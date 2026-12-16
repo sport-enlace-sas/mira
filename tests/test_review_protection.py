@@ -267,3 +267,36 @@ def test_live_pr_preempts_history_without_erasing_evidence(version_db, tmp_path,
     assert store.claim_review_report()[0] == old.id
     assert store.claim_finding_verification(lane="history")
     assert db.claim_next_review_job().head_sha == admission.HEAD_A
+
+
+def test_current_verification_and_report_keep_priority_after_diff(
+    version_db, tmp_path, monkeypatch
+):
+    from dataclasses import asdict
+
+    monkeypatch.setenv("MIRA_CURRENT_FIRST", "1")
+    db = version_db
+    store = AIStore(db, tmp_path / "ai")
+    db._ai_store = store
+    assert admission.enqueue(db)
+    old = db.list_review_jobs()[0]
+    pr = replace(admission.PR, head_sha=admission.HEAD_B)
+    assert admission.enqueue(db, pr, when=101)
+    current = db.claim_next_review_job()
+    db.finish_review_job(current.id)
+    store.enqueue_finding_verifications(
+        *finding("past", repo=pr.repo, number=pr.number, job=old.id, head="a", base="1")
+    )
+    store.enqueue_finding_verifications(
+        *finding("head", repo=pr.repo, number=pr.number, job=current.id, head="b", base="1")
+    )
+    store.attach_finding_delivery("head", comment_id=11, check_run_id=12)
+    for job in [old, current]:
+        store.enqueue_review_report(
+            job.id, {"pr": asdict(pr), "technical_duration_ms": 123, "installation_id": 12}
+        )
+    assert store.claim_review_report()[0] == current.id
+    assert store.claim_review_report() is None
+    assert store.claim_finding_verification(lane="history") is None
+    assert db.claim_next_review_job(prefer_history=True) is None
+    assert store.claim_finding_verification(lane="current")["manifest_id"] == "head"

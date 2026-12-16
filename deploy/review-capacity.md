@@ -46,8 +46,9 @@ periods of continuous foreground traffic can delay historical work.
 
 For private, operator-run CI only, `MIRA_CLAUDE_REVIEW_OWNER` names the GitHub
 owner. `MIRA_CLAUDE_REVIEW_PROFILES` is a comma-separated list of lowercase
-SHA-256 digests of `credential_id:account_key` from ready, identified native
-profiles on the same connection. Assign only the operator's authorized native
+SHA-256 digests of `credential_id:casefolded_email` from ready, identified
+native profiles on the same connection. Use the email reported by the native
+client, trimmed and case-folded. Duplicate logins count as one profile. Assign only the operator's authorized native
 Claude Code profiles for their own repository checks. Never use this setting
 for a hosted end-user service. Use organization API credentials for that case.
 A replacement or a new profile requires explicit assignment. Unset the profile

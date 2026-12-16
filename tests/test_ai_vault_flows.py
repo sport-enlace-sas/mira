@@ -2678,7 +2678,12 @@ async def test_native_claude_catalog_daily_isolated_and_failure_safe(store, monk
     vault = Vault(store)
     sessions = []
     for name in ("one", "two"):
-        cred = vault.stage(cid, "session", {"claudeAiOauth": {"accessToken": name}}, 1)
+        cred = vault.stage(
+            cid,
+            "session",
+            {"claudeAiOauth": {"accessToken": name, "refreshToken": "original-" + name}},
+            1,
+        )
         data, rev = vault.read(cred)
         vault.update(cred, rev, data, {"status": "ready"})
         sessions.append(cred)
@@ -2690,6 +2695,7 @@ async def test_native_claude_catalog_daily_isolated_and_failure_safe(store, monk
     async def read(secret, persist):
         name = secret["auth"]["claudeAiOauth"]["accessToken"]
         calls.append(name)
+        persist({"claudeAiOauth": {"accessToken": "incomplete"}})
         return SimpleNamespace(models=[{"value": "claude-" + name}] if len(calls) <= 2 else [])
 
     monkeypatch.setattr(session_usage, "_claude_account", read)
@@ -2698,6 +2704,8 @@ async def test_native_claude_catalog_daily_isolated_and_failure_safe(store, monk
         assert calls == ["two"]
     await catalog.refresh_due_catalogs(store)
     assert calls == ["two", "one"]
+    for cred in sessions:
+        assert vault.read(cred)[0]["auth"]["claudeAiOauth"].get("refreshToken")
     now += 86399
     await catalog.refresh_due_catalogs(store)
     assert len(calls) == 2

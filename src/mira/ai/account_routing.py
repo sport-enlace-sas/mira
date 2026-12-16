@@ -25,30 +25,40 @@ def review_owner() -> str:
     return os.getenv("MIRA_CLAUDE_REVIEW_OWNER", "").strip().casefold()
 
 
-def _assigned_profile(credential: str, identity: str) -> bool:
-    # A replacement login or a different account requires explicit reassignment.
-    if not identity or identity.startswith("opaque-"):
-        return False
-    binding = hashlib.sha256(f"{credential}:{identity}".encode()).hexdigest()
-    return binding in os.getenv("MIRA_CLAUDE_REVIEW_PROFILES", "").split(",")
-
-
-def assigned_review_profiles(store: AIStore, connection: dict) -> set[str]:
+def assigned_review_profiles(
+    store: AIStore, connection: dict, members: list[dict] | None = None
+) -> set[str]:
     active = connection["active_credential"]
+    bindings = set(os.getenv("MIRA_CLAUDE_REVIEW_PROFILES", "").split(","))
     if (
         connection["provider"] != "claude-cli"
         or not connection["enabled"]
         or not active
         or not review_owner()
-        or not os.getenv("MIRA_CLAUDE_REVIEW_PROFILES")
+        or bindings == {""}
         or store.credential_auth_mode(active) != "session"
     ):
         return set()
-    return {
-        entry["id"]
-        for entry in store.routing_credentials(connection["id"])
-        if entry["auth_mode"] == "session" and _assigned_profile(entry["id"], entry["account_key"])
-    }
+    # A renewable credential ID alone does not establish a distinct user.
+    # Some native clients report only an email, with no stable workspace ID.
+    # Bind to that observed member and collapse duplicate sign-ins conservatively.
+    assigned = set()
+    seen = set()
+    if members is None:
+        members = store.routing_credentials(connection["id"])
+    for entry in members:
+        if entry["auth_mode"] != "session":
+            continue
+        cred = entry["id"]
+        member = store.state("account-usage:" + cred, {}).get("email")
+        if not isinstance(member, str) or "@" not in member:
+            continue
+        member = member.strip().casefold()
+        binding = hashlib.sha256(f"{cred}:{member}".encode()).hexdigest()
+        if binding in bindings and member not in seen:
+            assigned.add(cred)
+            seen.add(member)
+    return assigned
 
 
 def quota_key(provider: str, model: str) -> str:
@@ -221,10 +231,15 @@ class AccountRouter:
                 continue
             compatible.append(other)
         members = self.store.routing_credentials_for([c["id"] for c in compatible])
+        assigned = (
+            assigned_review_profiles(self.store, connection, members.get(connection["id"], []))
+            if native_review
+            else set()
+        )
         possible = []
         for other in compatible:
             for item in members[other["id"]]:
-                if native_review and not _assigned_profile(item["id"], item["account_key"]):
+                if native_review and item["id"] not in assigned:
                     continue
                 if item["auth_mode"] == mode:
                     possible.append(
@@ -423,8 +438,8 @@ class AccountRouter:
                 if anchor["active_credential"]
                 else ("session" if anchor["provider"] == "codex-cli" else "")
             )
-            if route.native_review and not _assigned_profile(
-                route.credential_id, route.account_key
+            if route.native_review and route.credential_id not in assigned_review_profiles(
+                self.store, selected
             ):
                 return "credential_changed"
             if route.account_key and anchor_mode != route.credential["auth_mode"]:
