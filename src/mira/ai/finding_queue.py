@@ -12,6 +12,8 @@ from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from mira.core import review_limits
+
 FINDING_QUEUE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS ai_finding_groups (
  manifest_id TEXT PRIMARY KEY REFERENCES ai_review_coverage(id), job_id BIGINT NOT NULL,
@@ -90,7 +92,7 @@ _RECOVER_PARENT = (
     + " AND j.status IN ('completed','failed') AND j.historical=0 AND j.error<>'cancelled_by_user'"
 )
 _CANCELLED_PARENT = f"EXISTS (SELECT 1 FROM mira_review_jobs j WHERE {_PARENT_SCOPE} AND j.error='cancelled_by_user')"
-_NOT_CANCELLED = "NOT " + _CANCELLED_PARENT
+_NOT_CANCELLED = "NOT " + _CANCELLED_PARENT + " AND " + review_limits.OPEN_GROUP
 _CURRENT_GROUP = (
     "g.attached=1 AND g.superseded_by='' AND EXISTS (SELECT 1 FROM mira_review_jobs j WHERE "
     + _PARENT_SCOPE
@@ -494,6 +496,10 @@ class FindingVerificationQueue:
             "new_current": " AND " + _CURRENT_GROUP,
             "history": " AND NOT (" + _CURRENT_GROUP + ")",
         }[lane]
+        if lane in {"any", "history"}:
+            scope_filter += (
+                " AND (" + _CURRENT_GROUP + " OR " + review_limits.within_budget("history") + ")"
+            )
         first_candidate = (
             " AND NOT EXISTS (SELECT 1 FROM ai_finding_groups active "
             "JOIN ai_finding_candidates busy ON busy.manifest_id=active.manifest_id "

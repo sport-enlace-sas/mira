@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import heapq
+import json
 import re
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 from mira.core.evidence_sources import (
     _NON_CODE,
@@ -703,8 +705,33 @@ def _contextual_proof(finding, basis, cites, refs):
     return False
 
 
+def _evidence_key(tree, scope, finding, refs, directions):
+    # The lookup itself always runs on the new pin. Require the ENTIRE blob of
+    # every input, not just the cited line or a matching candidate title.
+    sources = []
+    for ref in refs:
+        if ref.repository != tree.repository or ref.sha != tree.sha or ref.path not in tree.blobs:
+            return None
+        sources.append(({**asdict(ref), "sha": ""}, tree.blobs[ref.path][0].hex()))
+    if not sources:
+        return None
+    data = [_EVIDENCE_POLICY, scope, asdict(finding), directions, sources]
+    return (
+        "local-verdict-v1:" + hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    )
+
+
 async def _grade(
-    llm, indexing_llm, finding, refs, request, history, unit_context="", discussions=None
+    llm,
+    indexing_llm,
+    finding,
+    refs,
+    request,
+    history,
+    unit_context="",
+    discussions=None,
+    *,
+    reuse=None,
 ):
     directions = (
         "This is one saved candidate. The collection used static Git objects for the exact revision. "
@@ -740,26 +767,39 @@ async def _grade(
     # Managed flows own their fair queue, session-acquisition and inference
     # deadlines. A direct provider gets a fresh deadline for this single page.
     critic = indexing_llm or llm
-    async with asyncio.timeout(None if isinstance(critic, FlowProvider) else _OPERATION_TIMEOUT):
-        grades = await _critique_verdicts(
-            llm,
-            [finding],
-            None,
-            None,
-            critic,
-            strict=True,
-            supporting_evidence=directions,
-            audit_verdicts=True,
-            sources_by_finding=[refs],
-            **({"discussion_count": len(discussions)} if discussions else {}),
-            **(
-                {"scenario": "fix_verification"}
-                if isinstance(critic, FlowProvider)
-                and getattr(critic, "scenario", None) == "fix_verification"
-                else {}
-            ),
-        )
-    grade = (grades or {}).get(0)
+    key = cached = None
+    if reuse and not history and not discussions:
+        store, tree, scope = reuse
+        key = _evidence_key(tree, scope, finding, refs, directions)
+        if key:
+            cached = await asyncio.to_thread(store.get_review_checkpoint, key)
+    if cached:
+        grade = dict(cached["grade"])
+        # Revalidate each citation below and derive the current SHA from refs.
+        grade["citations"] = [{**c, "sha": tree.sha} for c in grade["citations"]]
+    else:
+        async with asyncio.timeout(
+            None if isinstance(critic, FlowProvider) else _OPERATION_TIMEOUT
+        ):
+            grades = await _critique_verdicts(
+                llm,
+                [finding],
+                None,
+                None,
+                critic,
+                strict=True,
+                supporting_evidence=directions,
+                audit_verdicts=True,
+                sources_by_finding=[refs],
+                **({"discussion_count": len(discussions)} if discussions else {}),
+                **(
+                    {"scenario": "fix_verification"}
+                    if isinstance(critic, FlowProvider)
+                    and getattr(critic, "scenario", None) == "fix_verification"
+                    else {}
+                ),
+            )
+        grade = (grades or {}).get(0)
     if (
         not grade
         or grade.get("basis") not in {"local", "caller", "public_contract"}
@@ -815,6 +855,15 @@ async def _grade(
         )
     if discussions:
         row["comparison"] = grade.get("comparison")
+    if cached:
+        row["reused_from_sha"] = cached["head_sha"]
+    elif key and grade["basis"] == "local" and row["disposition"] in {"accepted", "discarded"}:
+        clean = {k: grade[k] for k in ("basis", "relation", "evidence", "citations")}
+        clean["reason"] = row["reason"]
+        if tree.sha[:7] not in clean["reason"]:
+            await asyncio.to_thread(
+                store.save_review_checkpoint, key, {"head_sha": tree.sha, "grade": clean}
+            )
     row["carry"] = _cited_lines(cites, refs)
     return row
 
@@ -1137,8 +1186,41 @@ async def verify_saved_finding(
                 if complete
                 else ""
             )
+            from mira.ai.runtime import FlowProvider
+
+            reuse = None
+            if (
+                complete
+                and not limited
+                and not history
+                and not thread_history
+                and len(trees) == 1
+                and not scope.get("missing_consumer_evidence")
+                and isinstance(llm, FlowProvider)
+                and llm.shared.get("finding_verification")
+                and not llm.shared.get("force_full_review")
+            ):
+                reuse = (
+                    llm.runtime.store,
+                    trees[0][1],
+                    {
+                        "pr": [own, pr.number, pr.base_sha],
+                        "scope": scope,
+                        "strategy": llm.shared.get("review_strategy"),
+                        "scenario": llm.scenario,
+                        "flow": llm.snapshot.get(llm.scenario),
+                    },
+                )
             row = await _grade(
-                llm, indexing_llm, finding, refs, request, history, note, thread_history
+                llm,
+                indexing_llm,
+                finding,
+                refs,
+                request,
+                history,
+                note,
+                thread_history,
+                reuse=reuse,
             )
             inspected = list(refs)
         row, receipts, followup_limited = await _follow_up(
@@ -1196,6 +1278,8 @@ async def verify_saved_finding(
         side=side,
         unit_receipts=receipts,
     )
+    if row.get("reused_from_sha"):
+        result["reused_from_sha"] = row["reused_from_sha"]
     if thread_history:
         from mira.core.thread_history import assess_history
 

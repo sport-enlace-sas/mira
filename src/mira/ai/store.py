@@ -30,8 +30,11 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from mira.ai.finding_queue import FINDING_QUEUE_SCHEMA
 from mira.ai.finding_thread_outbox import FINDING_THREAD_SCHEMA, FindingThreadOutbox
 from mira.ai.models import PERMISSIONS, FlowInput
+from mira.core import review_limits
 
-SCHEMA = """
+SCHEMA = (
+    review_limits.SCHEMA
+    + """
 CREATE TABLE IF NOT EXISTS ai_connections (
  id TEXT PRIMARY KEY, data TEXT NOT NULL, active_credential TEXT NOT NULL DEFAULT ''
 );
@@ -87,6 +90,7 @@ CREATE TABLE IF NOT EXISTS ai_audit (
 CREATE TABLE IF NOT EXISTS ai_permissions (user_id INTEGER PRIMARY KEY, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS ai_state (id TEXT PRIMARY KEY, data TEXT NOT NULL);
 """
+)
 
 
 class ConflictError(ValueError):
@@ -710,6 +714,14 @@ class AIStore(FindingThreadOutbox):
                 ],
             )
             for run in runs:
+                if spend := review_limits.spend_row(run):
+                    cur.execute(
+                        self.sql(
+                            "INSERT INTO mira_review_spend VALUES(?,?,?,?) ON CONFLICT(run_id) DO UPDATE "
+                            "SET tokens=excluded.tokens WHERE mira_review_spend.tokens<excluded.tokens"
+                        ),
+                        spend,
+                    )
                 if "job_metrics" not in run:
                     continue
                 # Queue delivery is at-least-once. Record each attempt's
@@ -840,6 +852,8 @@ class AIStore(FindingThreadOutbox):
             cur.execute(
                 self.sql(
                     "SELECT job_id,attempts,data FROM ai_review_reports WHERE status='pending' "
+                    "AND NOT EXISTS (SELECT 1 FROM mira_review_jobs WHERE id=ai_review_reports.job_id "
+                    f"AND NOT ({review_limits.OPEN_JOB})) "
                     "AND next_attempt_at<=? ORDER BY next_attempt_at,job_id LIMIT 1" + lock
                 ),
                 (time.time(),),

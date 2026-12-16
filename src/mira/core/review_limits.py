@@ -1,0 +1,64 @@
+"""Queue admission limits shared by the SQLite and PostgreSQL stores.
+
+A merged PR is terminal, but its snapshots, completed decisions and remaining
+work stay durable. Daily limits stop new background admissions, never truncate
+an active diff or interrupt the final inference of a claim.
+"""
+
+import os
+import time
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS mira_merged_review_pauses (
+ repository TEXT NOT NULL, pr_number INTEGER NOT NULL, observed_at DOUBLE PRECISION NOT NULL,
+ PRIMARY KEY(repository,pr_number)
+);
+CREATE TABLE IF NOT EXISTS mira_review_spend (
+ run_id TEXT PRIMARY KEY, lane TEXT NOT NULL, utc_day INTEGER NOT NULL, tokens BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mira_review_spend_day ON mira_review_spend(lane,utc_day);
+"""
+
+OPEN_JOB = (
+    "NOT EXISTS (SELECT 1 FROM mira_merged_review_pauses p WHERE "
+    "mira_review_jobs.platform='github' AND p.repository=mira_review_jobs.owner || '/' || mira_review_jobs.repo "
+    "AND p.pr_number=mira_review_jobs.pr_number)"
+)
+OPEN_GROUP = (
+    "NOT EXISTS (SELECT 1 FROM mira_merged_review_pauses p WHERE "
+    "p.repository=g.repository AND p.pr_number=g.pr_number)"
+)
+_DEFAULTS = {"history": 1_000_000, "learning": 250_000}
+
+
+def within_budget(lane: str) -> str:
+    """Only trusted lane names and bounded integers enter the admission SQL."""
+    default = _DEFAULTS[lane]
+    try:
+        cap = max(0, min(10**12, int(os.getenv(f"MIRA_{lane.upper()}_DAILY_TOKENS", default))))
+    except ValueError:
+        cap = default
+    day = int(time.time() // 86400)
+    return (
+        f"(SELECT COALESCE(SUM(tokens),0) FROM mira_review_spend WHERE lane='{lane}' "
+        f"AND utc_day={day})<{cap}"
+    )
+
+
+def job_scope(current_only: bool) -> str:
+    lane = "historical=0" if current_only else f"(historical=0 OR {within_budget('history')})"
+    return f"AND {OPEN_JOB} AND {lane} "
+
+
+def spend_row(run: dict) -> tuple | None:
+    lane = run.get("budget_lane")
+    if lane not in _DEFAULTS:
+        return None
+    total = 0
+    for step in run.get("steps") or []:
+        usage = step.get("usage") or {}
+        tokens = usage.get("total_tokens") or (
+            usage.get("prompt_tokens", 0) + usage.get("completion_tokens", 0)
+        )
+        total += max(0, tokens)
+    return (run["id"], lane, int(run["created_at"] // 86400), total) if total else None

@@ -308,6 +308,8 @@ async def _run_cancellable_review(
     if captured:
         if info is not None:
             reconcile_version(info, checked_at)
+            if info.merged and not db.is_review_job_current(job.id):
+                return True
             if publication_verified and job.installation_id:
                 captured = _recover_manual_branch(captured, info)
         elif job.publish_on_return:

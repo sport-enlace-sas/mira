@@ -64,14 +64,17 @@ async def test_automatic_limits_include_secondary_sessions_without_an_open_dashb
         "working": [primary, {"id": "commercial", "auth_mode": "api_key"}],
         "another": [secondary],
     }
-    read = AsyncMock(side_effect=[first_error or {}, {}])
+    claude = {"id": "renewable", "auth_mode": "session"}
+    store.routing_credentials_for.return_value["claude"] = [claude, {**claude, "paused": True}]
+    read = AsyncMock(side_effect=[first_error or {}, {}, {}])
     monkeypatch.setattr(capacity_refresh, "provider_snapshot", read)
     await capacity_refresh.refresh_session_limits(store)
 
-    store.routing_credentials_for.assert_called_once_with(["working", "another"])
+    store.routing_credentials_for.assert_called_once_with(["claude", "working", "another"])
     assert read.await_args_list == [
         call(store, "codex-cli", primary),
         call(store, "codex-cli", secondary),
+        call(store, "claude-cli", claude),
     ]
 
 

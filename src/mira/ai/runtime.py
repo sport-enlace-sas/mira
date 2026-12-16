@@ -700,10 +700,13 @@ class FlowProvider:
                                     active_id, ReviewTurns(capacity=capacity)
                                 )
                                 historical = self.shared.get("is_historical")
+                                archived = bool(historical and await asyncio.to_thread(historical))
+                                if self.scenario == "learning":
+                                    run["budget_lane"] = "learning"
+                                elif archived:
+                                    run["budget_lane"] = "history"
                                 background = bool(
-                                    self.shared.get("background")
-                                    or (historical and await asyncio.to_thread(historical))
-                                    or deferred
+                                    self.shared.get("background") or archived or deferred
                                 )
                                 rank = 2 if self.scenario == "learning" else int(deferred)
                                 step["turn_rank"] = rank

@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from typing import Any
 
+from mira.core import review_limits
 from mira.core.live_trial import SCHEMA as LIVE_TRIAL_SCHEMA
 from mira.core.live_trial import Assignment
 
@@ -595,6 +596,8 @@ CREATE TABLE IF NOT EXISTS mira_review_pr_observations (
     PRIMARY KEY (platform, owner, repo, pr_number)
 );
 """
+_SQLITE_SCHEMA += review_limits.SCHEMA
+_PG_SCHEMA += review_limits.SCHEMA
 _SQLITE_SCHEMA += LIVE_TRIAL_SCHEMA
 _PG_SCHEMA += LIVE_TRIAL_SCHEMA
 _SQLITE_SCHEMA += _REVIEW_OBSERVATION_SCHEMA
@@ -2009,7 +2012,7 @@ class AppDatabase:
         """Claim eligible work, preferring the foreground or the reserved history turn."""
         now = time.time()
         priority = "historical DESC" if prefer_history else "historical ASC"
-        scope = "AND historical=0 " if current_only else ""
+        scope = review_limits.job_scope(current_only)
         capacity = ()
         if available_stages is not None:
             scope += (
@@ -2063,7 +2066,7 @@ class AppDatabase:
     def has_claimable_review_jobs(
         self, *, current_only: bool = False, waiting_for_capacity: bool = False
     ) -> bool:
-        scope = "AND historical=0 " if current_only else ""
+        scope = review_limits.job_scope(current_only)
         if waiting_for_capacity:
             scope += "AND blocked_coverage_stages<>0 "
         sql = f"SELECT 1 FROM mira_review_jobs WHERE status='pending' AND next_attempt_at<=? {scope}LIMIT 1"
@@ -2158,6 +2161,20 @@ class AppDatabase:
                 "AND historical<>CASE WHEN ?=1 AND head_sha=? AND base_sha=? THEN 0 ELSE 1 END",
                 (int(eligible), head, base, *key, int(eligible), head, base),
             )
+            if not eligible and legacy_cancel_reason == "pr_merged":
+                execute(
+                    "INSERT INTO mira_merged_review_pauses(repository,pr_number,observed_at) "
+                    "VALUES(?,?,?) ON CONFLICT(repository,pr_number) DO NOTHING",
+                    (f"{owner}/{repo}", number, checked_at),
+                )
+                # The normal lifecycle monitor releases in-flight workers. Leave
+                # their checkpoints resumable, without spending a retry.
+                execute(
+                    "UPDATE mira_review_jobs SET status='pending', error='pr_merged_paused', "
+                    "updated_at=? WHERE platform=? AND owner=? AND repo=? AND pr_number=? "
+                    "AND snapshot_data<>'' AND status IN ('pending','running')",
+                    (time.time(), *key),
+                )
             if not eligible and legacy_cancel_reason:
                 execute(
                     "UPDATE mira_review_jobs SET status=CASE WHEN status IN ('running','cancelling') "
@@ -2422,6 +2439,7 @@ class AppDatabase:
             "WITH next_job AS (SELECT owner,repo,reply_comment_id FROM mira_thread_feedback_jobs "
             "WHERE attempts<? AND ((status='pending' AND next_attempt_at<=?) "
             "OR (status='running' AND lease_until<=?)) "
+            f"AND {review_limits.within_budget('learning')} "
             f"{scope}ORDER BY next_attempt_at,created_at,reply_comment_id LIMIT 1{lock}) "
             "UPDATE mira_thread_feedback_jobs SET status='running', attempts=attempts+1, "
             "last_error=CASE WHEN status='running' THEN 'lease_expired' ELSE last_error END, "

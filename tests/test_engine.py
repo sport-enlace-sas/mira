@@ -4437,6 +4437,8 @@ async def test_v4_resumes_saved_batches_after_a_prolonged_capacity_wait(
     assert mock_provider.start_check_run.await_count == (1 if historical else 2)
     assert v4_review_job.last_result.needs_publication_on_return is historical
     assert mock_llm.review.await_count == 1
+
+
 @pytest.mark.asyncio
 async def test_v4_starts_independent_scans_while_file_history_is_pending(
     v4_review_job, mock_provider, mock_llm, monkeypatch
