@@ -1814,6 +1814,48 @@ class TestCheckRunLifecycle:
         mock_provider.finish_check_run.assert_awaited_once()
         assert mock_provider.finish_check_run.await_args.args[2] == "success"
 
+    async def test_complete_diff_with_unverified_prior_thread_explains_the_block(
+        self, mock_llm, mock_provider
+    ):
+        from mira.core.threads import resolve_verified_threads
+
+        engine = self._plain_engine(mock_llm, mock_provider)
+        pr = await mock_provider.get_pr_info("https://github.com/test/repo/pull/1")
+        pr = replace(pr, head_sha="a" * 40, platform="github")
+        record = BotThreadRecord("T1", "policy.spec.ts", 92, "Check threshold", False, True)
+        _, resolved, _, decisions = await resolve_verified_threads(
+            mock_provider,
+            mock_llm,
+            pr,
+            "mira",
+            False,
+            adaptive_audit=True,
+            records=[record],
+            focused=True,
+        )
+        assert not resolved and decisions[0].status == "unverifiable"
+        assert "outdated" in decisions[0].evidence
+        result = ReviewResult(
+            reviewed_files=15,
+            verification_pending=True,
+            coverage_manifest={
+                "inventory_complete": True,
+                "complete": True,
+                "files": [{"status": "reviewed"}],
+                "technical_verdict": {"approval_allowed": False},
+                "finding_verification": {"prior_findings": [{"status": "unverifiable"}]},
+            },
+        )
+        await engine._finish_check(pr, 42, engine._check_status_key(pr, result), result)
+        call = mock_provider.finish_check_run.await_args
+        assert call.args[2] == "neutral"
+        assert "BLOCKED" in call.kwargs["summary"]
+        assert "prior" in call.kwargs["summary"] and "review-rest" not in call.kwargs["summary"]
+        result.coverage_manifest["complete"] = False
+        result.coverage_manifest["files"][0]["status"] = "failed"
+        await engine._finish_check(pr, 43, engine._check_status_key(pr, result), result)
+        assert "review-rest" in mock_provider.finish_check_run.await_args.kwargs["summary"]
+
     @staticmethod
     def _plain_engine(mock_llm: LLMProvider, mock_provider: AsyncMock) -> ReviewEngine:
         """Single-shot review path: the scripted mock LLM has no tool loop."""

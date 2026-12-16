@@ -32,7 +32,12 @@ def _extract_issue_description(body: str) -> str:
     This function strips the badge header, suggestion blocks, and agent prompts,
     returning just the title and explanation text.
     """
-    text = body
+    # Revision and delivery markers can consume the entire description budget.
+    text = "\n".join(
+        line
+        for line in body.splitlines()
+        if not line.lstrip().startswith(("<!-- mira-finding-thread:", "<!-- mira-thread-revision:"))
+    ).strip()
 
     # Cut off suggestion blocks and agent prompt sections
     for marker in _BODY_NOISE_MARKERS:

@@ -417,7 +417,12 @@ async def resolve_verified_threads(
             evidence=(
                 verifications[t.thread_id].evidence
                 if t.thread_id in verifications
-                else "The verifier did not return a valid decision for this finding."
+                else (
+                    "GitHub marked the previous location as outdated. Verify the original concern "
+                    "against the current revision before resolving the thread."
+                    if focused and t.is_outdated
+                    else "The verifier did not return a valid decision for this finding."
+                )
             ),
             sources=verifications[t.thread_id].sources if t.thread_id in verifications else (),
         )

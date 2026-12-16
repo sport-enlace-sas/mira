@@ -53,6 +53,18 @@ def _make_thread(
 
 
 class TestExtractIssueDescription:
+    def test_pinned_thread_metadata_does_not_displace_the_claim(self):
+        body = (
+            f"<!-- mira-finding-thread:{'a' * 64} -->\n"
+            f"<!-- mira-thread-revision:{'b' * 40}:{'c' * 40} -->\n\n"
+            "**Refactor suggestion**  \nReported severity: Warning\n\n"
+            "**Possible finding · Missing coverage for the threshold notice**\n\n"
+            "**Possible impact** — No browser test covers a changed amount before the next check."
+        )
+        text = _extract_issue_description(body)
+        assert "No browser test covers a changed amount" in text
+        assert "mira-" not in text and "Refactor suggestion" not in text
+
     def test_plain_text_body_unchanged(self):
         result = _extract_issue_description("Hardcoded API key.")
         assert result == "Hardcoded API key."

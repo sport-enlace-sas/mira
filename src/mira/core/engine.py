@@ -1112,6 +1112,27 @@ class ReviewEngine:
         elif run_id is not None:
             conclusion, title, summary = self._CHECK_CONCLUSIONS[status_key]
             summary = summary.format(mention=self._mention())
+            manifest = (result.coverage_manifest if result else None) or {}
+            if (
+                status_key == "incomplete"
+                and result
+                and result.verification_pending
+                and self._coverage_ready(result)
+                and manifest.get("inventory_complete")
+                and all(
+                    f.get("status") in {"reviewed", "ignored"} for f in manifest.get("files", [])
+                )
+                and not any(r.get("kind") == "pending" for r in manifest.get("related_context", []))
+            ):
+                prior = (manifest.get("finding_verification") or {}).get("prior_findings") or []
+                title = "Finding verification incomplete"
+                summary = (
+                    "The eligible diff is covered. Check the outstanding evidence in the prior "
+                    "review threads and the review report before approval."
+                    if any(row.get("status") == "unverifiable" for row in prior)
+                    else "The eligible diff is covered. Finding verification is still incomplete. "
+                    "Check the review report before approval."
+                )
             if pr_info.platform == "github":
                 summary += f" Advisory review for `{pr_info.head_sha[:12]}`."
                 gate = (
