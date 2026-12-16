@@ -35,7 +35,9 @@ def request(n, *, pr=1, attempt=1):
 @pytest.fixture
 def two_slots(monkeypatch):
     # Exercise fencing with a second attempt, independent of the live pilot balance.
-    monkeypatch.setattr("mira.web_ci.queue.PREFLIGHT_CENTS", 700)
+    from mira.web_ci import queue
+
+    monkeypatch.setattr(queue, "CAP_CENTS", queue.PREFLIGHT_CENTS + 2 * queue.RESERVE_CENTS)
 
 
 def test_duplicate_delivery_claims_one_slot(db_url, two_slots):
@@ -57,23 +59,39 @@ def test_duplicate_delivery_claims_one_slot(db_url, two_slots):
 def test_cap_persists_across_restart_and_failed_attempts(db_url):
     from mira.web_ci.queue import CAP_CENTS, PREFLIGHT_CENTS, RESERVE_CENTS, Queue
 
-    # Includes image preparation and the supervised restore benchmark.
     assert PREFLIGHT_CENTS == 850
     assert RESERVE_CENTS == 150
-    assert PREFLIGHT_CENTS + RESERVE_CENTS == CAP_CENTS == 1000
+    assert CAP_CENTS == 2000
+    assert divmod(CAP_CENTS - PREFLIGHT_CENTS, RESERVE_CENTS) == (7, 100)
+
     q = Queue(db_url)
     q.setup()
+    # Charge a failed run before restart. Neither redelivery nor restart refunds it.
     run = request(1)
     assert q.enqueue(run) == "queued"
-    assert q.enqueue(request(2, pr=2)) == "queued"
     assert q.claim() == run
     q.finish(run, "failed")
     q = Queue(db_url)
     q.setup()
-    assert q.enqueue(request(3)) == "budget_exhausted"
-    assert q.enqueue(request(1)) == "failed"
+    assert q.enqueue(run) == "failed"
+    for n in range(2, 7):
+        retry = request(1, attempt=n)
+        assert q.enqueue(retry) == "queued"
+        assert q.claim() == retry
+        q.finish(retry, "done")
+
+    # Two PRs arrive before the last slot is claimed. Only one can start.
+    last = request(2, pr=2)
+    extra = request(3, pr=3)
+    assert q.enqueue(last) == q.enqueue(extra) == "queued"
+    with ThreadPoolExecutor(2) as pool:
+        claims = list(pool.map(lambda _: Queue(db_url).claim(), range(2)))
+    assert claims.count(last) == claims.count(None) == 1
+    q.finish(last, "done")
     assert q.claim() is None
-    assert q.enqueue(request(2, pr=2)) == "budget_exhausted"
+    assert q.enqueue(extra) == "budget_exhausted"
+    assert Queue(db_url).enqueue(request(4, pr=4)) == "budget_exhausted"
+    assert q.enqueue(run) == "failed"
 
 
 def test_superseded_revision_cannot_publish_success(db_url, two_slots):
