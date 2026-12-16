@@ -2002,13 +2002,9 @@ def finding_check_lines(
         note = ""
         if delivery.get("linked"):
             closure = (row.get("thread_history") or {}).get("closure")
-            label_text = {
-                "open": "already open",
-                "intentional": "closed as intentional",
-                "fixed": "reported as fixed",
-                "false_positive": "reported as a false positive",
-                "unexplained": "closed without a recorded explanation",
-            }.get(closure, "closed after discussion")
+            from mira.core.thread_history import closure_label
+
+            label_text = closure_label(closure)
             note = f" · Rechecked existing finding ({label_text})"
         if thread_url:
             compact += note + f" · [Open review conversation]({thread_url})"

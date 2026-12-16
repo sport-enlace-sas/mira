@@ -140,6 +140,10 @@ def _audit_evidence(pr, candidate, verdict, restricted):
             seen.add(link)
         if len(evidence) == 8:
             break
+    if not restricted and verdict.get("thread_history"):
+        from mira.core.thread_history import prior_evidence
+
+        evidence.extend(prior_evidence(pr, verdict))
     if primary and not evidence:
         return primary
     contents = "\n\n".join(evidence) or "The verifier recorded no shareable source location."

@@ -463,3 +463,37 @@ async def test_retry_freezes_linked_items_before_the_first_github_write(
         == publish.await_args_list[1].kwargs["review_marker"]
     )
     assert store.finding_thread_deliveries("retry")[second]["comment_id"] == 92
+
+
+def test_promoted_issue_links_the_source_discussion_without_inheriting_its_verdict():
+    from mira.core.finding_threads import finding_thread_body
+    from mira.core.thread_history import assess_history
+
+    history = compare(prior(), number=7)["thread_history"]
+    verdict = assess_history(
+        history,
+        {
+            "disposition": "confirmed",
+            "reason": "Packaging still fails.",
+            "comparison": {"1": "repeat"},
+        },
+    )
+    assert not verdict["thread_history"]["reuse"]
+    body = finding_thread_body(PR, DRAFT, verdict, external_context=False)
+    assert "Confirmed finding" in body
+    assert (
+        "https://github.com/acme/jobs/pull/7#discussion_r91" in body
+        and "reported as a false positive" in body
+    )
+    assert "versionados" not in body
+    restricted = finding_thread_body(PR, DRAFT, verdict, external_context=True)
+    assert "discussion_r91" not in restricted
+    distinct = assess_history(
+        history,
+        {
+            "disposition": "confirmed",
+            "reason": "A different trigger.",
+            "comparison": {"1": "distinct"},
+        },
+    )
+    assert "discussion_r91" not in finding_thread_body(PR, DRAFT, distinct, external_context=False)

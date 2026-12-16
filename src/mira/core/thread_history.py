@@ -66,6 +66,33 @@ def _closure(thread: BotThreadRecord) -> str:
     return "other"
 
 
+def closure_label(closure: str | None) -> str:
+    return {
+        "open": "open at review time",
+        "intentional": "closed as intentional",
+        "fixed": "reported as fixed",
+        "false_positive": "reported as a false positive",
+        "unexplained": "closed without a recorded explanation",
+    }.get(closure or "", "closed after discussion")
+
+
+def prior_evidence(pr: PRInfo, verdict: dict) -> list[str]:
+    """Link related claims without publishing reply text or trusting a model-generated URL."""
+    links = []
+    for row in (verdict.get("thread_history") or {}).get("outcomes", []):
+        number, comment = row.get("pr_number"), row.get("comment_id")
+        if type(number) is not int or type(comment) is not int or min(number, comment) <= 0:
+            continue
+        if row["comparison"] not in {"repeat", "new_evidence"}:
+            continue
+        label = "Same issue" if row["comparison"] == "repeat" else "New evidence"
+        url = f"https://github.com/{pr.owner}/{pr.repo}/pull/{number}#discussion_r{comment}"
+        links.append(
+            f"{label} · [Earlier discussion on PR #{number}]({url}) · {closure_label(row['closure'])}"
+        )
+    return links
+
+
 def _digest(t: BotThreadRecord) -> str:
     return hashlib.sha256(
         json.dumps(
