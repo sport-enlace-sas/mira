@@ -41,9 +41,13 @@ class Current:
         url = f"https://api.github.com/repos/{REPO}"
         response = await self.client.get(f"{url}/actions/runs/{run.run_id}", headers=headers)
         workflow = response.raise_for_status().json()
+        # The run can return to queued while other matrix jobs are scheduled.
+        # The reservation itself must still be active or successful below.
+        # https://docs.github.com/en/rest/actions/workflow-runs#get-a-workflow-run
         if (
             workflow.get("run_attempt") != run.attempt
-            or workflow.get("status") != "in_progress"
+            or workflow.get("status") not in ("in_progress", "queued")
+            or workflow.get("conclusion") is not None
             or workflow.get("head_sha") != run.source
             or workflow.get("event") != "pull_request"
             or workflow.get("path") != ".github/workflows/pr-quality-gate.yml"
