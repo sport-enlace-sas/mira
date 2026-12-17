@@ -723,3 +723,19 @@ async def test_child_cancellation_does_not_cancel_the_worker(queue_db, monkeypat
         await server._run_cancellable_review(queue_db, job, provider, "mira")
     queue_db.finish_review_job(job.id, error="RuntimeError", retry=True)
     assert queue_db.get_review_job(job.id).status == "pending"
+
+
+def test_recovered_claim_is_scoped_to_the_interrupted_attempt(persistent_queue):
+    db, _ = persistent_queue
+    interrupted = enqueue(db, number=121)
+    first = db.claim_next_review_job()
+    other = enqueue(db, number=122)
+    assert db.recover_interrupted_review_jobs() == 1
+    claims = {job.id: job for job in (db.claim_next_review_job(), db.claim_next_review_job())}
+    assert claims[interrupted.id].interrupted_attempt == first.attempts
+    assert claims[other.id].interrupted_attempt == 0
+    assert db.get_review_job(interrupted.id).error == ""
+    db.finish_review_job(interrupted.id, error="normal failure")
+    assert db.retry_review_job(interrupted.id)
+    explicit = db.claim_next_review_job()
+    assert explicit.id == interrupted.id and explicit.interrupted_attempt == 0

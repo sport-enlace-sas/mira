@@ -120,6 +120,7 @@ class ReviewTrace:
         self.id = f"audit:{job_id}:{attempt}:{uuid4().hex}"
         self.job_id = job_id
         self.attempt = attempt
+        self.interrupted_attempt = 0
         self.worker = worker
         self.started_at = time.time()
         self.started_monotonic = time.monotonic()
@@ -325,6 +326,11 @@ class ReviewTrace:
             "id": self.id,
             "job_id": str(self.job_id),
             "attempt": self.attempt,
+            **(
+                {"interrupted_attempt": self.interrupted_attempt}
+                if self.interrupted_attempt
+                else {}
+            ),
             "worker": self.worker,
             "created_at": self.started_at,
             "updated_at": now,

@@ -543,6 +543,7 @@ class ReviewJob:
     audit_generation: int = 0
     capacity_deferrals: int = 0
     blocked_coverage_stages: int = 0
+    interrupted_attempt: int = 0
 
     @property
     def chargeable_attempts(self) -> int:
@@ -2047,6 +2048,12 @@ class AppDatabase:
                 "OR (blocked_coverage_stages & ?)<>0) "
             )
             capacity = (int(available_stages),)
+        # Capture the old attempt in the same claim that clears its restart reason.
+        # A deferred manual audit always begins a new generation.
+        candidate = (
+            "SELECT id, CASE WHEN error='worker restarted' AND deferred_full_reaudit=0 "
+            "THEN attempts ELSE 0 END AS interrupted_attempt FROM mira_review_jobs "
+        )
         claim = (
             "status='running', attempts=CASE WHEN deferred_full_reaudit=1 THEN 1 ELSE attempts+1 END, "
             "capacity_deferrals=CASE WHEN deferred_full_reaudit=1 THEN 0 ELSE capacity_deferrals END, "
@@ -2064,22 +2071,23 @@ class AppDatabase:
         if self._backend == "sqlite":
             assert self._sqlite_conn is not None
             row = self._sqlite_conn.execute(
-                f"UPDATE mira_review_jobs SET {claim}, updated_at=? "
-                "WHERE id=(SELECT id FROM mira_review_jobs "
+                f"WITH next_job AS MATERIALIZED ({candidate}"
                 "WHERE status='pending' AND next_attempt_at<=? "
                 f"{scope}ORDER BY {priority}, next_attempt_at, created_at,id LIMIT 1) "
-                f"RETURNING id,{fields}",
-                (now, now, *capacity),
+                f"UPDATE mira_review_jobs SET {claim}, updated_at=? "
+                "WHERE id=(SELECT id FROM next_job) "
+                f"RETURNING id,{fields},(SELECT interrupted_attempt FROM next_job)",
+                (now, *capacity, now),
             ).fetchone()
             self._sqlite_conn.commit()
         else:
             with self._pg_cursor() as cur:
                 cur.execute(
-                    "WITH next_job AS (SELECT id FROM mira_review_jobs "
+                    f"WITH next_job AS ({candidate}"
                     "WHERE status='pending' AND next_attempt_at<=%s "
                     f"{scope.replace('?', '%s')}ORDER BY {priority}, next_attempt_at, created_at,id FOR UPDATE SKIP LOCKED LIMIT 1) "
                     f"UPDATE mira_review_jobs j SET {claim}, updated_at=%s "
-                    f"FROM next_job WHERE j.id=next_job.id RETURNING j.id,{fields}",
+                    f"FROM next_job WHERE j.id=next_job.id RETURNING j.id,{fields},next_job.interrupted_attempt",
                     (now, *capacity, now),
                 )
                 row = cur.fetchone()

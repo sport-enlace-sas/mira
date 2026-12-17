@@ -130,6 +130,29 @@ class BatchCheckpoints:
     def turn_should_yield(self) -> bool:
         return bool(self._handoff_key and self._should_yield())
 
+    async def recover_interrupted_attempt(self, attempt: int) -> None:
+        """Recover only the plan of the worker requeued by startup recovery."""
+        if (
+            self.resuming_handoff
+            or not self._continuation
+            or type(attempt) is not int
+            or attempt <= 0
+        ):
+            return
+        if attempt != self._continuation[2] - 1:
+            return
+        # The plan is persisted before dispatch. Its key includes the PR, both
+        # SHAs, policy, job, generation and interrupted segment. Stage keys
+        # additionally include the exact batch hunk contents and ranges.
+        self._segment = attempt
+        plan = self.key("plan", [], continuation=True)
+        if plan not in self.previous:
+            self._segment = self._continuation[2]
+            return
+        self.resuming_handoff = True
+        # A second restart must keep the same lineage, including newly saved work.
+        await self.save_continuation()
+
     async def save_continuation(self) -> bool:
         return bool(
             self._handoff_key and await self.save(self._handoff_key, {"segment": self._segment})

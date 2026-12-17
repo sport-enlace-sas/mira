@@ -578,6 +578,8 @@ async def _consume_review_jobs(
                 _app_db.complete_review_job_cancellation(job.id)
             continue
         trace = ReviewTrace(runtime.audit_writer, job.id, job.attempts, worker) if runtime else None
+        if trace is not None:
+            trace.interrupted_attempt = getattr(job, "interrupted_attempt", 0)
         outcome = "failed"
         try:
             provider = create_provider(

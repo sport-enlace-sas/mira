@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 from mira.ai.audit import ReviewTrace
 from mira.analysis.severity import classify_severity
 from mira.config import MiraConfig, RelatedReviewContract
-from mira.core import promotion, review_evidence
+from mira.core import promotion, review_evidence, review_limits
 from mira.core.batch_checkpoints import V4_REVISION, BatchCheckpoints, checkpoint_prefix
 from mira.core.chunker import chunk_files
 from mira.core.ci_snapshot import checks_url, read_ci
@@ -3029,6 +3029,10 @@ class ReviewEngine:
                     if self._version_delivery_guarded or self._handoff_requested is not None
                     else None,
                 )
+                if v4 and review_limits.verify_fast() and self._resume_checkpoints:
+                    await cache.recover_interrupted_attempt(
+                        getattr(self.trace, "interrupted_attempt", 0)
+                    )
                 self._coverage_checkpoints = cache
             except Exception:
                 logger.debug("Review checkpoints unavailable", exc_info=True)
