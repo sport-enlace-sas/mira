@@ -257,8 +257,11 @@ class Queue:
         # Persist before freeing the slot. A crash here leaves normal recovery in charge.
         self.update(
             run,
-            "runner_cleanup_at=now()+interval '1 minute'",
-            "sandbox=%s AND runner=%s AND sandbox_removed_at IS NOT NULL",
+            # Recovery can discover the exact offline JIT before attach
+            # persisted its ID. Never overwrite a different registration.
+            "runner=%s, runner_cleanup_at=now()+interval '1 minute'",
+            "sandbox=%s AND (runner=%s OR runner IS NULL) AND sandbox_removed_at IS NOT NULL",
+            runner,
             vm,
             runner,
         )

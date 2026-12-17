@@ -481,3 +481,22 @@ async def test_recovered_sandbox_estimate_is_recorded_without_blocking_the_queue
     assert q.budget().actual_cents is None
     assert q.enqueue(request(81)) == "queued"
     assert q.claim() == request(81)
+
+
+def test_verified_orphan_runner_can_be_deferred_during_recovery(db_url):
+    from mira.web_ci.queue import Queue
+
+    q = Queue(db_url)
+    q.setup()
+    run = request(83)
+    q.enqueue(run)
+    assert q.claim() == run
+    q.creating(run)
+    q.attach(run, "vm", None)
+    assert q.takeover() == (run, "recovering", "vm", None)
+    q.destroyed(run, "vm", None, datetime.now(UTC))
+    q.defer_runner(run, "vm", 301)
+    assert q.active() == (run, "recovering", "vm", 301)
+    with pytest.raises(RuntimeError):
+        q.defer_runner(run, "vm", 302)
+    q.release_recovered(run)
