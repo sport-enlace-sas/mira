@@ -110,6 +110,23 @@ class Worker:
     async def valid(self, run: Run) -> bool:
         return await asyncio.to_thread(self.queue.current, run) and await self.current(run)
 
+    async def _wait_for_capacity(self, run: Run) -> bool:
+        # A previous guest can still be disappearing after the GitHub job
+        # finishes. Share the existing startup deadline with registration.
+        # An unfamiliar guest is never adopted or destroyed by this worker.
+        for attempt in range(7):
+            if not await self.valid(run):
+                return False
+            if await self.railway.empty():
+                return True
+            if attempt == 6:
+                break
+            if attempt == 0:
+                log.info("MIRA Web CI waiting for capacity %s", run.label)
+            await asyncio.sleep(10)
+        log.warning("MIRA Web CI environment still occupied %s", run.label)
+        return False
+
     async def _monitor(self, run: Run, vm: str) -> str:
         while True:
             # One retry shared by the two checks in this poll. If the runner
@@ -137,7 +154,7 @@ class Worker:
         final = "failed"
         try:
             async with asyncio.timeout(STARTUP_SECONDS):
-                if not await self.valid(run) or not await self.railway.empty():
+                if not await self._wait_for_capacity(run):
                     return
                 group = await self.runners.group()
                 await self.railway.verify_checkpoint()

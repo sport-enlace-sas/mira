@@ -359,13 +359,43 @@ async def test_cleanup_loop_throttles_errors_and_does_not_block_the_next_claim(m
     assert "test-secret" not in caplog.text
 
 
-async def test_superseded_or_busy_never_starts():
+async def test_briefly_occupied_environment_waits_for_vacancy_before_creation(monkeypatch):
+    w = worker()
+    w.railway.empty.side_effect = [False, False, True]
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    await w.execute(RUN)
+    assert sleep.await_args_list == [call(10), call(10)]
+    assert w.railway.empty.await_count == 3
+    w.railway.create.assert_awaited_once()
+    w.railway.destroy.assert_awaited_once_with("vm-1")
+    w.queue.finish.assert_called_once_with(RUN, "done")
+
+
+async def test_superseded_during_capacity_wait_never_takes_a_vacant_slot(monkeypatch):
+    w = worker()
+    w.current.side_effect = [True, False]
+    w.railway.empty.side_effect = [False, True]
+    sleep = AsyncMock()
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    await w.execute(RUN)
+    sleep.assert_awaited_once_with(10)
+    w.railway.create.assert_not_awaited()
+    w.railway.destroy.assert_not_awaited()
+    w.queue.finish.assert_called_once_with(RUN, "failed")
+
+
+async def test_superseded_or_busy_never_starts(monkeypatch):
     for current, empty in [(False, True), (True, False)]:
         w = worker()
+        sleep = AsyncMock()
+        monkeypatch.setattr(asyncio, "sleep", sleep)
         w.current.return_value = current
         w.railway.empty.return_value = empty
         await w.execute(RUN)
+        assert sleep.await_count == (6 if current else 0)
         w.railway.create.assert_not_awaited()
+        w.railway.destroy.assert_not_awaited()
         w.queue.ready.assert_not_called()
         w.queue.finish.assert_called_once_with(RUN, "failed")
 
