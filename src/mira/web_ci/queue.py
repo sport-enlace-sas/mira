@@ -5,12 +5,20 @@ import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import astuple, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from mira.db.postgres import connect
 
 log = logging.getLogger(__name__)
+# The lease starts at claim, before registration. Keep the shell watchdog and
+# the supervisor ahead of Railway's outer command timeout, with room for cleanup.
+STARTUP_SECONDS = 145
+GITHUB_JOB_MINUTES = 110
+RUNNER_MINUTES = GITHUB_JOB_MINUTES + 3
+COMMAND_SECONDS = (RUNNER_MINUTES + 1) * 60
+_LEASE = timedelta(seconds=STARTUP_SECONDS + COMMAND_SECONDS, minutes=1)
+
 PREFLIGHT_CENTS = 850  # USD 7 prior allocation + 1.50 preinstalled image and replay.
 _LOCK = 627012151
 _COLUMNS = "run_id, attempt, pr, source, base, revision"
@@ -76,6 +84,7 @@ class Queue:
                 ALTER TABLE mira_web_ci
                     ADD COLUMN IF NOT EXISTS sandbox_created_at timestamptz,
                     ADD COLUMN IF NOT EXISTS sandbox_removed_at timestamptz,
+                    ADD COLUMN IF NOT EXISTS runner_cleanup_at timestamptz,
                     ADD COLUMN IF NOT EXISTS estimated_cents integer,
                     ADD COLUMN IF NOT EXISTS web_conclusion text
             """)
@@ -215,9 +224,9 @@ class Queue:
             return bool(
                 db.execute(
                     """SELECT 1 FROM mira_web_ci WHERE active AND state!='recovering' AND NOT superseded
-                   AND started_at > now()-interval '24 minutes'
+                   AND started_at > now() - %s
                    AND (run_id,attempt)=(%s,%s)""",
-                    run.key,
+                    (_LEASE, *run.key),
                 ).fetchone()
             )
 
@@ -243,6 +252,42 @@ class Queue:
             estimate,
             vm,
         )
+
+    def defer_runner(self, run: Run, vm: str, runner: int) -> None:
+        # Persist before freeing the slot. A crash here leaves normal recovery in charge.
+        self.update(
+            run,
+            # Recovery can discover the exact offline JIT before attach
+            # persisted its ID. Never overwrite a different registration.
+            "runner=%s, runner_cleanup_at=now()+interval '1 minute'",
+            "sandbox=%s AND (runner=%s OR runner IS NULL) AND sandbox_removed_at IS NOT NULL",
+            runner,
+            vm,
+            runner,
+        )
+
+    def next_runner_cleanup(self) -> tuple[Run, str, int] | None:
+        # Schedule the next check before network I/O so a failed request, crash
+        # or leadership change cannot hot-loop on one offline registration.
+        with connect(self.url) as db:
+            row = db.execute(f"""
+                UPDATE mira_web_ci SET runner_cleanup_at=now()+interval '1 minute'
+                WHERE (run_id,attempt)=(
+                    SELECT run_id,attempt FROM mira_web_ci
+                    WHERE NOT active AND state IN ('failed','done') AND runner_cleanup_at <= now()
+                    AND sandbox IS NOT NULL AND runner IS NOT NULL AND sandbox_removed_at IS NOT NULL
+                    ORDER BY runner_cleanup_at LIMIT 1 FOR UPDATE SKIP LOCKED
+                ) RETURNING {_COLUMNS},sandbox,runner
+            """).fetchone()
+            return (Run(*row[:6]), row[6], row[7]) if row else None
+
+    def runner_removed(self, run: Run, vm: str, runner: int) -> None:
+        with connect(self.url) as db:
+            db.execute(
+                """UPDATE mira_web_ci SET runner_cleanup_at=NULL
+                   WHERE NOT active AND (run_id,attempt,sandbox,runner)=(%s,%s,%s,%s)""",
+                (*run.key, vm, runner),
+            )
 
     def report(self, run: Run, conclusion: str | None) -> None:
         # Runner shutdown and the test result are independent, including

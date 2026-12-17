@@ -114,3 +114,38 @@ async def test_api_rejects_unauthenticated_dispatch_and_returns_queue_state(monk
         )
         assert resp.json() == {"state": "queued"}
         queue.enqueue.assert_called_once_with(run)
+
+
+async def test_queued_reservation_is_not_superseded_or_dispatched(monkeypatch):
+    import httpx
+    from fastapi import FastAPI
+
+    from mira.web_ci import admission as api
+    from mira.web_ci.queue import Run
+    from mira.web_ci.service import Current
+
+    run = Run(9, 2, 1489, "a" * 40, "b" * 40, "c" * 40)
+    monkeypatch.setattr(api, "verify", lambda *_: run)
+    monkeypatch.setattr("asyncio.sleep", AsyncMock())
+    current = Current(Mock(), Mock(), Mock())
+    current.installation_token = AsyncMock(return_value="app")
+    current._rejection = AsyncMock(
+        side_effect=["reservation_pending"] * 2 + ["workflow_attempt", None]
+    )
+    app = FastAPI()
+    queue = Mock()
+    queue.enqueue.return_value = "starting"
+    api.mount(app, queue, current.admission)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://local"
+    ) as client:
+        for state in ["queued", "superseded", "starting"]:
+            response = await client.post(
+                "/github/ci/web",
+                headers={"Authorization": "Bearer test"},
+                json={"source": run.source, "base": run.base},
+            )
+            assert response.json() == {"state": state}
+            if state != "starting":
+                queue.enqueue.assert_not_called()
+    queue.enqueue.assert_called_once_with(run)

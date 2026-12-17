@@ -118,6 +118,30 @@ def test_lost_lease_never_reallocates_an_unknown_machine(db_url):
     assert restarted.active() == (run, "starting", "vm-id", None)
 
 
+def test_lease_covers_setup_runner_and_shutdown_without_reassigning_the_vm(db_url):
+    from mira.db.postgres import connect
+    from mira.web_ci.queue import Queue
+
+    q = Queue(db_url)
+    q.setup()
+    run = request(31)
+    q.enqueue(run)
+    assert q.claim() == run
+    q.creating(run)
+    q.attach(run, "vm-long-job", None)
+    q.attach(run, "vm-long-job", 77)
+    assert q.ready(run)
+    with connect(db_url) as db:
+        # Even after full startup and the outer command timeout, cleanup has time.
+        db.execute("UPDATE mira_web_ci SET started_at=now()-interval '116 minutes 25 seconds'")
+        assert q.current(run)
+        db.execute("UPDATE mira_web_ci SET started_at=now()-interval '118 minutes'")
+        assert not q.current(run)
+    assert q.enqueue(request(32, pr=2)) == "queued"
+    assert q.claim() is None
+    assert q.active() == (run, "ready", "vm-long-job", 77)
+
+
 def test_recovery_fences_the_previous_worker_before_vm_creation(db_url):
     from mira.web_ci.queue import Queue
 
@@ -139,6 +163,53 @@ def test_recovery_fences_the_previous_worker_before_vm_creation(db_url):
     with pytest.raises(RuntimeError):
         old.release_recovered(run)
     assert new.claim() is None
+
+
+def test_deferred_jit_survives_restart_without_holding_or_reusing_capacity(db_url):
+    from mira.web_ci.queue import Queue
+
+    q = Queue(db_url)
+    q.setup()
+    run = request(71)
+    q.enqueue(run)
+    assert q.claim() == run
+    q.creating(run)
+    q.attach(run, "vm", None)
+    q.attach(run, "vm", 301)
+    assert q.ready(run)
+    with pytest.raises(RuntimeError):
+        q.defer_runner(run, "vm", 301)
+    q.destroyed(run, "vm", None, datetime.now(UTC))
+    with pytest.raises(RuntimeError):
+        q.defer_runner(run, "other", 301)
+    with pytest.raises(RuntimeError):
+        q.defer_runner(run, "vm", 999)
+    q.defer_runner(run, "vm", 301)
+    assert q.next_runner_cleanup() is None
+    q.finish(run, "failed")
+    restarted = Queue(db_url)
+    restarted.setup()
+    assert restarted.next_runner_cleanup() is None
+    next_run = request(72)
+    assert restarted.enqueue(next_run) == "queued"
+    assert restarted.claim() == next_run
+
+    def make_due():
+        with restarted.transaction() as db:
+            db.execute(
+                "UPDATE mira_web_ci SET runner_cleanup_at=now() WHERE runner_cleanup_at IS NOT NULL"
+            )
+
+    make_due()
+    assert restarted.next_runner_cleanup() == (run, "vm", 301)
+    assert restarted.next_runner_cleanup() is None
+    restarted.runner_removed(run, "vm", 999)
+    make_due()
+    assert restarted.next_runner_cleanup() == (run, "vm", 301)
+    restarted.runner_removed(run, "vm", 301)
+    make_due()
+    assert restarted.next_runner_cleanup() is None
+    assert restarted.current(next_run)
 
 
 def test_upgrade_keeps_legacy_unknown_costs_and_only_settles_verified_attempt(db_url):
@@ -410,3 +481,22 @@ async def test_recovered_sandbox_estimate_is_recorded_without_blocking_the_queue
     assert q.budget().actual_cents is None
     assert q.enqueue(request(81)) == "queued"
     assert q.claim() == request(81)
+
+
+def test_verified_orphan_runner_can_be_deferred_during_recovery(db_url):
+    from mira.web_ci.queue import Queue
+
+    q = Queue(db_url)
+    q.setup()
+    run = request(83)
+    q.enqueue(run)
+    assert q.claim() == run
+    q.creating(run)
+    q.attach(run, "vm", None)
+    assert q.takeover() == (run, "recovering", "vm", None)
+    q.destroyed(run, "vm", None, datetime.now(UTC))
+    q.defer_runner(run, "vm", 301)
+    assert q.active() == (run, "recovering", "vm", 301)
+    with pytest.raises(RuntimeError):
+        q.defer_runner(run, "vm", 302)
+    q.release_recovered(run)

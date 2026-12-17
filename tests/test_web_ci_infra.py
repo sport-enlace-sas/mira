@@ -158,7 +158,10 @@ async def test_gateway_runs_one_unprivileged_runner_without_admin_tokens():
         assert "Project-Access-Token" not in request.headers
         payload = json.loads(request.content)
         assert "project-secret" not in str(payload)
-        assert payload["timeoutSec"] <= 1380 and payload["wait"] is False
+        # The GitHub job allows 110 minutes. The runner gets three extra minutes
+        # and the outer Railway command can outlive its watchdog by one minute.
+        assert "timeout -k 10s 113m runuser" in payload["command"]
+        assert payload["timeoutSec"] == 114 * 60 and payload["wait"] is False
         assert "runuser" in payload["command"]
         assert "if test -S /var/run/docker.sock" in payload["command"]
         assert "command -v git" in payload["command"]
@@ -275,7 +278,7 @@ async def test_checkpoint_requires_a_unique_pinned_environment_image(monkeypatch
             await Railway(client, "project").verify_checkpoint()
 
 
-async def test_restored_guest_is_checked_without_registration_secrets():
+async def test_restored_guest_is_checked_without_registration_secrets(caplog):
     from unittest.mock import AsyncMock
 
     from mira.web_ci.railway import Railway
@@ -287,7 +290,8 @@ async def test_restored_guest_is_checked_without_registration_secrets():
         await r.verify_guest("vm")
         assert check.call_args.args == ("vm", "POST", "/http/exec")
         data = check.call_args.kwargs["json"]
-        assert data["wait"] is True and data["timeoutSec"] <= 30
+        assert data["wait"] is True and 20 <= data["timeoutSec"] <= 30
+        assert data["timeoutSec"] + 10 < check.call_args.kwargs["timeout"] <= 45
         assert not data.get("env")
         cmd = data["command"]
         for term in (
@@ -304,9 +308,14 @@ async def test_restored_guest_is_checked_without_registration_secrets():
         assert "JIT_CONFIG" not in cmd and "sealed-token" not in cmd
         subprocess.run(["bash", "-n"], input=cmd, text=True, check=True)
         for bad in ({}, {"exitCode": 1}, {"exitCode": 0, "timedOut": True}, {"running": True}):
-            check.return_value = bad
+            check.return_value = {**bad, "stderr": "private-output"}
             with pytest.raises(RuntimeError):
                 await r.verify_guest("vm")
+        assert "preflight timeout" in caplog.text
+        assert "preflight incomplete" in caplog.text
+        assert "preflight rejected" in caplog.text
+        assert "private-output" not in caplog.text and "sealed-token" not in caplog.text
+        assert check.await_count == 5
 
 
 def test_checkpoint_recipe_and_cache_handoff(tmp_path):
@@ -359,3 +368,50 @@ def test_checkpoint_recipe_and_cache_handoff(tmp_path):
     assert (temp / "mira-web-pnpm/data/pnpm/store/pkg").read_text() == "pinned"
     assert not seed.exists()
     assert subprocess.run(["bash", str(hook)], env=env).returncode
+
+
+async def test_quality_checkpoint_requires_the_exact_seed_and_isolated_user_namespace(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from mira.web_ci.railway import Railway
+
+    name = "mira-quality-v3-20261217"
+    stamp = "2026-12-17T17:00:00Z"
+    seed = {"key": name, "id": name, "environmentId": "prod", "createdAt": stamp}
+    monkeypatch.setenv("MIRA_WEB_CHECKPOINT_REVISION", f"{name}@{stamp}")
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT_ID", "prod")
+    async with httpx.AsyncClient() as client:
+        rail = Railway(client, "test")
+        rail.graphql = AsyncMock(return_value={"sandboxCheckpoints": [seed]})
+        await rail.verify_checkpoint()
+        rail.graphql.return_value = {"sandboxCreate": {"id": "vm"}}
+        assert await rail.create() == "vm"
+        assert rail.graphql.call_args.kwargs["input"]["template"] == {"name": name}
+        rail.shell = AsyncMock(return_value={"exitCode": 0})
+        await rail.verify_guest("vm")
+        check = rail.shell.call_args.kwargs["json"]["command"]
+        assert "/opt/mira-quality/" in check and "JIT_CONFIG" not in check
+        rail.shell.return_value = {"running": True}
+        await rail.launch("vm", "example-jit")
+        script = rail.shell.call_args.kwargs["json"]["command"]
+        assert "example-jit" not in script
+        assert "rootlesskit" in script and "env -i" in script
+        assert "setpriv --no-new-privs" in script and "usermod" not in script
+        assert script.index("rootlesskit") < script.index("./run.sh")
+        assert "trap " in script and 'kill "$keeper"' in script
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+        rail.graphql.return_value = {"sandboxCheckpoints": [{**seed, "createdAt": stamp + "1"}]}
+        with pytest.raises(RuntimeError):
+            await rail.verify_checkpoint()
+
+
+def test_offline_container_seed_uses_only_digest_pinned_images():
+    import re
+
+    recipe = (Path(__file__).resolve().parents[1] / "deploy/prepare-quality-images.sh").read_text()
+    subprocess.run(["bash", "-n"], input=recipe, text=True, check=True)
+    assert len(set(re.findall(r"@sha256:[0-9a-f]{64}", recipe))) == 5
+    assert "dockerd --rootless" in recipe
+    assert "docker.sock:/var/run" not in recipe
+    assert "JIT_CONFIG" not in recipe
+    assert "common.tar" in recipe and "postgres.tar" in recipe

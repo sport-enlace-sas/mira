@@ -74,7 +74,7 @@ def matches(run: Run, pr: dict[str, Any]) -> bool:
     )
 
 
-def mount(app: FastAPI, queue: Queue, current: Callable[[Run], Awaitable[bool]]) -> None:
+def mount(app: FastAPI, queue: Queue, current: Callable[[Run], Awaitable[bool | None]]) -> None:
     @app.post("/github/ci/web")
     async def reserve(request: Request, body: Revision) -> dict[str, str]:
         header = request.headers.get("Authorization", "")
@@ -84,6 +84,11 @@ def mount(app: FastAPI, queue: Queue, current: Callable[[Run], Awaitable[bool]])
             run = await asyncio.to_thread(verify, header[7:], body.source, body.base)
         except (jwt.PyJWTError, ValueError, TypeError):
             raise HTTPException(401) from None
-        if not await current(run):
+        state = await current(run)
+        if state is None:
+            # The protected caller polls queued. No database slot or runner
+            # is allocated while GitHub still reports a pending reservation.
+            return {"state": "queued"}
+        if not state:
             return {"state": "superseded"}
         return {"state": await asyncio.to_thread(queue.enqueue, run)}

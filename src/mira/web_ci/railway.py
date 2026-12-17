@@ -1,6 +1,7 @@
 """Railway Sandbox lifecycle. Project token only, no inherited service variables."""
 
 import asyncio
+import logging
 import os
 import time
 from datetime import datetime
@@ -9,11 +10,41 @@ from urllib.parse import urlparse
 
 import httpx
 
+from mira.web_ci.queue import COMMAND_SECONDS, RUNNER_MINUTES
+
 # https://docs.railway.com/sandboxes#checkpoints and /sandboxes/http-api
-# A 30 minute guest at full capacity costs under USD 1.01 in compute. The runner
-# stops at 1 GB of observed egress. MIRA logs estimates for manual monitoring.
+# MIRA logs estimates for manual monitoring.
+log = logging.getLogger(__name__)
 BACKBOARD = "https://backboard.railway.com"
 CHECKPOINT = "mira-web-v2-9c1297bcf6be"
+QUALITY_CHECKPOINT = "mira-quality-v3-20261217"
+QUALITY_SEED = r"""
+test "$(cat /opt/mira-quality/image)" = "__QUALITY_CHECKPOINT__"
+test -s /opt/mira-quality/common.tar
+test -s /opt/mira-quality/postgres.tar
+test -d /opt/mira-quality/pulumi/node_modules
+test -d /opt/mira-quality/browsers
+test ! -e /home/miraweb/.quality-ns
+command -v rootlesskit >/dev/null
+command -v dockerd >/dev/null
+""".replace("__QUALITY_CHECKPOINT__", QUALITY_CHECKPOINT)
+
+# Create only the subordinate UID mapping. No runner credentials are passed
+# to the keeper. Each job enters its own network, filesystem and PID namespaces.
+QUALITY_NS = r"""
+runuser -u miraweb -- env -i HOME=/home/miraweb PATH=/usr/local/bin:/usr/bin:/bin \
+  rootlesskit --state-dir=/home/miraweb/.quality-ns --net=host \
+  sh -c 'echo $$ > /home/miraweb/.quality-ns/holder; exec sleep __LIFETIME__' &
+keeper=$!
+trap 'kill "$keeper" 2>/dev/null || true' EXIT
+for i in $(seq 1 50); do
+  test -s .quality-ns/holder && test -S .quality-ns/api.sock && break
+  sleep .1
+done
+test -S .quality-ns/api.sock
+test -e "/proc/$(cat .quality-ns/holder)/ns/user"
+""".replace("__LIFETIME__", str(COMMAND_SECONDS + 10))
+
 # Check the clean guest before asking GitHub for credentials. Repeat those
 # preconditions at launch. A checkpoint never contains a registered runner.
 VERIFY_SEED = r"""
@@ -57,7 +88,7 @@ tools=_work/_tool/node/24.24.0
 runuser -u miraweb -- mkdir -p "$tools"
 mv /opt/mira-web/node "$tools/x64"
 touch "$tools/x64.complete"
-timeout -k 10s 22m runuser -u miraweb -- setpriv --no-new-privs env -i \
+timeout -k 10s __RUNNER_MINUTES__m runuser -u miraweb -- setpriv --no-new-privs env -i \
   HOME=/home/miraweb USER=miraweb PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 \
   ACTIONS_RUNNER_HOOK_JOB_STARTED=/opt/mira-web/restore.sh ./run.sh --jitconfig "$JIT_CONFIG" &
 pid=$!
@@ -71,7 +102,7 @@ while kill -0 "$pid" 2>/dev/null; do
 done
 wait "$pid"
 """
-)
+).replace("__RUNNER_MINUTES__", str(RUNNER_MINUTES))
 
 
 class Railway:
@@ -80,6 +111,8 @@ class Railway:
         self.headers = {"Project-Access-Token": project_token}
         self.environment = os.getenv("RAILWAY_ENVIRONMENT_ID")
         self.revision = os.getenv("MIRA_WEB_CHECKPOINT_REVISION", "")
+        self.quality = self.revision.startswith(QUALITY_CHECKPOINT + "@")
+        self.checkpoint = QUALITY_CHECKPOINT if self.quality else CHECKPOINT
         self.session: tuple[str, str, str, float] | None = None
 
     async def graphql(self, query: str, **variables: Any) -> dict[str, Any]:
@@ -130,7 +163,7 @@ class Railway:
             }""",
             env=self.environment,
         )
-        images = [c for c in response["sandboxCheckpoints"] if c["key"] == CHECKPOINT]
+        images = [c for c in response["sandboxCheckpoints"] if c["key"] == self.checkpoint]
         if (
             len(images) != 1
             or f"{images[0]['id']}@{images[0]['createdAt']}" != self.revision
@@ -139,13 +172,29 @@ class Railway:
             raise RuntimeError("Missing or replaced Web checkpoint")
 
     async def verify_guest(self, vm: str) -> None:
+        # The first read of the restored runner archive can take longer than
+        # eight seconds. Allow the sandbox its ten-second termination window
+        # before the HTTP deadline, still within the original startup budget.
         result = await self.shell(
             vm,
             "POST",
             "/http/exec",
-            json={"command": VERIFY_SEED, "timeoutSec": 8, "wait": True},
+            timeout=36,
+            json={
+                "command": VERIFY_SEED + (QUALITY_SEED if self.quality else ""),
+                "timeoutSec": 24,
+                "wait": True,
+            },
         )
         if result.get("exitCode") != 0 or result.get("timedOut") or result.get("running"):
+            cause = (
+                "timeout"
+                if result.get("timedOut")
+                else "incomplete"
+                if result.get("running")
+                else "rejected"
+            )
+            log.warning("MIRA Web CI preflight %s", cause)
             raise RuntimeError("Web checkpoint preflight failed")
 
     async def create(self) -> str:
@@ -156,7 +205,7 @@ class Railway:
         """,
             input={
                 "environmentId": self.environment,
-                "template": {"name": CHECKPOINT},
+                "template": {"name": self.checkpoint},
                 "idleTimeoutMinutes": 2,
                 "networkIsolation": "ISOLATED",
                 "resources": {"cpu": 24, "memoryGB": 24},
@@ -232,10 +281,14 @@ class Railway:
             "POST",
             "/http/exec",
             json={
-                "command": BOOTSTRAP,
+                "command": (
+                    BOOTSTRAP.replace(VERIFY_SEED, VERIFY_SEED + QUALITY_SEED + QUALITY_NS, 1)
+                    if self.quality
+                    else BOOTSTRAP
+                ),
                 "env": {"JIT_CONFIG": config},
                 "sessionName": "runner",
-                "timeoutSec": 1380,
+                "timeoutSec": COMMAND_SECONDS,
                 "wait": False,
             },
         )
