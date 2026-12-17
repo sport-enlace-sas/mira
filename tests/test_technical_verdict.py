@@ -859,4 +859,6 @@ async def test_ci_snapshot_has_no_authority_over_a_missing_or_stale_gate():
     next_job = _check("Quality / web", None)
     next_job["details_url"] = next_job["details_url"].replace("/job/33", "/job/38")
     assert classify_ci(PR, [gate, next_job]).state == "pending"
+    cancelled = next_job | {"status": "completed", "conclusion": "cancelled"}
+    assert classify_ci(PR, [gate | {"conclusion": "failure"}, cancelled]).state == "incomplete"
     assert classify_ci(PR, [gate, _check("Quality / web", "cancelled")]).state == "incomplete"

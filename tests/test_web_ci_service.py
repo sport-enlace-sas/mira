@@ -91,6 +91,9 @@ async def test_web_result_is_bound_to_completed_attempt_and_runner():
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         current = Current(client, db, auth)
         assert await current.conclusion(run, 7) == "success"
+        job["steps"] = [{"name": "Transfer Web tests to GitHub", "conclusion": "success"}]
+        assert await current.conclusion(run, 7) == "fallback"
+        job.pop("steps")
         job["conclusion"] = "failure"
         assert await current.conclusion(run, 7) == "failure"
         for change in (
@@ -179,6 +182,18 @@ async def test_official_plan_and_policy_for_the_attempt_are_required(workflow_st
             assert not await current(run)
         jobs[2].update(name="railway-web / MIRA / Reserve Railway", conclusion="success")
         assert await current(run)
+        jobs.append(
+            {
+                "name": "railway-web / MIRA / Web tests",
+                "status": "completed",
+                "conclusion": "skipped",
+                "run_id": run.run_id,
+                "run_attempt": run.attempt,
+                "head_sha": run.source,
+            }
+        )
+        assert not await current(run)
+        jobs.pop()
         jobs.append(dict(jobs[2]))
         assert not await current(run)
         jobs.pop()

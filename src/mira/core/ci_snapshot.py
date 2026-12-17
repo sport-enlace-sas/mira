@@ -90,12 +90,14 @@ def classify_ci(pr: PRInfo, rows: list[dict]) -> CIStatus:
         for r in jobs
     ):
         state = "failed"
-    elif not gate or any(r[3] is None for r in jobs):
+    elif any(r[3] is None for r in jobs):
         state = "pending"
     elif any(
         r[3] == "cancelled" or (r[2].startswith("Quality / ") and r[3] == "skipped") for r in jobs
     ):
         state = "incomplete"
+    elif not gate:
+        state = "pending"
     elif gate[3] == "success":
         state = "passed"
     elif gate[3] in {"failure", "timed_out", "action_required", "startup_failure"}:

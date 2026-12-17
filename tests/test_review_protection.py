@@ -61,6 +61,14 @@ async def test_priority_changed_during_credential_wait_releases_and_requeues(
     assert store.rows("SELECT lane,tokens FROM mira_review_spend") == [("history", 3)]
     assert turns.owner is None and runtime.worker_connection_free(cid)
 
+    # A force-push can make a historical claim the current SHA again.
+    archived.clear()
+    past.shared.update(background=True, job_id="13")
+    await past.complete([{"role": "user", "content": "current again"}])
+    (restored,) = store.runs("13")
+    assert restored["steps"][0]["priority"] == "technical"
+    assert restored.get("budget_lane") != "history"
+
 
 async def test_current_first_keeps_spare_slot_for_live_work_and_wakes_all_history(monkeypatch):
     import pytest

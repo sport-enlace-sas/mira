@@ -22,6 +22,12 @@ if TYPE_CHECKING:
     from mira.dashboard.db import AppDatabase
     from mira.platforms.github.auth import GitHubAppAuth
 
+_WEB_JOBS = {
+    "MIRA / Web tests",
+    "railway-web / MIRA / Web tests",
+    "railway-shadow / MIRA / Web tests",
+}
+
 
 @dataclass
 class Current:
@@ -47,14 +53,9 @@ class Current:
         token = await self.installation_token()
         headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}
         matches = [
-            job.get("conclusion")
+            job
             for job in await self.jobs(run, headers)
-            if job.get("name")
-            in {
-                "MIRA / Web tests",
-                "railway-web / MIRA / Web tests",
-                "railway-shadow / MIRA / Web tests",
-            }
+            if job.get("name") in _WEB_JOBS
             and job.get("run_id") == run.run_id
             and job.get("run_attempt") == run.attempt
             and job.get("head_sha") == run.source
@@ -62,7 +63,16 @@ class Current:
             and job.get("runner_id") == runner
             and run.label in (job.get("labels") or [])
         ]
-        return matches[0] if len(matches) == 1 else None
+        if len(matches) != 1:
+            return None
+        job = matches[0]
+        if job.get("conclusion") == "success" and any(
+            step.get("name") == "Transfer Web tests to GitHub"
+            and step.get("conclusion") == "success"
+            for step in job.get("steps") or []
+        ):
+            return "fallback"
+        return job.get("conclusion")
 
     async def __call__(self, run: Run) -> bool:
         token = await self.installation_token()
@@ -100,6 +110,18 @@ class Current:
             }
         ]
         if reservations not in ([("in_progress", None)], [("completed", "success")]):
+            return False
+        # The reserve response can be lost after admission. Hosted recovery
+        # skips the JIT job even when the reservation step succeeded.
+        if any(
+            job.get("name") in _WEB_JOBS
+            and job.get("run_id") == run.run_id
+            and job.get("run_attempt") == run.attempt
+            and job.get("head_sha") == run.source
+            and job.get("status") == "completed"
+            and job.get("conclusion") in {"skipped", "cancelled"}
+            for job in jobs
+        ):
             return False
         response = await self.client.get(f"{url}/pulls/{run.pr}", headers=headers)
         return matches(run, response.raise_for_status().json())

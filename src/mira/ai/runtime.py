@@ -754,8 +754,16 @@ class FlowProvider:
                                 )
                                 historical = self.shared.get("is_historical")
                                 archived = await _revalidate_turn(historical)
+                                # A saved finding may outlive multiple pushes. Its
+                                # claim-time priority is only a fallback without a
+                                # live lookup. Reports still have their own priority.
+                                live_finding = historical is not None and self.shared.get(
+                                    "finding_verification"
+                                )
                                 background = bool(
-                                    self.shared.get("background") or archived or deferred
+                                    archived
+                                    or deferred
+                                    or (self.shared.get("background") and not live_finding)
                                 )
                                 rank = 2 if self.scenario == "learning" else int(deferred)
                                 step["turn_rank"] = rank
