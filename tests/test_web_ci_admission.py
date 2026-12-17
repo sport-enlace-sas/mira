@@ -97,7 +97,7 @@ async def test_api_rejects_unauthenticated_dispatch_and_returns_queue_state(monk
     app = FastAPI()
     app.add_middleware(AuthMiddleware, db=Mock())
     queue = Mock()
-    queue.enqueue.return_value = "budget_exhausted"
+    queue.enqueue.return_value = "queued"
     api.mount(app, queue, AsyncMock(return_value=True))
     data = {"source": "a" * 40, "base": "b" * 40}
     async with httpx.AsyncClient(
@@ -112,5 +112,5 @@ async def test_api_rejects_unauthenticated_dispatch_and_returns_queue_state(monk
         resp = await client.post(
             "/github/ci/web", headers={"Authorization": "Bearer test"}, json=data
         )
-        assert resp.json() == {"state": "budget_exhausted"}
+        assert resp.json() == {"state": "queued"}
         queue.enqueue.assert_called_once_with(run)

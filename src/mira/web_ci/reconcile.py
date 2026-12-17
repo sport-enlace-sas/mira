@@ -10,7 +10,7 @@ from decimal import ROUND_CEILING, Decimal, InvalidOperation
 
 import httpx
 
-from mira.web_ci.queue import CAP_CENTS, PREFLIGHT_CENTS, Budget, Queue
+from mira.web_ci.queue import PREFLIGHT_CENTS, Budget, Queue
 from mira.web_ci.railway import Railway
 
 
@@ -25,7 +25,7 @@ class Receipt:
 
 
 def reconcile(queue: Queue, receipt: Receipt, *, apply: bool = False) -> Budget:
-    """Only an authorized operator with per-VM billing evidence can replace a hold."""
+    """Only an authorized operator with per-VM billing evidence can record a charge."""
     if not receipt.actual_usd.is_finite() or receipt.actual_usd <= 0:
         raise ValueError("Expected a positive gross USD amount")
     for value in (receipt.sandbox, receipt.evidence, receipt.operator):
@@ -33,12 +33,13 @@ def reconcile(queue: Queue, receipt: Receipt, *, apply: bool = False) -> Budget:
             raise ValueError("Expected sandbox, unique billing line reference and operator")
     with queue.transaction() as db:
         # Use the same transaction lock as admission. Never change the original
-        # reservation, credit a live/uncertain create or reuse a billing line.
+        # reservation, settle a live/uncertain create or reuse a billing line.
         row = db.execute(
             """
             SELECT 1 FROM mira_web_ci q
             WHERE (q.run_id,q.attempt,q.sandbox)=(%s,%s,%s)
-            AND q.state IN ('done','failed') AND NOT q.active AND q.reserved_cents > 0
+            AND q.state IN ('done','failed') AND NOT q.active
+            AND (q.started_at IS NOT NULL OR q.reserved_cents > 0)
             AND NOT EXISTS (
                 SELECT FROM mira_web_ci_costs c WHERE (c.run_id,c.attempt)=(q.run_id,q.attempt)
                 OR c.sandbox=q.sandbox OR c.evidence=%s
@@ -98,9 +99,10 @@ async def main(argv: list[str] | None = None) -> None:
         "attempt": receipt.attempt,
         "sandbox": receipt.sandbox,
         "receipt_cents": int((gross * 100).to_integral_value(rounding=ROUND_CEILING)),
-        "cap_cents": CAP_CENTS,
+        # Keep both keys for readers of the earlier capped pilot output.
+        "cap_cents": None,
         "preflight_cents": PREFLIGHT_CENTS,
-        "remaining_cents": budget.remaining_cents,
+        "remaining_cents": None,
         **asdict(budget),
     }
     sys.stdout.write(json.dumps(result) + "\n")

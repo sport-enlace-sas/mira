@@ -1,4 +1,4 @@
-"""Exercise the pilot reservation cap against a disposable PostgreSQL schema."""
+"""Exercise Web CI admission and cost reporting against a disposable PostgreSQL schema."""
 
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -34,15 +34,7 @@ def request(n, *, pr=1, attempt=1):
     return Run(n, attempt, pr, "a" * 40, "b" * 40, f"{n:040x}")
 
 
-@pytest.fixture
-def two_slots(monkeypatch):
-    # Exercise fencing with a second attempt, independent of the live pilot balance.
-    from mira.web_ci import queue
-
-    monkeypatch.setattr(queue, "CAP_CENTS", queue.PREFLIGHT_CENTS + 2 * queue.RESERVE_CENTS)
-
-
-def test_duplicate_delivery_claims_one_slot(db_url, two_slots):
+def test_duplicate_delivery_claims_one_slot(db_url):
     from mira.web_ci.queue import Queue
 
     q = Queue(db_url)
@@ -58,45 +50,35 @@ def test_duplicate_delivery_claims_one_slot(db_url, two_slots):
     assert Queue(db_url).claim() is None
 
 
-def test_cap_persists_across_restart_and_failed_attempts(db_url):
-    from mira.web_ci.queue import CAP_CENTS, PREFLIGHT_CENTS, RESERVE_CENTS, Queue
-
-    assert PREFLIGHT_CENTS == 850
-    assert RESERVE_CENTS == 150
-    assert CAP_CENTS == 2000
-    assert divmod(CAP_CENTS - PREFLIGHT_CENTS, RESERVE_CENTS) == (7, 100)
+def test_queue_is_singleton_across_restarts_without_a_spending_limit(db_url):
+    from mira.web_ci.queue import Queue
 
     q = Queue(db_url)
     q.setup()
-    # Charge a failed run before restart. Neither redelivery nor restart refunds it.
-    run = request(1)
-    assert q.enqueue(run) == "queued"
-    assert q.claim() == run
-    q.finish(run, "failed")
+    for attempt in range(1, 10):
+        run = request(1, attempt=attempt)
+        assert q.enqueue(run) == "queued"
+        assert q.claim() == run
+        q.finish(run, "failed" if attempt == 1 else "done")
+
     q = Queue(db_url)
     q.setup()
-    assert q.enqueue(run) == "failed"
-    for n in range(2, 7):
-        retry = request(1, attempt=n)
-        assert q.enqueue(retry) == "queued"
-        assert q.claim() == retry
-        q.finish(retry, "done")
+    assert q.enqueue(request(1)) == "failed"
+    assert q.enqueue(run) == "done"
+    assert (q.budget().done, q.budget().failed) == (8, 1)
+    assert q.budget().reserved_cents == q.budget().held_cents == 0
 
-    # Two PRs arrive before the last slot is claimed. Only one can start.
-    last = request(2, pr=2)
-    extra = request(3, pr=3)
-    assert q.enqueue(last) == q.enqueue(extra) == "queued"
+    first, second = request(2, pr=2), request(3, pr=3)
+    assert q.enqueue(first) == q.enqueue(second) == "queued"
     with ThreadPoolExecutor(2) as pool:
         claims = list(pool.map(lambda _: Queue(db_url).claim(), range(2)))
-    assert claims.count(last) == claims.count(None) == 1
-    q.finish(last, "done")
+    assert claims.count(first) == claims.count(None) == 1
+    q.finish(first, "done")
+    assert q.claim() == second
     assert q.claim() is None
-    assert q.enqueue(extra) == "budget_exhausted"
-    assert Queue(db_url).enqueue(request(4, pr=4)) == "budget_exhausted"
-    assert q.enqueue(run) == "failed"
 
 
-def test_superseded_revision_cannot_publish_success(db_url, two_slots):
+def test_superseded_revision_cannot_publish_success(db_url):
     from dataclasses import replace
 
     from mira.web_ci.queue import Queue
@@ -120,7 +102,7 @@ def test_superseded_revision_cannot_publish_success(db_url, two_slots):
     assert q.claim() == new
 
 
-def test_lost_lease_never_reallocates_an_unknown_machine(db_url, two_slots):
+def test_lost_lease_never_reallocates_an_unknown_machine(db_url):
     from mira.web_ci.queue import Queue
 
     q = Queue(db_url)
@@ -136,7 +118,7 @@ def test_lost_lease_never_reallocates_an_unknown_machine(db_url, two_slots):
     assert restarted.active() == (run, "starting", "vm-id", None)
 
 
-def test_recovery_fences_the_previous_worker_before_vm_creation(db_url, two_slots):
+def test_recovery_fences_the_previous_worker_before_vm_creation(db_url):
     from mira.web_ci.queue import Queue
 
     old = Queue(db_url)
@@ -186,23 +168,28 @@ def test_upgrade_keeps_legacy_unknown_costs_and_only_settles_verified_attempt(db
     q = Queue(db_url)
     q.setup()
     retry = request(7, pr=7, attempt=2)
-    assert q.enqueue(retry) == "budget_exhausted"
+    # The seven old reservations exhausted the original pilot. Both decisions
+    # must allow this new attempt before any historical cost is reconciled.
+    assert q.enqueue(retry) == "queued"
+    assert q.claim() == retry
     before = q.budget()
     assert (before.reserved_cents, before.held_cents, before.actual_cents) == (1050, 1050, None)
-    assert (before.done, before.failed, before.remaining_cents) == (6, 1, 100)
+    assert (before.done, before.failed) == (6, 1)
 
     receipt = Receipt(1, 1, "vm-1", Decimal("0.9941"), "invoice-32-line-5", "operator")
-    assert reconcile(q, receipt).remaining_cents == 100  # Dry run by default.
+    assert reconcile(q, receipt) == before  # Dry run by default.
     assert q.budget() == before
-    assert reconcile(q, receipt, apply=True).remaining_cents == 150
+    assert reconcile(q, receipt, apply=True).actual_cents == 100
     q = Queue(db_url)
     q.setup()
     after = q.budget()
     assert (after.reserved_cents, after.held_cents, after.actual_cents) == (1050, 900, 100)
-    assert q.enqueue(retry) == "queued"
-    assert q.claim() == retry
-    assert q.budget().remaining_cents == 0
-    assert q.enqueue(request(8)) == "budget_exhausted"
+    assert q.enqueue(retry) == "starting"
+    next_pr = request(8, pr=8)
+    assert q.enqueue(next_pr) == "queued"
+    assert q.claim() is None
+    q.finish(retry, "done")
+    assert q.claim() == next_pr
     with connect(db_url) as db:
         assert db.execute("""
             SELECT run_id,attempt,sandbox,actual_usd,evidence,operator,recorded_at IS NOT NULL
@@ -212,7 +199,7 @@ def test_upgrade_keeps_legacy_unknown_costs_and_only_settles_verified_attempt(db
         ]
 
 
-def test_failed_attempt_retains_full_hold_and_accounts_for_verified_overage(db_url, two_slots):
+def test_verified_cost_above_the_former_limit_does_not_block_a_retry(db_url):
     from dataclasses import replace
 
     from mira.web_ci.queue import Queue
@@ -225,7 +212,7 @@ def test_failed_attempt_retains_full_hold_and_accounts_for_verified_overage(db_u
     assert q.claim() == run
     q.creating(run)
     q.attach(run, "vm", None)
-    receipt = Receipt(12, 1, "vm", Decimal("1.501"), "invoice-32-line-6", "operator")
+    receipt = Receipt(12, 1, "vm", Decimal("21.501"), "invoice-32-line-6", "operator")
     with pytest.raises(ValueError):
         reconcile(q, receipt, apply=True)
     q.finish(run, "failed")
@@ -241,9 +228,11 @@ def test_failed_attempt_retains_full_hold_and_accounts_for_verified_overage(db_u
     ):
         with pytest.raises(ValueError):
             reconcile(q, replace(receipt, **changes), apply=True)
-    assert q.budget().held_cents == 150
-    assert reconcile(q, receipt, apply=True).remaining_cents == 149
-    assert q.enqueue(request(12, attempt=2)) == "budget_exhausted"
+    assert q.budget().held_cents == 0
+    assert reconcile(q, receipt, apply=True).actual_cents == 2151
+    retry = request(12, attempt=2)
+    assert q.enqueue(retry) == "queued"
+    assert q.claim() == retry
 
 
 def test_concurrent_receipts_cannot_double_credit_one_vm(db_url):
@@ -270,10 +259,10 @@ def test_concurrent_receipts_cannot_double_credit_one_vm(db_url):
 
     with ThreadPoolExecutor(2) as pool:
         assert sorted(pool.map(apply, [1, 1, 2])) == [False, False, True]
-    assert (q.budget().actual_cents, q.budget().held_cents) == (11, 150)
+    assert (q.budget().actual_cents, q.budget().held_cents) == (11, 0)
 
 
-def test_sandbox_timing_and_estimate_never_refund_unknown_costs(db_url, caplog):
+def test_sandbox_timing_and_estimate_report_manual_monitoring(db_url, caplog):
     from mira.db.postgres import connect
     from mira.web_ci.queue import Queue
 
@@ -298,7 +287,9 @@ def test_sandbox_timing_and_estimate_never_refund_unknown_costs(db_url, caplog):
     assert "sandbox_seconds=61" in caplog.text
     assert "web_conclusion=failure" in caplog.text
     assert "estimated_cents=12" in caplog.text
-    assert q.budget().held_cents == 150
+    assert "cost_control=manual" in caplog.text
+    assert "remaining_cents" not in caplog.text
+    assert q.budget().held_cents == 0
     assert q.budget().actual_cents is None
 
 
@@ -322,7 +313,7 @@ def test_missing_duration_remains_unknown_on_recovery(db_url):
             SELECT sandbox_created_at, sandbox_removed_at IS NOT NULL, estimated_cents, web_conclusion
             FROM mira_web_ci
         """).fetchone() == (None, True, None, None)
-    assert q.budget().held_cents == 150
+    assert q.budget().held_cents == 0
 
 
 async def test_manual_reconciliation_checks_retired_guest_and_defaults_to_preview(
@@ -373,7 +364,8 @@ async def test_manual_reconciliation_checks_retired_guest_and_defaults_to_previe
     await main(args)
     preview = json.loads(capsys.readouterr().out)
     assert preview["applied"] is False
-    assert preview["remaining_cents"] == 1000
+    assert preview["cap_cents"] is preview["remaining_cents"] is None
+    assert preview["reserved_cents"] == 0
     assert preview["receipt_cents"] == 1
     assert q.budget().actual_cents is None
     for change in ({"id": "other"}, {"status": "RUNNING"}, {"environmentId": "elsewhere"}):
@@ -382,14 +374,15 @@ async def test_manual_reconciliation_checks_retired_guest_and_defaults_to_previe
                 patch.setitem(guest, key, value)
             with pytest.raises(ValueError):
                 await main([*args, "--apply"])
-        assert q.budget().held_cents == 150
+        assert q.budget().held_cents == 0
     await main([*args, "--apply"])
     result = json.loads(capsys.readouterr().out)
-    assert result["applied"] is True and result["remaining_cents"] == 1149
+    assert result["applied"] is True and result["remaining_cents"] is None
+    assert result["actual_cents"] == 1
     assert q.budget().actual_cents == 1
 
 
-async def test_estimated_overrun_can_only_reduce_remaining_capacity(db_url, two_slots):
+async def test_recovered_sandbox_estimate_is_recorded_without_blocking_the_queue(db_url):
     from unittest.mock import AsyncMock
 
     from mira.web_ci.queue import Queue
@@ -411,6 +404,9 @@ async def test_estimated_overrun_can_only_reduce_remaining_capacity(db_url, two_
         await worker.cleanup(run, "vm", 11, "done")
     assert q.active()
     await worker.recover()
-    assert q.budget().held_cents == 206
+    with q.transaction() as db:
+        assert db.execute("SELECT estimated_cents FROM mira_web_ci").fetchone() == (206,)
+    assert q.budget().held_cents == 0
     assert q.budget().actual_cents is None
-    assert q.enqueue(request(81)) == "budget_exhausted"
+    assert q.enqueue(request(81)) == "queued"
+    assert q.claim() == request(81)
