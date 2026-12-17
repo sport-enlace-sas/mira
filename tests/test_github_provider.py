@@ -2174,3 +2174,81 @@ async def test_github_partial_422_fallback_only_submits_missing_anchor():
         assert await provider.post_review(pr_info, result, bot_name="mira") == [123, 456]
         pr.create_review_comment.assert_called_once()
         assert pr.create_review_comment.call_args.kwargs["line"] == 2
+
+
+@pytest.mark.parametrize(
+    "change", ["same", "closed", "app", "head", "generation", "retry", "replaced", "retarget"]
+)
+async def test_recovered_review_only_continues_its_own_open_check(monkeypatch, change):
+    from types import SimpleNamespace
+
+    from mira.config import MiraConfig
+    from mira.core.engine import ReviewEngine
+    from mira.providers import github as github_provider
+
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
+    # Enterprise configuration tests reload the module and replace its provider class.
+    provider = github_provider.GitHubProvider("test-token")
+    pr = replace(_make_pr_info(), head_sha="a" * 40, base_sha="b" * 40)
+    repo = {"id": 1, "full_name": "o/r", "fork": False}
+    trace = SimpleNamespace(job_id=6262, interrupted_attempt=0)
+    engine = ReviewEngine(
+        MiraConfig(),
+        MagicMock(),
+        provider,
+        bot_name="mira[bot]",
+        installation_id=1,
+        can_publish=lambda: True,
+        private_delivery_guard=lambda: True,
+    )
+    engine.trace = trace
+    engine.trial_arm = "v4"
+    checks = []
+    lookups = []
+
+    async def request(client, method, url, **kwargs):
+        if method == "POST":
+            row = dict(kwargs["json"], id=730 + len(checks), app={"slug": "mira"})
+            checks.append(row)
+            result, status = row, 201
+        elif url.endswith("/check-runs"):
+            lookups.append(url)
+            result, status = {"check_runs": checks}, 200
+        else:
+            result, status = (
+                {
+                    "number": 1,
+                    "state": "open",
+                    "draft": False,
+                    "merged": False,
+                    "head": {"sha": pr.head_sha, "repo": repo},
+                    "base": {
+                        "sha": "c" * 40 if change == "retarget" and checks else pr.base_sha,
+                        "repo": repo,
+                    },
+                },
+                200,
+            )
+        return httpx.Response(status, json=result, request=httpx.Request(method, url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", request)
+    assert await engine._start_check(pr) == 730
+    assert not lookups
+    trace.interrupted_attempt = 0 if change == "retry" else 1
+    if change == "closed":
+        checks[0]["status"] = "completed"
+    elif change == "app":
+        checks[0]["app"]["slug"] = "other"
+    elif change == "head":
+        checks[0]["head_sha"] = "c" * 40
+    elif change == "generation":
+        engine.audit_generation += 1
+    elif change == "replaced":
+        checks[0]["external_id"] = "other"
+    if change == "retarget":
+        assert await engine._start_check(pr) is None
+        assert len(checks) == 1
+        return
+    assert await engine._start_check(pr) == (730 if change == "same" else 731)
+    assert len(checks) == (1 if change == "same" else 2)
+    assert len(lookups) == (0 if change == "retry" else 1)

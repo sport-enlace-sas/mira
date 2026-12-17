@@ -60,6 +60,7 @@ def test_transient_failure_returns_job_to_queue_after_backoff(tmp_path, monkeypa
     assert second is not None
     assert second.id == first.id
     assert second.attempts == 2
+    assert second.interrupted_attempt == 0
 
 
 def test_startup_recovers_interrupted_job(tmp_path) -> None:
@@ -74,9 +75,15 @@ def test_startup_recovers_interrupted_job(tmp_path) -> None:
         installation_id=1,
         is_private=True,
     )
-    assert db.claim_next_review_job() is not None
+    first = db.claim_next_review_job()
+    assert first and first.interrupted_attempt == 0
     assert db.recover_interrupted_review_jobs() == 1
-    assert db.claim_next_review_job() is not None
+    second = db.claim_next_review_job()
+    assert second and second.id == first.id and second.attempts == 2
+    assert second.interrupted_attempt == first.attempts
+    assert db.recover_interrupted_review_jobs() == 1
+    third = db.claim_next_review_job()
+    assert third and third.interrupted_attempt == second.attempts
 
 
 def test_capacity_deferrals_preserve_audit_attempts_and_failure_budget(tmp_path, monkeypatch):

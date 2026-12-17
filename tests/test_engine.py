@@ -4365,6 +4365,7 @@ def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
         handoff_requested=None,
         description="",
         attempt=1,
+        interrupted_attempt=0,
         pause_for_capacity=False,
         resume_after_capacity=False,
     ):
@@ -4384,6 +4385,7 @@ def v4_review_job(mock_provider, mock_llm, tmp_path, monkeypatch):
             route_files=(),
         )
         trace = ReviewTrace(SimpleNamespace(store=store, submit=MagicMock()), job, attempt, 1)
+        trace.interrupted_attempt = interrupted_attempt
         mock_llm.shared.update(audit_trace=trace, generation=generation)
         engine = ReviewEngine(
             config,
@@ -5387,3 +5389,80 @@ async def test_v4_reaudit_repairs_failed_narrative_while_candidates_remain_block
     assert updated["technical_counts"]["failed_batches"] == 0
     assert store.claim_review_report() is None
     mock_provider.post_comment.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_v4_interrupted_worker_preserves_only_committed_batches(
+    v4_review_job, mock_llm, monkeypatch
+):
+    from mira.core.passes import _SecurityScanOutcome
+
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
+    payment = _V4_PATCH.replace("src/labels/formatter", "src/payments/label")
+    signup = _V4_PATCH.replace("src/labels/formatter", "src/signup/view")
+    patch = payment + signup
+    v4_review_job.config.review.max_concurrent_chunks = 1
+    security = AsyncMock(return_value=_SecurityScanOutcome([]))
+    monkeypatch.setattr("mira.core.passes._security_scan_once", security)
+    review = mock_llm.review.side_effect
+    blocked = asyncio.Event()
+
+    async def stop_second(messages):
+        if mock_llm.review.await_count == 2:
+            blocked.set()
+            await asyncio.Event().wait()
+        return await review(messages)
+
+    mock_llm.review.side_effect = stop_second
+    task = asyncio.create_task(
+        v4_review_job("a", 902, patch=patch, handoff_requested=lambda: False)
+    )
+    try:
+        await asyncio.wait_for(blocked.wait(), 5)
+        assert security.await_count == 1
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    mock_llm.review.side_effect = review
+    # The PR conversation and provider configuration advanced during the outage.
+    mock_llm.snapshot["review"]["version"] += 1
+    mock_llm.snapshot["security"] = {"version": 2, "id": "security-v2"}
+    for attempt in (2, 3):
+        manifest, _ = await v4_review_job(
+            "a",
+            902,
+            patch=patch,
+            attempt=attempt,
+            interrupted_attempt=attempt - 1,
+            retry=True,
+            handoff_requested=lambda: False,
+            description="New discussion",
+        )
+        assert manifest["complete"] and manifest["counts"]["reviewed"] == 2
+        assert sum(g["reused"] for g in manifest["groups"]) == attempt - 1
+        assert all(p["reused"] for p in manifest["pass_batches"])
+        assert security.await_count == 1
+        assert mock_llm.review.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_v4_restart_does_not_cross_audit_generation(v4_review_job, mock_llm, monkeypatch):
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
+    await v4_review_job("a", 903, generation=1, fresh=True)
+    manifest, _ = await v4_review_job(
+        "a", 903, attempt=2, interrupted_attempt=1, generation=2, fresh=True, retry=True
+    )
+    assert manifest["complete"] and not manifest["groups"][0]["reused"]
+    assert mock_llm.review.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_v4_ordinary_retry_rechecks_changed_inputs_after_completed_work(
+    v4_review_job, mock_llm, monkeypatch
+):
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
+    await v4_review_job("a", 904)
+    mock_llm.snapshot["review"]["version"] += 1
+    manifest, _ = await v4_review_job("a", 904, attempt=2, retry=True)
+    assert manifest["complete"] and not manifest["groups"][0]["reused"]
+    assert mock_llm.review.await_count == 2

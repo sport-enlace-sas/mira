@@ -96,3 +96,12 @@ The catalog worker queries Claude Code initialization daily and Codex model
 discovery hourly. It skips a busy profile and checks again every five minutes.
 An empty or failed discovery retains the previous successful list. A listed
 model still needs evidence of access. Refreshing never changes a live flow.
+
+### Restart recovery
+
+With fast verification enabled, a V4 job reclaimed after a worker restart
+reports `interrupted_attempt` on its audit trace. Recovery uses the original
+plan only within the same repository, PR, base, head, policy, job and audit
+generation. Successful batch receipts must match the exact changed ranges.
+An unfinished inference can run again. A manual fresh audit starts a new
+generation. Ordinary retries keep the rendered-input check.
