@@ -12,8 +12,10 @@ from dataclasses import asdict
 from functools import partial
 
 from mira.config import load_config
+from mira.core import review_limits
 from mira.core.passes import _verdict_text
 from mira.core.pinned_finding_tree import redact_evidence
+from mira.exceptions import ReviewSnapshotChanged
 from mira.models import PRInfo, ReviewComment, Severity
 
 logger = logging.getLogger(__name__)
@@ -262,6 +264,9 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
             "duration_ms": round((time.monotonic() - start) * 1000),
         }
 
+    async def release():
+        await asyncio.to_thread(store.release_superseded_finding, *keys, metrics=metrics())
+
     async def monitor():
         while True:
             await asyncio.sleep(heartbeat)
@@ -270,12 +275,21 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
             ):
                 return
 
+    latest = review_limits.latest_only()
+    if latest and not await asyncio.to_thread(store.finding_claim_is_current, *keys):
+        await release()
+        return
     task = asyncio.create_task(verify())
     renew = asyncio.create_task(monitor())
     try:
         done, _ = await asyncio.wait((task, renew), return_when=asyncio.FIRST_COMPLETED)
         if renew in done:
             renew.result()
+            if latest:
+                await release()
+            return
+        if latest and not await asyncio.to_thread(store.finding_claim_is_current, *keys):
+            await release()
             return
         try:
             from mira.core.promotion import hold_conflict
@@ -284,6 +298,9 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
             if verdict.get("disposition") not in {"confirmed", "rejected", "inconclusive"}:
                 raise ValueError("Unknown finding disposition")
         except Exception as exc:
+            if latest and isinstance(exc, ReviewSnapshotChanged):
+                await release()
+                return
             # Provider exception messages can contain tool input or credentials.
             from mira.core.saved_finding_verifier import (
                 FindingCitationMismatch,
@@ -297,7 +314,7 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
                 reason = "The evidence check reached its time limit."
             else:
                 reason = f"Verification attempt failed ({type(exc).__name__})."
-            attempt = claim["attempt"]
+            attempt = claim["attempt"] - claim.get("interruptions", 0)
             limit = _MAX_CITATION_ATTEMPTS if citation_mismatch else _MAX_VERIFICATION_ATTEMPTS
             if attempt >= limit:
                 await asyncio.to_thread(
@@ -373,6 +390,16 @@ async def _consume_finding(store, app_auth, claim):
         )
         if isinstance(llm, FlowProvider):
             verifier_worker = claim.get("verifier_worker")
+            current_claim = (
+                partial(
+                    store.finding_claim_is_current,
+                    claim["manifest_id"],
+                    claim["candidate_key"],
+                    claim["claim_token"],
+                )
+                if review_limits.latest_only()
+                else partial(store.finding_group_is_current, claim["manifest_id"])
+            )
             llm.shared.update(
                 job_id=str(claim["job_id"]),
                 # Reuse the managed session reservation without sharing the
@@ -387,7 +414,7 @@ async def _consume_finding(store, app_auth, claim):
                 review_strategy=context.get("review_version") or context.get("trial_arm"),
                 adaptive_audit=True,
                 background=not claim.get("foreground"),
-                is_historical=lambda: not store.finding_group_is_current(claim["manifest_id"]),
+                is_historical=lambda: not current_claim(),
                 audit_trace=meter,
                 pr_key=f"{pr.owner}/{pr.repo}#{pr.number}",
             )

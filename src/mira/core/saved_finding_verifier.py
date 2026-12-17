@@ -33,6 +33,7 @@ from mira.core.passes import (
 from mira.core.pinned_finding_tree import PinnedFindingTree, redact_evidence
 from mira.core.related_review_context import RelatedContext
 from mira.core.symbol_consumers import _calls_in_file
+from mira.exceptions import ReviewSnapshotChanged
 from mira.index.extract import extract_symbols
 from mira.models import PRInfo, ReviewComment
 
@@ -1311,7 +1312,7 @@ async def verify_saved_finding(
                 disposition="pending",
                 reason=f"Which line of the current implementation in {finding.path} connects the cited proof to this finding?",
             )
-    except FindingVerificationUnavailable:
+    except (FindingVerificationUnavailable, ReviewSnapshotChanged):
         raise
     except TimeoutError:
         raise FindingVerificationUnavailable(

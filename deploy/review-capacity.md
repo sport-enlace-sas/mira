@@ -44,6 +44,16 @@ the next available inference turn even after background work has accumulated
 credit. Pending retries with a future backoff do not block recovery. Long
 periods of continuous foreground traffic can delay historical work.
 
+Set `MIRA_LATEST_ONLY=1` to review only the current eligible head and base of
+each GitHub PR. This applies to all review workers, verification and reports.
+The queue retires pending historical work on startup and on a change of revision.
+An active review releases its claim before another revision of that PR starts.
+The latest review still covers the entire eligible diff against its base.
+Superseded snapshots retain their original usage, partial work and evidence.
+A live GitHub observation can restore the exact pair after a force-push.
+Manual cancellations stay cancelled. Unsetting the flag restores the historical
+scheduling policy for future pushes without replaying retired work.
+
 For private, operator-run CI only, `MIRA_CLAUDE_REVIEW_OWNER` names the GitHub
 owner. `MIRA_CLAUDE_REVIEW_PROFILES` is a comma-separated list of lowercase
 SHA-256 digests of `credential_id:casefolded_email` from ready, identified

@@ -20,11 +20,12 @@ import { cn } from "@/lib/utils"
 import { formatDateTime, formatDuration, relativeTime, STAGE_NAME, TOKEN_FORMATTER } from "./advisory-format"
 import { AdvisoryJobTrace } from "./advisory-job-trace"
 import { ReviewContingency } from "./review-contingency"
+import { currentSummary, isCurrent, reviewList } from "./review-jobs-list"
 import { reportFlowLabel, reportFlowStatus } from "./review-report"
 
 type JobStatus = ReviewJobModel["status"]
 type JobAction = "cancel" | "resume" | "retry"
-type Filter = "all" | "active" | "issues" | JobStatus
+type Filter = "all" | "active" | "issues" | "history" | Exclude<JobStatus, "superseded">
 
 const JOB_LIMIT = 200
 const PAGE_SIZE = 12
@@ -63,6 +64,7 @@ const REPORT_STATUS: Record<string, string> = {
 
 const REPORT_OUTCOME: Record<string, string> = {
   delivered: "Published",
+  superseded: "Revision replaced",
   saved_to_dashboard: "Saved to Advisory Jobs",
   cancelled: "Canceled",
   missing_summary: "Response has no summary",
@@ -75,6 +77,7 @@ const REPORT_OUTCOME: Record<string, string> = {
 
 const CANCELLATION_REASON: Record<string, string> = {
   cancelled_by_user: "Canceled manually",
+  revision_replaced: "Replaced by a newer revision",
   pr_merged: "PR merged",
   pr_closed: "PR closed",
   pr_draft: "PR converted to draft",
@@ -95,14 +98,9 @@ const FILTERS: { value: Filter; label: string }[] = [
   { value: "issues", label: "With issues" },
 ]
 
-function currentSummary(job: ReviewJobModel) {
-  return job.attempts > 0 && job.audit_summary?.attempt === job.attempts
-    ? job.audit_summary
-    : null
-}
-
 function matchesStatus(job: ReviewJobModel, status: Filter) {
   if (status === "all") return true
+  if (!isCurrent(job)) return status === "history"
   if (status === "active") return job.status === "running" || job.status === "cancelling" ||
     !!(job.finding_queue?.counts.queued || job.finding_queue?.counts.running)
   if (status === "issues") {
@@ -129,14 +127,14 @@ function jobNote(job: ReviewJobModel, now: number) {
   return null
 }
 
-function actionAvailability(job: ReviewJobModel, isAdmin: boolean, action: JobAction, hasNewer: boolean) {
+function actionAvailability(job: ReviewJobModel, isAdmin: boolean, action: JobAction) {
   if (!isAdmin) return "Available to administrators"
+  if (!isCurrent(job)) return "Historical reviews are read-only"
   if (action === "cancel") {
     return job.status === "running" || job.status === "pending"
       ? null : "Available while the review is queued or running"
   }
   if (action === "resume") {
-    if (hasNewer) return "A newer SHA exists for this PR"
     if (job.status !== "cancelled" || job.platform !== "github") return "Available for canceled GitHub reviews"
     return ["pr_merged", "pr_closed", "pr_draft"].includes(job.error) ? CANCELLATION_REASON[job.error] : null
   }
@@ -151,13 +149,12 @@ const ACTIONS = [
 ] as const
 
 function JobActions({
-  job, acting, isAdmin, canDiagnose, hasNewer, onAction,
+  job, acting, isAdmin, canDiagnose, onAction,
 }: {
   job: ReviewJobModel
   acting: JobAction | undefined
   isAdmin: boolean
   canDiagnose: boolean
-  hasNewer: boolean
   onAction: (action: JobAction) => Promise<void>
 }) {
   const cancelButton = useRef<HTMLButtonElement>(null)
@@ -169,7 +166,7 @@ function JobActions({
   return (
     <div role="group" aria-label={"Actions for PR #" + job.pr_number} className="flex min-w-0 flex-wrap gap-2">
       {ACTIONS.map(({ id, label, busy, icon: Icon }) => {
-        const reason = actionAvailability(job, isAdmin, id, hasNewer)
+        const reason = actionAvailability(job, isAdmin, id)
         const blocked = !!reason || !!acting
         const active = acting === id
         const buttonProps = {
@@ -207,7 +204,7 @@ function JobActions({
         description="MIRA will stop auditing this commit. You can resume the review if the PR stays open at the same SHA."
         confirmLabel="Cancel review" cancelLabel="Back"
         onConfirm={() => {
-          if (!acting && !actionAvailability(job, isAdmin, "cancel", hasNewer)) {
+          if (!acting && !actionAvailability(job, isAdmin, "cancel")) {
             void onAction("cancel").finally(closeCancel)
           } else {
             closeCancel()
@@ -218,20 +215,131 @@ function JobActions({
   )
 }
 
-function JobCard({
-  job, open, setOpen, acting, isAdmin, canDiagnose, hasNewer, refresh, now, onAction,
+function reviewMetrics(job: ReviewJobModel, runningMs: number | null = null) {
+  const totals = job.audit_totals
+  const inputTokens = totals ? totals.input_tokens : job.input_tokens || null
+  const outputTokens = totals ? totals.output_tokens : job.output_tokens || null
+  const tokensKnown = inputTokens != null || outputTokens != null
+  const tokenCount = TOKEN_FORMATTER.format((inputTokens ?? 0) + (outputTokens ?? 0))
+  const tokenTotal = tokensKnown ? (totals?.tokens_partial ? "≥ " : "") + tokenCount : null
+  const recorded = totals?.duration_ms ?? (job.audit_duration_ms || null)
+  const elapsed = runningMs == null ? recorded : (recorded ?? 0) + runningMs
+  const duration = elapsed == null ? null : formatDuration(elapsed)
+  return { totals, inputTokens, outputTokens, tokensKnown, tokenTotal, duration }
+}
+
+function ReviewLinks({ job }: { job: ReviewJobModel }) {
+  const result = currentSummary(job)?.result
+  return (
+    <>
+      {result?.coverage_manifest_id && (
+        <Button asChild variant="outline" className="h-9 px-3">
+          <Link to={"/advisory-jobs/coverage/" + result.coverage_manifest_id}>
+            <ListChecks aria-hidden="true" />View coverage
+          </Link>
+        </Button>
+      )}
+      {job.report_delivery && (
+        <Button asChild variant="outline" className="h-9 px-3">
+          <Link to={`/advisory-jobs/${job.id}/report`}>
+            <FileCheck2 aria-hidden="true" />Report by flow
+          </Link>
+        </Button>
+      )}
+      {result?.report_url && (
+        <Button asChild variant="outline" className="h-9 px-3">
+          <a href={result.report_url} target="_blank" rel="noreferrer">
+            <FileCheck2 aria-hidden="true" />{result.report_kind === "check" ? "View check" : "View report"}
+          </a>
+        </Button>
+      )}
+    </>
+  )
+}
+
+function ReviewHistory({ versions, matches, canDiagnose, now, refresh }: {
+  matches: Set<number>
+  versions: ReviewJobModel[]
+  canDiagnose: boolean
+  now: number
+  refresh: number
+}) {
+  const [traceId, setTraceId] = useState<number | null>(null)
+  if (!versions.length) return null
+  return (
+    <details className="rounded-lg border bg-card px-3.5 py-3 text-sm" open={versions.some((job) => matches.has(job.id)) || undefined}
+      onToggle={(event) => { if (!event.currentTarget.open) setTraceId(null) }}>
+      <summary className="cursor-pointer font-medium">Version history ({versions.length})</summary>
+      <ol className="mt-2 divide-y">
+        {versions.map((job) => {
+          const open = traceId === job.id
+          const { duration, tokenTotal } = reviewMetrics(job)
+          return (
+            <li key={job.id} className="space-y-2 py-3 last:pb-0">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                <code title={job.head_sha}>Head {job.head_sha.slice(0, 12)}</code>
+                {job.base_sha && <code title={job.base_sha}>Base {job.base_sha.slice(0, 12)}</code>}
+                <time dateTime={new Date(job.created_at * 1000).toISOString()}>{formatDateTime(job.created_at)}</time>
+                <span>{job.error === "revision_replaced" ? CANCELLATION_REASON.revision_replaced : STATUS[job.status].label}</span>
+                {duration && <span>{duration}</span>}
+                {tokenTotal && <span>{tokenTotal} tokens</span>}
+                {matches.has(job.id) && <span className="font-medium text-sky-800 dark:text-sky-300">Matching SHA</span>}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <ReviewLinks job={job} />
+                {canDiagnose && (
+                  <Button asChild variant="outline" className="h-9 px-3">
+                    <Link to={"/settings/ai?job=" + job.id}><Code2 aria-hidden="true" />AI diagnostics</Link>
+                  </Button>
+                )}
+                {job.attempts > 0 && (
+                  <Button variant="outline" type="button" className="h-9 px-3" aria-expanded={open}
+                    onClick={() => setTraceId(open ? null : job.id)}>
+                    <ChevronDown aria-hidden="true" className={open ? "rotate-180" : undefined} />
+                    Audit trace<span className="sr-only"> for review {job.id}</span>
+                  </Button>
+                )}
+              </div>
+              {open && <AdvisoryJobTrace job={job} refresh={refresh} now={now} />}
+            </li>
+          )
+        })}
+      </ol>
+    </details>
+  )
+}
+
+export function JobCard({
+  job, history, matches, open, setOpen, acting, isAdmin, canDiagnose, refresh, now, onAction,
 }: {
   job: ReviewJobModel
+  history: ReviewJobModel[]
+  matches: Set<number>
   open: boolean
   setOpen: (open: boolean) => void
   acting: JobAction | undefined
   isAdmin: boolean
   canDiagnose: boolean
-  hasNewer: boolean
   refresh: number
   now: number
   onAction: (action: JobAction) => Promise<void>
 }) {
+  const header = useRef<HTMLButtonElement>(null)
+  const versions = <ReviewHistory versions={history} matches={matches} canDiagnose={canDiagnose} now={now} refresh={refresh} />
+  if (!isCurrent(job)) {
+    return (
+      <li className="min-w-0">
+        <article className="space-y-2 rounded-xl border bg-card px-4 py-3">
+          <h2 className="text-sm font-semibold wrap-anywhere">
+            <a href={job.pr_url} target="_blank" rel="noreferrer" className="hover:underline">{job.owner}/{job.repo} #{job.pr_number}</a>
+            <span className="text-muted-foreground"> · History only</span>
+          </h2>
+          {versions}
+        </article>
+      </li>
+    )
+  }
+
   const summary = currentSummary(job)
   const result = summary?.result
   const report = job.report_delivery
@@ -241,17 +349,11 @@ function JobCard({
   const previousModels = job.models_attempted.split(" -> ").filter(Boolean)
   const modelNames = models.length ? models : previousModels
   const note = jobNote(job, now)
-  const totals = job.audit_totals
-  const inputTokens = totals ? totals.input_tokens : job.input_tokens || null
-  const outputTokens = totals ? totals.output_tokens : job.output_tokens || null
-  const tokensKnown = inputTokens != null || outputTokens != null
-  const tokenCount = TOKEN_FORMATTER.format((inputTokens ?? 0) + (outputTokens ?? 0))
-  const tokenTotal = tokensKnown ? (totals?.tokens_partial ? "≥ " : "") + tokenCount : null
   const working = job.status === "running" || job.status === "cancelling"
   const started = working && summary?.status === "running" ? summary.created_at : null
-  const recorded = totals?.duration_ms ?? (job.audit_duration_ms || null)
-  const elapsed = started != null ? (recorded ?? 0) + Math.max(0, now - started * 1000) : recorded
-  const duration = elapsed == null ? null : formatDuration(elapsed)
+  const { totals, inputTokens, outputTokens, tokensKnown, tokenTotal, duration } = reviewMetrics(
+    job, started == null ? null : Math.max(0, now - started * 1000),
+  )
   const showTotals = job.attempts > 0 || duration != null || tokensKnown
   const focusStages = working
     ? summary?.active_stages.map((stage) => {
@@ -260,7 +362,6 @@ function JobCard({
           ? name + " waiting for a connection" : name
       }) : undefined
 
-  const header = useRef<HTMLButtonElement>(null)
   const changeOpen = (next: boolean) => {
     const button = header.current
     const main = button?.closest("main.overflow-auto")
@@ -309,6 +410,9 @@ function JobCard({
                       <span className="hidden shrink-0 @md:inline">Worker {summary.worker}</span>
                     )}
                   </span>
+                  {history.some((version) => matches.has(version.id)) && (
+                    <span className="block text-xs text-sky-800 dark:text-sky-300">Matching SHA in version history</span>
+                  )}
                   {showTotals && (
                     <span className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground tabular-nums">
                       <span className="inline-flex items-center gap-1 whitespace-nowrap">
@@ -334,29 +438,9 @@ function JobCard({
           <CollapsibleContent className="space-y-4 border-t bg-muted/20 p-3 sm:px-5 sm:py-4">
             <p className="text-sm font-medium wrap-anywhere">{title}</p>
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <JobActions job={job} acting={acting} isAdmin={isAdmin} canDiagnose={canDiagnose} hasNewer={hasNewer} onAction={onAction} />
+              <JobActions job={job} acting={acting} isAdmin={isAdmin} canDiagnose={canDiagnose} onAction={onAction} />
               <div className="flex flex-wrap gap-2">
-                {result?.coverage_manifest_id && (
-                  <Button asChild variant="outline" className="h-9 px-3">
-                    <Link to={"/advisory-jobs/coverage/" + result.coverage_manifest_id}>
-                      <ListChecks aria-hidden="true" />View coverage
-                    </Link>
-                  </Button>
-                )}
-                {report && (
-                  <Button asChild variant="outline" className="h-9 px-3">
-                    <Link to={`/advisory-jobs/${job.id}/report`}>
-                      <FileCheck2 aria-hidden="true" />Report by flow
-                    </Link>
-                  </Button>
-                )}
-                {result?.report_url && (
-                  <Button asChild variant="outline" className="h-9 px-3">
-                    <a href={result.report_url} target="_blank" rel="noreferrer">
-                      <FileCheck2 aria-hidden="true" />{result.report_kind === "check" ? "View check" : "View report"}
-                    </a>
-                  </Button>
-                )}
+                <ReviewLinks job={job} />
                 <Button asChild variant="outline" className="h-9 px-3">
                   <a href={job.pr_url} target="_blank" rel="noreferrer">Open PR<ExternalLink aria-hidden="true" /></a>
                 </Button>
@@ -366,17 +450,12 @@ function JobCard({
               <span className="wrap-anywhere">{job.owner}/{job.repo} #{job.pr_number}</span>
               <code title={job.head_sha} className="font-mono">Head {job.head_sha.slice(0, 12)}</code>
               {job.base_sha && <code title={job.base_sha} className="font-mono">Base {job.base_sha.slice(0, 12)}</code>}
-              {job.historical && (
-                <span>
-                  Historical revision
-                  {job.status === "pending" && ` · queued for ${formatDuration(Math.max(0, now - job.created_at * 1000))}`}
-                </span>
-              )}
               <time dateTime={new Date(job.created_at * 1000).toISOString()} title={formatDateTime(job.created_at)}>
                 {relativeTime(job.created_at, now)}
               </time>
               {!result && summary?.has_stage_failures && <span className="text-amber-800 dark:text-amber-200">Stages with issues</span>}
             </div>
+            {versions}
             {focusStages && focusStages.length > 0 && (
               <p className="flex items-start gap-1.5 text-xs text-sky-800 dark:text-sky-200">
                 <Clock3 aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />{focusStages.join(" · ")}
@@ -574,15 +653,8 @@ export function ReviewJobsPage() {
     pendingRequest.current ??= api.listReviewJobs(JOB_LIMIT).finally(() => { pendingRequest.current = null })
     return pendingRequest.current
   }, [refresh])
-  const jobs = data ?? []
-  const newestJobByPr = new Map<string, number>()
-  const prKey = (job: ReviewJobModel) => [job.platform, job.owner, job.repo, job.pr_number].join("/")
-  for (const job of jobs) {
-    const key = prKey(job)
-    newestJobByPr.set(key, Math.max(job.id, newestJobByPr.get(key) ?? 0))
-  }
-  const hasNewer = (job: ReviewJobModel) => (newestJobByPr.get(prKey(job)) ?? job.id) > job.id
-  const pollingInterval = !data || jobs.some((job) => matchesStatus(job, "active") || job.status === "pending")
+  const { jobs, history, results, matches } = reviewList(data ?? [], query)
+  const pollingInterval = !data || jobs.some((job) => matchesStatus(job, "active") || matchesStatus(job, "pending"))
     ? 5000 : 20_000
 
   useEffect(() => {
@@ -600,7 +672,7 @@ export function ReviewJobsPage() {
   }
 
   const act = async (job: ReviewJobModel, action: JobAction) => {
-    if (acting[job.id] || actionAvailability(job, !!user?.is_admin, action, hasNewer(job))) return
+    if (acting[job.id] || actionAvailability(job, !!user?.is_admin, action)) return
     setActing((pending) => ({ ...pending, [job.id]: action }))
     try {
       if (action === "cancel") await api.cancelReviewJob(job.id)
@@ -621,18 +693,7 @@ export function ReviewJobsPage() {
     }
   }
 
-  const normalizedQuery = query.toLowerCase().trim()
-  const workerQuery = normalizedQuery.match(/\bworker\s+(\d+)\b/)
-  const terms = normalizedQuery.replace(/\bworker\s+\d+\b/, "").split(/\s+/).filter(Boolean)
-  const filtered = jobs.filter((job) => {
-    if (!matchesStatus(job, filter)) return false
-    const summary = currentSummary(job)
-    if (workerQuery && summary?.worker !== Number(workerQuery[1])) return false
-    const text = [job.owner, job.repo, job.pr_title, "#" + job.pr_number, job.head_sha,
-      summary?.worker == null ? "" : "worker " + summary.worker,
-      ...(summary?.models.map((model) => model.model) ?? []), job.models_attempted].join(" ").toLowerCase()
-    return terms.every((term) => /^#\d+$/.test(term) ? term === "#" + job.pr_number : text.includes(term))
-  })
+  const filtered = results.filter((job) => matchesStatus(job, filter))
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE))
   const currentPage = Math.min(page, pageCount - 1)
   const start = currentPage * PAGE_SIZE
@@ -684,7 +745,7 @@ export function ReviewJobsPage() {
               className={cn("h-9 gap-2 px-3", filter === value && "border-sky-600/35 bg-sky-600/10 text-sky-900 dark:text-sky-200")}
               onClick={() => changeFilter(value)}>
               {label}
-              {data && <span className="rounded bg-muted px-1.5 tabular-nums">{jobs.filter((job) => matchesStatus(job, value)).length}</span>}
+              {data && <span className="rounded bg-muted px-1.5 tabular-nums">{results.filter((job) => matchesStatus(job, value)).length}</span>}
             </Button>
           ))}
         </div>
@@ -705,7 +766,8 @@ export function ReviewJobsPage() {
             <option value="all">All statuses</option>
             <option value="active">Running or canceling</option>
             <option value="issues">With issues</option>
-            {Object.entries(STATUS).map(([value, { label }]) => <option value={value} key={value}>{label}</option>)}
+            <option value="history">History only</option>
+            {Object.entries(STATUS).filter(([value]) => value !== "superseded").map(([value, { label }]) => <option value={value} key={value}>{label}</option>)}
           </select>
         </div>
       </section>
@@ -719,7 +781,7 @@ export function ReviewJobsPage() {
 
       {data && (
         <div ref={resultsHeader} tabIndex={-1} className="flex scroll-mt-4 flex-wrap items-center justify-between gap-2 rounded-sm text-xs text-muted-foreground focus-visible:outline-2 focus-visible:outline-ring">
-          <p>{filtered.length} {filtered.length === 1 ? "review" : "reviews"}{jobs.length === JOB_LIMIT && " of " + JOB_LIMIT + " records loaded"}</p>
+          <p>{filtered.length} {filtered.length === 1 ? "pull request" : "pull requests"}{data.length === JOB_LIMIT && " · " + JOB_LIMIT + " review records loaded"}</p>
           {pageCount > 1 && <p>Page {currentPage + 1} of {pageCount}</p>}
         </div>
       )}
@@ -737,12 +799,11 @@ export function ReviewJobsPage() {
       )}
 
       {displayed.length > 0 && (
-        <ul aria-label="Reviews by SHA" className="space-y-2">
+        <ul aria-label="Reviews by pull request" className="space-y-2">
           {displayed.map((job) => (
-            <JobCard key={job.id} job={job} open={expandedJob === job.id}
+            <JobCard key={job.id} job={job} history={history.get(job.id) ?? []} matches={matches} open={expandedJob === job.id}
               setOpen={(isOpen) => setExpandedJob(isOpen ? job.id : null)}
               acting={acting[job.id]} isAdmin={isAdmin} canDiagnose={canDiagnose}
-              hasNewer={hasNewer(job)}
               refresh={refresh} now={now} onAction={(action) => act(job, action)} />
           ))}
         </ul>

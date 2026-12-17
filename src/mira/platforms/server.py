@@ -30,6 +30,7 @@ from fastapi.staticfiles import StaticFiles
 from mira.ai.audit import ReviewTrace
 from mira.config import MiraConfig, ReviewConfig, load_config
 from mira.core.live_trial import Assignment, assigned_job, configured_trial, start_trial
+from mira.core.review_limits import latest_only
 from mira.exceptions import ReviewBatchHandoff, ReviewCoverageRetry, ReviewSnapshotChanged
 from mira.models import PRInfo
 from mira.platforms.github.auth import GitHubAppAuth
@@ -159,7 +160,7 @@ def _review_job_can_continue(
 
 
 def _current_only(policy: ReviewConfig, worker: int | None) -> bool:
-    return policy.queue_workers == 4 and worker in (1, 2, 3)
+    return latest_only() or (policy.queue_workers == 4 and worker in (1, 2, 3))
 
 
 def _recover_manual_branch(captured: PRInfo, live: PRInfo) -> PRInfo:
@@ -227,6 +228,35 @@ async def _run_cancellable_review(
         )
         if eligible and not all(re.fullmatch(r"[a-f0-9]{40}", sha) for sha in pair):
             raise RuntimeError("GitHub did not return the complete review revision")
+        same_legacy_head = captured is None and current.head_sha == job.head_sha
+        automatic = PAUSE_LABEL not in current.labels and not any(
+            re.search(rf"@{re.escape(name)}[ \t]+ignore\b", current.description, re.I)
+            for name in (bot_name, bot_identity)
+            if name
+        )
+        successor = None
+        if (
+            eligible
+            and policy.retains_review_versions()
+            and (policy.review_on_synchronize or same_legacy_head)
+            and (not captured or pair != (captured.head_sha, captured.base_sha))
+            and (automatic or (same_legacy_head and job.force_full_review))
+        ):
+            successor = dict(
+                pr_url=job.pr_url,
+                pr_title=current.title,
+                installation_id=job.installation_id,
+                is_private=bool(job.is_private),
+                platform=job.platform,
+                snapshot_data=json.dumps(asdict(current)),
+                review_strategy=policy.exact_review_strategy,
+                **(
+                    {"trial_assignment": trial_assignment, "trial_base": current.base_sha}
+                    if trial_assignment
+                    else {}
+                ),
+            )
+        atomic = latest_only() and captured is not None
         accepted = db.observe_review_version(
             job.owner,
             job.repo,
@@ -235,6 +265,8 @@ async def _run_cancellable_review(
             base=current.base_sha,
             eligible=eligible,
             checked_at=checked_at,
+            **({"successor": successor} if atomic and successor else {}),
+            **({"allow_restore": False} if atomic and not automatic else {}),
             legacy_cancel_reason=(
                 "pr_merged"
                 if current.merged
@@ -248,42 +280,15 @@ async def _run_cancellable_review(
         publication_verified = bool(
             accepted and eligible and captured and pair == (captured.head_sha, captured.base_sha)
         )
-        same_legacy_head = captured is None and current.head_sha == job.head_sha
-        automatic = PAUSE_LABEL not in current.labels and not any(
-            re.search(rf"@{re.escape(name)}[ \t]+ignore\b", current.description, re.I)
-            for name in (bot_name, bot_identity)
-            if name
-        )
-        if (
-            accepted
-            and eligible
-            and policy.retains_review_versions()
-            and (policy.review_on_synchronize or same_legacy_head)
-            and (not captured or pair != (captured.head_sha, captured.base_sha))
-            and (automatic or (same_legacy_head and job.force_full_review))
-            and db.is_review_job_current(job.id)
-        ):
-            # A missed push, target branch move or pre-upgrade head-only job
-            # can reveal a ready pair before its immutable webhook admission.
+        if not atomic and successor and accepted and db.is_review_job_current(job.id):
             db.enqueue_review_job(
                 owner=job.owner,
                 repo=job.repo,
                 pr_number=job.pr_number,
                 head_sha=current.head_sha,
                 base_sha=current.base_sha,
-                pr_url=job.pr_url,
-                pr_title=current.title,
-                installation_id=job.installation_id,
-                is_private=bool(job.is_private),
-                platform=job.platform,
-                snapshot_data=json.dumps(asdict(current)),
-                review_strategy=policy.exact_review_strategy,
                 version_time=checked_at,
-                **(
-                    {"trial_assignment": trial_assignment, "trial_base": current.base_sha}
-                    if trial_assignment
-                    else {}
-                ),
+                **successor,
             )
         return accepted
 
@@ -308,7 +313,8 @@ async def _run_cancellable_review(
     if captured:
         if info is not None:
             reconcile_version(info, checked_at)
-            if info.merged and not db.is_review_job_current(job.id):
+            if (latest_only() or info.merged) and not db.is_review_job_current(job.id):
+                db.complete_review_job_cancellation(job.id)
                 return True
             if publication_verified and job.installation_id:
                 captured = _recover_manual_branch(captured, info)
@@ -481,6 +487,8 @@ async def _run_review_worker(
         recovered = _app_db.recover_interrupted_review_jobs()
         if recovered:
             logger.info("Requeued %s interrupted review job(s)", recovered)
+        if latest_only():
+            logger.info("Latest-only reviews enabled. Displaced revisions retain evidence only.")
         logger.info(
             "Review queue started with %s worker slots and up to %s requests per Codex session",
             config.review.queue_workers,
@@ -566,6 +574,8 @@ async def _consume_review_jobs(
         claimed += 1
         if not _app_db.is_review_job_current(job.id):
             # A synchronize event superseded it after it was claimed.
+            if latest_only():
+                _app_db.complete_review_job_cancellation(job.id)
             continue
         trace = ReviewTrace(runtime.audit_writer, job.id, job.attempts, worker) if runtime else None
         outcome = "failed"
@@ -665,6 +675,8 @@ async def _consume_review_jobs(
             else:
                 _app_db.finish_review_job(job.id)
         finally:
+            if latest_only():
+                _app_db.complete_review_job_cancellation(job.id)
             if trace is not None:
                 trace.finish(outcome)
                 await trace.stop_progress()

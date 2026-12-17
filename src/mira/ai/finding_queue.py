@@ -87,22 +87,53 @@ _PARENT_SCOPE = (
     "j.id=g.job_id AND j.platform='github' AND j.owner || '/' || j.repo=g.repository "
     "AND j.pr_number=g.pr_number AND j.base_sha=g.base_sha AND j.head_sha=g.head_sha"
 )
-_RECOVER_PARENT = (
-    _PARENT_SCOPE
-    + " AND j.status IN ('completed','failed') AND j.historical=0 AND j.error<>'cancelled_by_user'"
-)
 _CANCELLED_PARENT = f"EXISTS (SELECT 1 FROM mira_review_jobs j WHERE {_PARENT_SCOPE} AND j.error='cancelled_by_user')"
 _NOT_CANCELLED = "NOT " + _CANCELLED_PARENT + " AND " + review_limits.OPEN_GROUP
-_CURRENT_GROUP = (
-    "g.attached=1 AND g.superseded_by='' AND EXISTS (SELECT 1 FROM mira_review_jobs j WHERE "
-    + _PARENT_SCOPE
-    + " AND j.status IN ('pending','running','completed','failed') AND j.historical=0"
-    " AND j.error<>'cancelled_by_user'"
-    + " AND NOT EXISTS (SELECT 1 FROM mira_review_pr_observations o "
-    "WHERE o.platform=j.platform AND o.owner=j.owner AND o.repo=j.repo AND o.pr_number=j.pr_number "
-    "AND o.checked_at>=j.version_time AND "
-    "(o.eligible=0 OR o.base_sha<>g.base_sha OR o.head_sha<>g.head_sha)))"
+# Shared by findings and narratives. A newer observation can invalidate a job
+# even before the next admission, including a retarget with an unchanged head.
+_CURRENT_REVIEW_JOB = (
+    "{job}.status IN ('pending','running','completed','failed') AND {job}.historical=0"
+    " AND {job}.error<>'cancelled_by_user'"
+    " AND NOT EXISTS (SELECT 1 FROM mira_review_pr_observations o "
+    "WHERE o.platform={job}.platform AND o.owner={job}.owner AND o.repo={job}.repo AND o.pr_number={job}.pr_number "
+    "AND o.checked_at>={job}.version_time AND "
+    "(o.eligible=0 OR o.base_sha<>{job}.base_sha OR o.head_sha<>{job}.head_sha))"
 )
+# Older installations can retain multiple completed rows with historical=0.
+# Prefer the latest native admission until an observation catches up to it.
+LATEST_REVIEW_JOB = (
+    _CURRENT_REVIEW_JOB
+    + " AND NOT EXISTS (SELECT 1 FROM mira_review_jobs n WHERE n.platform={job}.platform "
+    "AND n.owner={job}.owner AND n.repo={job}.repo AND n.pr_number={job}.pr_number "
+    "AND n.historical=0 AND n.status<>'superseded' AND n.base_sha<>'' "
+    "AND (n.version_time,n.id)>({job}.version_time,{job}.id) "
+    "AND NOT EXISTS (SELECT 1 FROM mira_review_pr_observations o "
+    "WHERE o.platform=n.platform AND o.owner=n.owner AND o.repo=n.repo AND o.pr_number=n.pr_number "
+    "AND o.checked_at>=n.version_time))"
+)
+
+
+def _current_group() -> str:
+    job = LATEST_REVIEW_JOB if review_limits.latest_only() else _CURRENT_REVIEW_JOB
+    return (
+        "g.attached=1 AND g.superseded_by='' AND EXISTS (SELECT 1 FROM mira_review_jobs j WHERE "
+        f"{_PARENT_SCOPE} AND {job.format(job='j')})"
+    )
+
+
+def _active_group() -> str:
+    if review_limits.latest_only():
+        return f"{_current_group()} AND {review_limits.OPEN_GROUP}"
+    return _NOT_CANCELLED
+
+
+def _recover_parent() -> str:
+    eligible = (
+        f"{LATEST_REVIEW_JOB.format(job='j')} AND {review_limits.OPEN_GROUP}"
+        if review_limits.latest_only()
+        else "j.historical=0 AND j.error<>'cancelled_by_user'"
+    )
+    return f"{_PARENT_SCOPE} AND j.status IN ('completed','failed') AND {eligible}"
 
 
 def live_delivery_work(now: float) -> str:
@@ -110,7 +141,7 @@ def live_delivery_work(now: float) -> str:
     return (
         "EXISTS (SELECT 1 FROM ai_finding_groups g WHERE "
         "g.finished_count<g.candidate_count AND "
-        + _CURRENT_GROUP
+        + _current_group()
         + " AND "
         + _NOT_CANCELLED
         + " AND EXISTS (SELECT 1 FROM ai_finding_candidates cf WHERE cf.manifest_id=g.manifest_id "
@@ -122,11 +153,11 @@ def live_delivery_work(now: float) -> str:
     )
 
 
-_CANDIDATE_ACTIVE = (
-    " AND EXISTS (SELECT 1 FROM ai_finding_groups g WHERE g.manifest_id=ai_finding_candidates.manifest_id AND "
-    + _NOT_CANCELLED
-    + ")"
-)
+def _candidate_active() -> str:
+    return (
+        " AND EXISTS (SELECT 1 FROM ai_finding_groups g "
+        f"WHERE g.manifest_id=ai_finding_candidates.manifest_id AND {_active_group()})"
+    )
 
 
 def _identity(manifest: dict, context: dict) -> tuple:
@@ -386,7 +417,7 @@ class FindingVerificationQueue:
                     cur.execute(
                         self.sql(
                             "SELECT 1 FROM ai_finding_groups g JOIN mira_review_jobs j ON "
-                            + _RECOVER_PARENT
+                            + _recover_parent()
                             + " WHERE g.manifest_id=? AND g.attached=0"
                             + (" FOR SHARE OF j" if self.db._backend != "sqlite" else "")
                         ),
@@ -476,7 +507,7 @@ class FindingVerificationQueue:
         records = self.rows(
             "SELECT g.manifest_id,g.initial_comment_id,g.initial_check_run_id "
             "FROM ai_finding_groups g JOIN mira_review_jobs j ON "
-            + _RECOVER_PARENT
+            + _recover_parent()
             + " WHERE g.attached=0 AND g.superseded_by='' AND g.target_recovery_error='' "
             "AND (g.initial_comment_id IS NOT NULL OR g.initial_check_run_id IS NOT NULL) "
             "ORDER BY g.created_at DESC,g.manifest_id DESC LIMIT ?",
@@ -501,24 +532,36 @@ class FindingVerificationQueue:
         return count
 
     def finding_group_is_current(self, manifest_id: str) -> bool:
+        current = _active_group() if review_limits.latest_only() else _current_group()
         return bool(
             self.rows(
-                "SELECT 1 FROM ai_finding_groups g WHERE g.manifest_id=? AND " + _CURRENT_GROUP,
+                "SELECT 1 FROM ai_finding_groups g WHERE g.manifest_id=? AND " + current,
                 (manifest_id,),
             )
         )
 
+    def finding_claim_is_current(
+        self, manifest_id: str, candidate_key: str, claim_token: str
+    ) -> bool:
+        """A newer attempt can take over the same candidate while a session waits."""
+        return bool(
+            self.rows(
+                "SELECT 1 FROM ai_finding_candidates WHERE manifest_id=? AND candidate_key=? "
+                "AND claim_token=? AND status='running' AND lease_until>?" + _candidate_active(),
+                (manifest_id, candidate_key, claim_token, time.time()),
+            )
+        )
+
     def _claim_finding_turn(self, cur: Any, now: float, *, lane: str) -> tuple | None:
+        current = _current_group()
         scope_filter = {
             "any": "",
-            "current": " AND " + _CURRENT_GROUP,
-            "new_current": " AND " + _CURRENT_GROUP,
-            "history": " AND NOT (" + _CURRENT_GROUP + ")",
+            "current": " AND " + current,
+            "new_current": " AND " + current,
+            "history": " AND NOT (" + current + ")",
         }[lane]
         if lane in {"any", "history"}:
-            scope_filter += (
-                " AND (" + _CURRENT_GROUP + " OR " + review_limits.history_allowed() + ")"
-            )
+            scope_filter += " AND (" + current + " OR " + review_limits.history_allowed() + ")"
         first_candidate = (
             " AND NOT EXISTS (SELECT 1 FROM ai_finding_groups active "
             "JOIN ai_finding_candidates busy ON busy.manifest_id=active.manifest_id "
@@ -618,6 +661,8 @@ class FindingVerificationQueue:
         self, *, lease_seconds: float = 120, lane: str = "any"
     ) -> dict | None:
         duration = _seconds(lease_seconds, positive=True)
+        if lane == "history" and review_limits.latest_only():
+            return None
         with self.transaction(write=True) as cur:
             if self.db._backend != "sqlite":
                 # Serialize only the choice and recording of a turn across replicas.
@@ -640,6 +685,16 @@ class FindingVerificationQueue:
                 )
             token = uuid4().hex
             attempt += 1
+            interruptions = 0
+            if review_limits.latest_only() and attempt > 1:
+                cur.execute(
+                    self.sql(
+                        "SELECT COUNT(*) FROM ai_finding_attempts WHERE manifest_id=? "
+                        "AND candidate_key=? AND outcome='superseded'"
+                    ),
+                    (manifest_id, key),
+                )
+                interruptions = cur.fetchone()[0]
             cur.execute(
                 self.sql(
                     "UPDATE ai_finding_candidates SET status='running',attempt=?,claim_token=?,lease_until=?,"
@@ -667,6 +722,7 @@ class FindingVerificationQueue:
                 "candidate_key": key,
                 "candidate": json.loads(candidate),
                 "attempt": attempt,
+                "interruptions": interruptions,
                 "claim_token": token,
             }
 
@@ -679,7 +735,7 @@ class FindingVerificationQueue:
             cur.execute(
                 self.sql(
                     "UPDATE ai_finding_candidates SET lease_until=? WHERE manifest_id=? AND candidate_key=? "
-                    "AND status='running' AND claim_token=? AND lease_until>?" + _CANDIDATE_ACTIVE
+                    "AND status='running' AND claim_token=? AND lease_until>?" + _candidate_active()
                 ),
                 (now + duration, manifest_id, candidate_key, claim_token, now),
             )
@@ -720,6 +776,14 @@ class FindingVerificationQueue:
             metrics=metrics,
         )
 
+    def release_superseded_finding(
+        self, manifest_id: str, candidate_key: str, claim_token: str, *, metrics: dict
+    ) -> bool:
+        """Keep the candidate resumable without charging a verifier failure."""
+        return self._settle_finding(
+            manifest_id, candidate_key, claim_token, "queued", metrics=metrics, superseded=True
+        )
+
     def _settle_finding(
         self,
         manifest_id: str,
@@ -731,15 +795,19 @@ class FindingVerificationQueue:
         error: str = "",
         delay: float = 0,
         metrics: dict | None = None,
+        superseded: bool = False,
     ) -> bool:
         done = verdict is not None
+        # Releasing ownership is safe on an archived pair. The token still
+        # fences a replacement worker if a force push already restored it.
+        active = "" if superseded else _candidate_active()
         with self.transaction(write=True) as cur:
             now = time.time()
             cur.execute(
                 self.sql(
                     "UPDATE ai_finding_candidates SET status=?,verdict=?,error=?,available_at=?,lease_until=0,"
                     "claim_token='',finished_at=? WHERE manifest_id=? AND candidate_key=? AND claim_token=? "
-                    "AND status='running' AND lease_until>?" + _CANDIDATE_ACTIVE
+                    "AND status='running' AND lease_until>?" + active
                 ),
                 (
                     status,
@@ -763,7 +831,7 @@ class FindingVerificationQueue:
                     "WHERE manifest_id=? AND candidate_key=? AND outcome='running'"
                 ),
                 (
-                    status if done else "retry",
+                    "superseded" if superseded else status if done else "retry",
                     now,
                     error,
                     trace_id,
@@ -922,7 +990,7 @@ class FindingVerificationQueue:
             cur.execute(
                 self.sql(
                     "SELECT manifest_id,generation FROM ai_finding_groups g WHERE attached=1 AND "
-                    + _NOT_CANCELLED
+                    + _active_group()
                     + " "
                     "AND published_generation<generation AND publication_due<=? AND publication_lease_until<=? "
                     "AND (published_generation=0 OR (last_claimed_at>0 AND published_started=0) "
@@ -987,7 +1055,7 @@ class FindingVerificationQueue:
         return bool(
             self.rows(
                 "SELECT 1 FROM ai_finding_groups g WHERE manifest_id=? AND attached=1 AND generation=? "
-                "AND publishing_generation=? AND publication_lease_until>? AND " + _NOT_CANCELLED,
+                "AND publishing_generation=? AND publication_lease_until>? AND " + _active_group(),
                 (manifest_id, generation, generation, time.time()),
             )
         )

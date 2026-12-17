@@ -18,6 +18,7 @@ from jinja2 import Environment, FileSystemLoader
 from mira.ai.audit import ReviewTrace
 from mira.config import load_config
 from mira.core.engine import ReviewEngine
+from mira.core.review_limits import latest_only
 from mira.core.review_status import tracker as review_tracker
 from mira.dashboard.models_config import llm_config_for
 from mira.exceptions import (
@@ -240,7 +241,10 @@ async def run_pr_review(
         if adaptive_override is not None:
             llm.shared["live_trial"] = trial_arm or ("v2" if adaptive_override else "v1")
         if (config.review.adaptive_audit or private_delivery_guard is not None) and publish_guard:
-            llm.shared["is_historical"] = lambda: not publish_guard()
+            # A transient GitHub read failure disables publication, but does
+            # not prove that the admitted snapshot has been replaced.
+            owns_revision = (private_delivery_guard if latest_only() else None) or publish_guard
+            llm.shared["is_historical"] = lambda: not owns_revision()
         indexing_llm = llm.for_scenario("indexing")
         security_llm = llm.for_scenario("security")
     else:

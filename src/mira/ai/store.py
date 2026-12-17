@@ -27,7 +27,7 @@ from typing import Any
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from mira.ai.finding_queue import FINDING_QUEUE_SCHEMA
+from mira.ai.finding_queue import FINDING_QUEUE_SCHEMA, LATEST_REVIEW_JOB
 from mira.ai.finding_thread_outbox import FINDING_THREAD_SCHEMA, FindingThreadOutbox
 from mira.ai.models import PERMISSIONS, FlowInput
 from mira.core import review_limits
@@ -102,6 +102,10 @@ class CredentialNotFound(ValueError):
 
 
 _CHECKPOINT_TTL_SECONDS = 7 * 24 * 60 * 60
+_CURRENT_REPORT_JOB = (
+    "platform='github' AND base_sha<>'' AND "
+    f"{LATEST_REVIEW_JOB.format(job='mira_review_jobs')} AND {review_limits.OPEN_JOB}"
+)
 
 
 def new_id() -> str:
@@ -819,15 +823,27 @@ class AIStore(FindingThreadOutbox):
             ),
         )
 
-    def review_report_delivery_allowed(self, job_id: int, report: dict) -> bool:
-        """Keep delivery tied to the admitted job and pair, including historical jobs."""
+    def review_report_delivery_allowed(
+        self, job_id: int, report: dict, *, attempt: int | None = None
+    ) -> bool:
+        """Check the admitted installation and pair again immediately before delivery."""
         pr = report["pr"]
+        scope = (
+            f"base_sha=? AND {_CURRENT_REPORT_JOB}"
+            if review_limits.latest_only()
+            else "(base_sha=? OR (base_sha='' AND snapshot_data='')) "
+            "AND status IN ('pending','running','completed','failed') AND error<>'cancelled_by_user' "
+            f"AND {review_limits.OPEN_JOB}"
+        )
+        if attempt is not None:
+            scope += (
+                " AND EXISTS (SELECT 1 FROM ai_review_reports r WHERE r.job_id=mira_review_jobs.id "
+                "AND r.status='running' AND r.attempts=?)"
+            )
         rows = self.rows(
             "SELECT 1 FROM mira_review_jobs WHERE id=? AND platform='github' "
             "AND owner=? AND repo=? AND pr_number=? AND installation_id=? AND head_sha=? "
-            "AND (base_sha=? OR (base_sha='' AND snapshot_data='')) "
-            "AND status IN ('pending','running','completed','failed') AND error<>'cancelled_by_user' "
-            f"AND {review_limits.OPEN_JOB}",
+            f"AND {scope}",
             (
                 job_id,
                 pr["owner"],
@@ -836,6 +852,7 @@ class AIStore(FindingThreadOutbox):
                 report["installation_id"],
                 pr["head_sha"],
                 pr["base_sha"],
+                *((attempt,) if attempt is not None else ()),
             ),
         )
         return bool(rows)
@@ -849,6 +866,10 @@ class AIStore(FindingThreadOutbox):
         return bool(self.rows("SELECT 1 WHERE " + review_limits.within_budget("learning")))
 
     def review_report_is_historical(self, job_id: int) -> bool:
+        if review_limits.latest_only():
+            return not self.rows(
+                f"SELECT 1 FROM mira_review_jobs WHERE id=? AND {_CURRENT_REPORT_JOB}", (job_id,)
+            )
         return bool(
             self.rows("SELECT 1 FROM mira_review_jobs WHERE id=? AND historical=1", (job_id,))
         )
@@ -857,13 +878,30 @@ class AIStore(FindingThreadOutbox):
         # The supervisor owns interruption recovery. Consumers claim distinct
         # rows, even if they poll at the same time.
         lock = "" if self.db._backend == "sqlite" else " FOR UPDATE SKIP LOCKED"
+        if review_limits.latest_only():
+            # An orphan, legacy head-only job or old report for a different base
+            # cannot hold up a current report or consume an attempt.
+            field = (
+                "json_extract(ai_review_reports.summary_data,'$.{}')"
+                if self.db._backend == "sqlite"
+                else "(ai_review_reports.summary_data::jsonb->>'{}')"
+            )
+            scope = (
+                "EXISTS (SELECT 1 FROM mira_review_jobs WHERE id=ai_review_reports.job_id "
+                f"AND {_CURRENT_REPORT_JOB} AND head_sha={field.format('head_sha')} "
+                f"AND base_sha={field.format('base_sha')})"
+            )
+        else:
+            scope = (
+                "NOT EXISTS (SELECT 1 FROM mira_review_jobs WHERE id=ai_review_reports.job_id "
+                f"AND (NOT ({review_limits.OPEN_JOB}) OR "
+                f"(historical=1 AND NOT ({review_limits.history_allowed()}))))"
+            )
         with self.transaction(write=True) as cur:
             cur.execute(
                 self.sql(
                     "SELECT job_id,attempts,data FROM ai_review_reports WHERE status='pending' "
-                    "AND NOT EXISTS (SELECT 1 FROM mira_review_jobs WHERE id=ai_review_reports.job_id "
-                    f"AND (NOT ({review_limits.OPEN_JOB}) OR "
-                    f"(historical=1 AND NOT ({review_limits.history_allowed()})))) "
+                    f"AND {scope} "
                     "AND next_attempt_at<=? ORDER BY next_attempt_at,job_id LIMIT 1" + lock
                 ),
                 (time.time(),),

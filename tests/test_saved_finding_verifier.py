@@ -207,6 +207,15 @@ async def test_rejects_with_unchanged_caller_guard_and_searches_tests_outside_di
     assert "validate(invoice)" not in json.dumps(result["sources"])
 
 
+async def test_supersession_is_not_a_verification_failure(frozen):
+    from mira.exceptions import ReviewSnapshotChanged
+
+    model = AsyncMock()
+    model.complete_with_tools.side_effect = ReviewSnapshotChanged
+    with pytest.raises(ReviewSnapshotChanged):
+        await verify(frozen, candidate(), model)
+
+
 @pytest.mark.parametrize("bad", ["malformed", "model_unavailable", "invalid_quote"])
 async def test_invalid_inference_is_retryable_not_terminal(frozen, bad):
     from mira.core.saved_finding_verifier import (

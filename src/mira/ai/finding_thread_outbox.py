@@ -8,7 +8,8 @@ import time
 from typing import Any
 from uuid import uuid4
 
-from mira.ai.finding_queue import _NOT_CANCELLED, _PARENT_SCOPE, FindingVerificationQueue, _seconds
+from mira.ai.finding_queue import _PARENT_SCOPE, FindingVerificationQueue, _active_group, _seconds
+from mira.core import review_limits
 
 FINDING_THREAD_SCHEMA = """
 CREATE TABLE IF NOT EXISTS ai_finding_threads (
@@ -80,6 +81,17 @@ class FindingThreadOutbox(FindingVerificationQueue):
 
     def _restore_current_finding_threads(self, cur, now: float) -> None:
         """A retarget can make an already verified, unsent candidate current again."""
+        if review_limits.latest_only():
+            # An orphan or retired manifest may have owned the same candidate
+            # before the upgrade. Restore only unsent, unleased conversations.
+            current = _active_group()
+            changed = "owner.manifest_id<>g.manifest_id"
+        else:
+            current = (
+                "g.attached=1 AND g.superseded_by='' AND NOT EXISTS (SELECT 1 FROM mira_review_jobs j WHERE "
+                f"{_PARENT_SCOPE} AND (j.historical=1 OR j.error='cancelled_by_user'))"
+            )
+            changed = "owner.base_sha<>o.base_sha"
         cur.execute(
             self.sql(
                 "WITH ready AS (SELECT g.manifest_id,g.created_at,t.manifest_id AS previous,"
@@ -93,13 +105,10 @@ class FindingThreadOutbox(FindingVerificationQueue):
                 "JOIN ai_finding_threads t ON t.repository=LOWER(g.repository) AND t.pr_number=g.pr_number "
                 "AND t.head_sha=g.head_sha AND t.candidate_key=c.candidate_key "
                 "JOIN ai_finding_groups owner ON owner.manifest_id=t.manifest_id "
-                "WHERE o.platform='github' AND o.eligible=1 AND g.attached=1 AND g.superseded_by='' "
-                "AND NOT EXISTS (SELECT 1 FROM mira_review_jobs j WHERE "
-                + _PARENT_SCOPE
-                + " AND (j.historical=1 OR j.error='cancelled_by_user')) "
+                f"WHERE o.platform='github' AND o.eligible=1 AND {current} "
                 "AND c.status IN ('confirmed','inconclusive') "
                 "AND (t.status IN ('queued','superseded') OR (t.status='running' AND t.lease_until<=?)) "
-                "AND (owner.base_sha<>o.base_sha OR (t.status='superseded' AND t.started_at<o.checked_at))) "
+                f"AND ({changed} OR (t.status='superseded' AND t.started_at<o.checked_at))) "
                 "UPDATE ai_finding_threads AS t SET manifest_id=r.manifest_id,source_created_at=r.created_at,"
                 "status='queued',claim_token='',lease_until=0,available_at=0,finished_at=NULL,error='',delivery=NULL "
                 "FROM ready r WHERE r.precedence=1 AND t.repository=r.repository AND t.pr_number=r.pr_number "
@@ -165,7 +174,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
                     "FROM ai_finding_groups g JOIN ai_finding_threads t ON t.manifest_id=g.manifest_id "
                     "JOIN ai_finding_candidates c ON c.manifest_id=t.manifest_id AND c.candidate_key=t.candidate_key "
                     f"WHERE g.attached=1 AND {_BATCH_READY} AND "
-                    + _NOT_CANCELLED
+                    + _active_group()
                     + " AND NOT EXISTS (SELECT 1 FROM ai_finding_review_members b WHERE "
                     "b.manifest_id=t.manifest_id AND b.candidate_key=t.candidate_key) AND "
                     + _THREAD_READY
@@ -245,7 +254,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
                     + _REVIEW_MEMBERS
                     + "WHERE g.attached=1 AND g.superseded_by='' AND "
                     + f"(c.status='confirmed' OR {_BATCH_READY}) AND "
-                    + _NOT_CANCELLED
+                    + _active_group()
                     + " AND "
                     + _THREAD_READY
                     + " ORDER BY g.last_thread_claimed_at,g.created_at,g.manifest_id,"
@@ -435,7 +444,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
         rows = self.rows(
             "SELECT count(*) FROM ai_finding_threads t JOIN ai_finding_groups g ON g.manifest_id=t.manifest_id "
             "WHERE t.manifest_id=? AND t.claim_token=? AND t.status='running' AND t.lease_until>? "
-            "AND g.attached=1 AND g.superseded_by='' AND " + _NOT_CANCELLED,
+            "AND g.attached=1 AND g.superseded_by='' AND " + _active_group(),
             (manifest_id, token, time.time()),
         )
         return size > 0 and rows[0][0] == size
@@ -451,7 +460,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
                     "UPDATE ai_finding_threads SET lease_until=? WHERE manifest_id=? AND claim_token=? "
                     "AND status='running' AND lease_until>? AND EXISTS (SELECT 1 FROM ai_finding_groups g "
                     "WHERE g.manifest_id=ai_finding_threads.manifest_id AND g.attached=1 AND g.superseded_by='' "
-                    "AND " + _NOT_CANCELLED + ")"
+                    "AND " + _active_group() + ")"
                 ),
                 (now + duration, manifest_id, token, now),
             )
@@ -594,7 +603,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
             self.rows(
                 "SELECT 1 FROM ai_finding_threads t JOIN ai_finding_groups g ON g.manifest_id=t.manifest_id "
                 "WHERE t.manifest_id=? AND t.candidate_key=? AND t.claim_token=? AND t.status='running' "
-                "AND t.lease_until>? AND g.attached=1 AND " + _NOT_CANCELLED,
+                "AND t.lease_until>? AND g.attached=1 AND " + _active_group(),
                 (manifest_id, candidate_key, claim_token, time.time()),
             )
         )
