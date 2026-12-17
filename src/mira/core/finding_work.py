@@ -258,7 +258,10 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
     start = time.monotonic()
 
     def metrics():
+        pair = claim.get("verification_batch")
+        grouped = pair.receipt(claim["candidate_key"]) if pair else None
         return {
+            **({"grouped_verification": grouped} if grouped else {}),
             **(meter.summary() if meter else {}),
             "run_ids": list(meter.runs) if meter else [],
             "duration_ms": round((time.monotonic() - start) * 1000),
@@ -405,6 +408,11 @@ async def _consume_finding(store, app_auth, claim):
                 # Reuse the managed session reservation without sharing the
                 # identity of a worker running the PR's technical review.
                 finding_verification=True,
+                verification_manifest_id=claim["manifest_id"],
+                verification_candidate_key=claim.get("candidate_key"),
+                verification_attempt=claim.get("attempt"),
+                verification_head_sha=pr.head_sha,
+                verification_batch=claim.get("verification_batch"),
                 force_full_review=context.get("force_full_review", True),
                 verification_policy=context.get("verification_policy"),
                 worker=_LAST_REVIEW_WORKER_ID + verifier_worker
@@ -448,6 +456,35 @@ async def _consume_finding(store, app_auth, claim):
         return result
 
     await process_claim(store, claim, verify, meter=meter)
+
+
+async def _consume_turn(store, app_auth, claim):
+    companion = claim.pop("companion", None)
+    if companion is None:
+        return await _consume_finding(store, app_auth, claim)
+
+    from mira.core.finding_batch import FindingPair
+
+    pair = FindingPair()
+
+    async def consume(item):
+        item.update(
+            verifier_worker=claim.get("verifier_worker"),
+            foreground=claim.get("foreground"),
+            verification_batch=pair,
+        )
+        try:
+            await _consume_finding(store, app_auth, item)
+        finally:
+            # Cached or unresolvable evidence can bypass inference entirely.
+            pair.decline()
+
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(consume(claim))
+            tasks.create_task(consume(companion))
+    finally:
+        await pair.close()
 
 
 async def supervise_finding_verification(store, app_auth):
@@ -500,6 +537,7 @@ async def supervise_finding_verification(store, app_auth):
                                 store.claim_finding_verification,
                                 lease_seconds=_LEASE_SECONDS,
                                 lane="new_current" if new_pr_lane else "current",
+                                **({"group_related": True} if review_limits.verify_fast() else {}),
                             )
                             if claim:
                                 claim["foreground"] = True
@@ -514,7 +552,7 @@ async def supervise_finding_verification(store, app_auth):
                         else:
                             turns += 1
                             claim["verifier_worker"] = slot + 1
-                            await _consume_finding(store, app_auth, claim)
+                            await _consume_turn(store, app_auth, claim)
             except Exception as exc:
                 logger.warning("Finding verification worker will resume (%s)", type(exc).__name__)
                 await asyncio.sleep(5)

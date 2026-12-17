@@ -10,6 +10,7 @@ import re
 from collections import defaultdict
 from dataclasses import asdict, replace
 
+from mira.core.citation_recovery import CitationRecovery, relocate_quote
 from mira.core.evidence_sources import (
     _NON_CODE,
     CODE_EXTENSIONS,
@@ -783,6 +784,8 @@ async def _grade(
     discussions=None,
     *,
     reuse=None,
+    recovery=None,
+    first_page=False,
 ):
     directions = (
         "This is one saved candidate. The collection used static Git objects for the exact revision. "
@@ -814,12 +817,14 @@ async def _grade(
             + "\n".join(f"BASE {r.repository}@{r.sha} {r.path}\n{r.excerpt}" for r in history)
         )
     from mira.ai.runtime import FlowProvider
+    from mira.core.finding_batch import grade_finding
 
     # Managed flows own their fair queue, session-acquisition and inference
     # deadlines. A direct provider gets a fresh deadline for this single page.
     critic = indexing_llm or llm
+    grade, repair = recovery.begin_page(refs, directions) if recovery else (None, False)
     key = cached = None
-    if reuse and not history and not discussions:
+    if reuse and not history and not discussions and not grade and not repair:
         store, tree, scope = reuse
         key = _evidence_key(tree, scope, finding, refs, directions)
         if key:
@@ -828,16 +833,25 @@ async def _grade(
         grade = dict(cached["grade"])
         # Revalidate each citation below and derive the current SHA from refs.
         grade["citations"] = [{**c, "sha": tree.sha} for c in grade["citations"]]
-    else:
+    elif not grade:
+        if repair:
+            directions += (
+                "\nThe previous citation on this page did not match the pinned source. "
+                "Reassess this page and return the complete verdict. Copy each quotation "
+                "verbatim from its numbered source line. If the evidence is insufficient, "
+                "use missing_context and identify the precise gap.\n"
+            )
         async with asyncio.timeout(
             None if isinstance(critic, FlowProvider) else _OPERATION_TIMEOUT
         ):
-            grades = await _critique_verdicts(
+            grades = await grade_finding(
+                _critique_verdicts,
                 llm,
                 [finding],
                 None,
                 None,
                 critic,
+                batch_allowed=first_page and not (history or discussions or repair),
                 strict=True,
                 supporting_evidence=directions,
                 audit_verdicts=True,
@@ -864,7 +878,14 @@ async def _grade(
         pin = cite.get("sha") if isinstance(cite, dict) else None
         current = _cited_source(cite, [r for r in refs if not pin or r.sha == pin])
         old = _cited_source(cite, [r for r in history if not pin or r.sha == pin])
+        if not current and not history and recovery and (fixed := relocate_quote(cite, refs)):
+            cite = fixed
+            current = _cited_source(cite, refs)
+            if current:
+                recovery.metrics["relocated_lines"] += 1
         if not (current or old) or "[redacted]" in cite["quote"]:
+            if recovery:
+                await recovery.save_mismatch()
             raise FindingCitationMismatch(
                 "The verifier returned a citation that did not match pinned source."
             )
@@ -915,6 +936,8 @@ async def _grade(
             await asyncio.to_thread(
                 store.save_review_checkpoint, key, {"head_sha": tree.sha, "grade": clean}
             )
+    if recovery:
+        recovery.remember(grade, refs)
     row["carry"] = _cited_lines(cites, refs)
     return row
 
@@ -991,7 +1014,17 @@ def _cited_lines(citations, refs):
 
 
 async def _follow_up(
-    llm, indexing_llm, trees, finding, row, request, history, inspected, anchor, discussions=None
+    llm,
+    indexing_llm,
+    trees,
+    finding,
+    row,
+    request,
+    history,
+    inspected,
+    anchor,
+    discussions=None,
+    recovery=None,
 ):
     original = list(inspected)
     lookups = {}
@@ -1058,6 +1091,7 @@ async def _follow_up(
                 history,
                 note + page.description(),
                 discussions,
+                recovery=recovery,
             )
             inspected.extend(dossier)
             carry = bounded_sources([*row["carry"], *carry], 3000)
@@ -1218,6 +1252,7 @@ async def verify_saved_finding(
                 history=history,
                 side=side,
             )
+        recovery = await CitationRecovery.open(llm, pr, scope, finding, request)
         complete = unit and unit.receipt(_shown_lines(refs)[own, pr.head_sha, path])["complete"]
         if missing_anchor and not complete:
             # An empty or long line cannot be an inline anchor. Resolve the readable
@@ -1280,6 +1315,8 @@ async def verify_saved_finding(
                 note,
                 thread_history,
                 reuse=reuse,
+                recovery=recovery,
+                first_page=True,
             )
             inspected = list(refs)
         row, receipts, followup_limited = await _follow_up(
@@ -1293,6 +1330,7 @@ async def verify_saved_finding(
             inspected,
             unit,
             thread_history,
+            recovery=recovery,
         )
         limited |= followup_limited
         if (
@@ -1337,6 +1375,8 @@ async def verify_saved_finding(
         side=side,
         unit_receipts=receipts,
     )
+    if recovery and any(recovery.metrics.values()):
+        result["citation_recovery"] = recovery.metrics
     if row.get("reused_from_sha"):
         result["reused_from_sha"] = row["reused_from_sha"]
     if thread_history:

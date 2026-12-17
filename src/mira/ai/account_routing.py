@@ -115,6 +115,8 @@ class AccountRoute:
     adaptive: bool = False
     blocked_reason: str = ""
     native_review: bool = False
+    reserved_slot: int | None = None
+    reserved_ms: int = 0
 
     @property
     def credential_id(self) -> str:

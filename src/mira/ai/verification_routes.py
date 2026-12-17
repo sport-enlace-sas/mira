@@ -1,0 +1,167 @@
+"""Let a live verifier take the first eligible turn without racing model calls."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import AsyncGenerator, Callable
+from contextlib import AsyncExitStack, aclosing
+from typing import TYPE_CHECKING
+
+from mira.ai.account_routing import AccountRoute
+from mira.ai.models import FlowNode
+from mira.ai.review_turns import ReviewTurns
+
+if TYPE_CHECKING:
+    from mira.ai.runtime import AIRuntime
+
+Choice = tuple[int, int, FlowNode, AccountRoute]
+
+
+async def _claim(
+    runtime: AIRuntime, lease: AsyncExitStack, candidate: AccountRoute, pr: str, after: float
+) -> int:
+    if after > time.monotonic():
+        await asyncio.sleep(after - time.monotonic())
+    turns = runtime._review_turns.setdefault(
+        candidate.credential_id,
+        ReviewTurns(capacity=runtime.inference_capacity(candidate.connection)),
+    )
+    return await lease.enter_async_context(turns.acquire(pr, background=False, verification=True))
+
+
+async def verification_routes(
+    probes: AsyncGenerator[Choice, None],
+    runtime: AIRuntime,
+    pr: str,
+    run: dict,
+    publish: Callable[[dict], None],
+) -> AsyncGenerator[Choice, None]:
+    """Preserve model and account order for immediate probes, then wait across accounts.
+
+    The router has already excluded denied logins, disabled flows and unassigned
+    profiles. Register only scheduling tickets, never credential leases or inference
+    requests. A quota reset can add a ticket while a longer Claude call is running.
+    """
+    waiting: list[Choice] = []
+    cooling: list[Choice] = []
+
+    def remember_quota(choice: Choice) -> None:
+        # A worker can learn a limit between our probe and the actual lease.
+        # Only revisit a pre-inference quota skip. Never replay model errors.
+        last = run["steps"][-1]
+        route = choice[3]
+        if (
+            route.account_key
+            and last["result"] == "skipped"
+            and last["cause"] == "quota"
+            and not last.get("session_acquired_at")
+        ):
+            if last.get("retry_at"):
+                route.signal = {**route.signal, "until": last["retry_at"]}
+            cooling.append(choice)
+
+    async with aclosing(probes):
+        async for choice in probes:
+            route = choice[3]
+            if route.wait_for_slot:
+                waiting.append(choice)
+                continue
+            yield choice
+            remember_quota(choice)
+
+    blocked_until: dict[str, float] = {}
+    while waiting:
+        started = time.monotonic()
+        # Publish the wait as such even while no single credential owns it.
+        run["verification_wait"] = {
+            "since": time.time(),
+            "accounts": len({x[3].capacity_key for x in waiting}),
+        }
+        publish(
+            {
+                **run,
+                "steps": [
+                    *run["steps"][:-1],
+                    {
+                        **run["steps"][-1],
+                        "phase": "waiting_for_session",
+                        "result": "running",
+                        "cause": "",
+                        "action": "Waiting for the first available verification turn",
+                    },
+                ],
+            }
+        )
+        async with AsyncExitStack() as scope:
+            tickets: dict[str, tuple[asyncio.Task[int], AsyncExitStack, Choice]] = {}
+
+            def register(item: Choice, entries=tickets) -> None:
+                candidate = item[3]
+                key = candidate.capacity_key
+                if key in entries:
+                    # The preferred model may have reset on a queued account.
+                    task, lease, previous = entries[key]
+                    if (
+                        item[0] < previous[0]
+                        and candidate.credential_id == previous[3].credential_id
+                    ):
+                        entries[key] = (task, lease, item)
+                    return
+                lease = AsyncExitStack()
+                scope.push_async_callback(lease.aclose)
+                grant = _claim(runtime, lease, candidate, pr, blocked_until.get(key, 0))
+                entries[key] = (asyncio.create_task(grant), lease, item)
+
+            try:
+                for item in waiting:
+                    register(item)
+                while True:
+                    timeout = None
+                    if cooling:
+                        earliest = min(c[3].signal.get("until") or 0 for c in cooling)
+                        timeout = max(0.1, min(60.0, earliest - time.time()))
+                    done, _ = await asyncio.wait(
+                        [v[0] for v in tickets.values()],
+                        return_when=asyncio.FIRST_COMPLETED,
+                        timeout=timeout,
+                    )
+                    if done:
+                        break
+                    for item in cooling.copy():
+                        route = item[3]
+                        route.signal = await asyncio.to_thread(
+                            runtime.account_router.cooldown, route, item[2].model
+                        )
+                        if (route.signal.get("until") or 0) <= time.time():
+                            cooling.remove(item)
+                            route.wait_for_slot = True
+                            waiting.append(item)
+                            register(item)
+            finally:
+                run.pop("verification_wait", None)
+                for task, _, _ in tickets.values():
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*(v[0] for v in tickets.values()), return_exceptions=True)
+
+            winner, _, selected = next(v for v in tickets.values() if v[0] in done)
+            for task, lease, _ in tickets.values():
+                if task is not winner:
+                    await lease.aclose()
+            waiting.remove(selected)
+            route = selected[3]
+            # A local turn is not a provider lease. Another replica or interactive
+            # test may hold the physical credential. Probe without pinning this PR.
+            route.wait_for_slot = False
+            route.busy = False
+            route.reserved_slot = winner.result()
+            route.reserved_ms = int((time.monotonic() - started) * 1000)
+            route.detail = "first_available_verification_turn"
+            yield selected
+            if route.busy and not run["steps"][-1].get("session_acquired_at"):
+                # Release this turn before backoff. Other accounts remain eligible.
+                blocked_until[route.capacity_key] = time.monotonic() + 5.0
+                waiting.append(selected)
+            else:
+                remember_quota(selected)

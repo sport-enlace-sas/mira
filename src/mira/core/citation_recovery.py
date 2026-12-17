@@ -1,0 +1,152 @@
+"""Retry one verification page while keeping prior checks tied to the same source."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+from dataclasses import asdict
+
+from mira.core.passes import _cited_source, _numbered_source_lines, _verdict_text
+from mira.core.pinned_finding_tree import redact_evidence
+
+logger = logging.getLogger(__name__)
+
+
+def _digest(data) -> str:
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def relocate_quote(citation, refs):
+    """Repair only a line number, never the file, pin, or quote supplied by the verifier."""
+    if not isinstance(citation, dict) or type(citation.get("line")) is not int:
+        return None
+    quote = citation.get("quote")
+    if not isinstance(quote, str) or not 8 <= len(quote.strip()) <= 400 or "[redacted]" in quote:
+        return None
+    locations = {
+        (ref.sha, n)
+        for ref in refs
+        if ref.repository == citation.get("repository")
+        and ref.path == citation.get("path")
+        and citation.get("sha", ref.sha) == ref.sha
+        for n, code in _numbered_source_lines(ref)
+        if code.strip() == quote.strip()
+    }
+    if len(locations) == 1:
+        sha, line = locations.pop()
+        return {**citation, "line": line, "sha": sha}
+    return None
+
+
+class CitationRecovery:
+    """Store no source excerpts. Reread authorized objects and revalidate every citation."""
+
+    def __init__(self, store, key: str, previous: dict):
+        self.store = store
+        self.key = self.page = key
+        self.previous = previous
+        self.pages: dict[str, dict] = {}
+        self.metrics = {"reused_pages": 0, "repair_pages": 0, "relocated_lines": 0}
+
+    @classmethod
+    async def open(cls, llm, pr, scope, finding, request):
+        from mira.ai.runtime import FlowProvider
+        from mira.core.review_limits import verify_fast
+
+        if not verify_fast() or not isinstance(llm, FlowProvider):
+            return None
+        shared = llm.shared
+        identity = [
+            shared.get(k)
+            for k in ("job_id", "verification_manifest_id", "verification_candidate_key")
+        ]
+        if not shared.get("finding_verification") or not all(identity):
+            return None
+        flow = llm.snapshot.get(llm.scenario)
+        if not flow:
+            return None
+        key = "citation-retry-v1:" + _digest(
+            [
+                identity,
+                pr.platform,
+                pr.owner,
+                pr.repo,
+                pr.number,
+                pr.base_sha,
+                pr.head_sha,
+                scope,
+                asdict(finding),
+                request,
+                shared.get("verification_policy"),
+                shared.get("review_strategy"),
+                llm.scenario,
+                flow,
+            ]
+        )
+        store = llm.runtime.store
+        if shared.get("verification_attempt") == 1:
+            return cls(store, key, {})
+        try:
+            prior = await asyncio.to_thread(store.get_review_checkpoint, key)
+        except Exception:
+            logger.warning("Citation recovery unavailable. Checking pinned pages directly.")
+            return None
+        return cls(store, key, prior if isinstance(prior, dict) else {})
+
+    def begin_page(self, refs, directions):
+        # Bind each decision to the entire ordered prompt prefix, including history
+        # and the exact text of every authorized excerpt. Only its hash is stored.
+        self.page = _digest([self.page, directions, [asdict(ref) for ref in refs]])
+        if self.previous.get("retry") == self.page:
+            self.metrics["repair_pages"] += 1
+            return None, True
+        try:
+            grade = self.previous["pages"][self.page]
+            citations = []
+            for index, line, start, length in grade["positions"]:
+                ref = refs[index]
+                code = dict(_numbered_source_lines(ref))[line]
+                citations.append(
+                    {
+                        "repository": ref.repository,
+                        "sha": ref.sha,
+                        "path": ref.path,
+                        "line": line,
+                        "quote": code[start : start + length],
+                    }
+                )
+        except (IndexError, KeyError, TypeError, ValueError):
+            return None, False
+        self.metrics["reused_pages"] += 1
+        return {**grade, "citations": citations}, False
+
+    def remember(self, grade, refs):
+        positions = []
+        for cite in grade["citations"]:
+            ref = _cited_source(cite, refs)
+            if ref is None:
+                return
+            code = dict(_numbered_source_lines(ref))[cite["line"]]
+            quote = cite["quote"].strip()
+            positions.append([refs.index(ref), cite["line"], code.index(quote), len(quote)])
+        self.pages[self.page] = {
+            "basis": grade["basis"],
+            "relation": grade["relation"],
+            "evidence": grade["evidence"],
+            "reason": _verdict_text(redact_evidence(grade["reason"])),
+            "positions": positions,
+        }
+
+    async def save_mismatch(self):
+        # The normal retry budget and queue still govern the next inference.
+        # A failed checkpoint write must not change the classification or its limits.
+        try:
+            await asyncio.to_thread(
+                self.store.save_review_checkpoint,
+                self.key,
+                {"pages": self.pages, "retry": self.page},
+            )
+        except Exception:
+            logger.warning("Citation recovery unavailable. The verifier will recheck the source.")

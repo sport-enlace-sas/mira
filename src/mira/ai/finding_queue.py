@@ -658,7 +658,7 @@ class FindingVerificationQueue:
         return row
 
     def claim_finding_verification(
-        self, *, lease_seconds: float = 120, lane: str = "any"
+        self, *, lease_seconds: float = 120, lane: str = "any", group_related: bool = False
     ) -> dict | None:
         duration = _seconds(lease_seconds, positive=True)
         if lane == "history" and review_limits.latest_only():
@@ -674,57 +674,86 @@ class FindingVerificationQueue:
             row = self._claim_finding_turn(cur, now, lane=lane)
             if row is None:
                 return None
-            manifest_id, job_id, context, key, candidate, attempt, status = row
-            if status == "running":
-                cur.execute(
-                    self.sql(
-                        "UPDATE ai_finding_attempts SET outcome='lease_expired',finished_at=? "
-                        "WHERE manifest_id=? AND candidate_key=? AND attempt=?"
-                    ),
-                    (now, manifest_id, key, attempt),
-                )
-            token = uuid4().hex
-            attempt += 1
-            interruptions = 0
-            if review_limits.latest_only() and attempt > 1:
-                cur.execute(
-                    self.sql(
-                        "SELECT COUNT(*) FROM ai_finding_attempts WHERE manifest_id=? "
-                        "AND candidate_key=? AND outcome='superseded'"
-                    ),
-                    (manifest_id, key),
-                )
-                interruptions = cur.fetchone()[0]
+            claim = self._lease_candidate(cur, row, now, duration)
+            if (
+                group_related
+                and review_limits.verify_fast()
+                and lane in {"current", "new_current"}
+                and claim["attempt"] == 1
+            ):
+                from mira.core.finding_batch import pairing_key
+
+                group = pairing_key(claim["candidate"])
+                if group:
+                    # The manifest fixes the PR, revision, policy and installation.
+                    # Only unstarted work can share this turn. Retry independently.
+                    cur.execute(
+                        self.sql(
+                            "SELECT candidate_key,candidate_data FROM ai_finding_candidates "
+                            "WHERE manifest_id=? AND status='queued' AND attempt=0 AND available_at<=? "
+                            "ORDER BY position LIMIT 32" + self._finding_lock(" SKIP LOCKED")
+                        ),
+                        (claim["manifest_id"], now),
+                    )
+                    for key, candidate in cur.fetchall():
+                        if pairing_key(json.loads(candidate)) == group:
+                            peer = (*row[:3], key, candidate, 0, "queued")
+                            claim["companion"] = self._lease_candidate(cur, peer, now, duration)
+                            break
+            return claim
+
+    def _lease_candidate(self, cur: Any, row: tuple, now: float, duration: float) -> dict:
+        manifest_id, job_id, context, key, candidate, attempt, status = row
+        if status == "running":
             cur.execute(
                 self.sql(
-                    "UPDATE ai_finding_candidates SET status='running',attempt=?,claim_token=?,lease_until=?,"
-                    "started_at=?,finished_at=NULL,error='' WHERE manifest_id=? AND candidate_key=?"
+                    "UPDATE ai_finding_attempts SET outcome='lease_expired',finished_at=? "
+                    "WHERE manifest_id=? AND candidate_key=? AND attempt=?"
                 ),
-                (attempt, token, now + duration, now, manifest_id, key),
+                (now, manifest_id, key, attempt),
             )
+        token = uuid4().hex
+        attempt += 1
+        interruptions = 0
+        if review_limits.latest_only() and attempt > 1:
             cur.execute(
                 self.sql(
-                    "INSERT INTO ai_finding_attempts(manifest_id,candidate_key,attempt,started_at,outcome) "
-                    "VALUES(?,?,?,?,'running')"
+                    "SELECT COUNT(*) FROM ai_finding_attempts WHERE manifest_id=? "
+                    "AND candidate_key=? AND outcome='superseded'"
                 ),
-                (manifest_id, key, attempt, now),
+                (manifest_id, key),
             )
-            cur.execute(
-                self.sql(
-                    "UPDATE ai_finding_groups SET last_claimed_at=?,generation=generation+1 WHERE manifest_id=?"
-                ),
-                (now, manifest_id),
-            )
-            return {
-                "manifest_id": manifest_id,
-                "job_id": job_id,
-                "context": json.loads(context),
-                "candidate_key": key,
-                "candidate": json.loads(candidate),
-                "attempt": attempt,
-                "interruptions": interruptions,
-                "claim_token": token,
-            }
+            interruptions = cur.fetchone()[0]
+        cur.execute(
+            self.sql(
+                "UPDATE ai_finding_candidates SET status='running',attempt=?,claim_token=?,lease_until=?,"
+                "started_at=?,finished_at=NULL,error='' WHERE manifest_id=? AND candidate_key=?"
+            ),
+            (attempt, token, now + duration, now, manifest_id, key),
+        )
+        cur.execute(
+            self.sql(
+                "INSERT INTO ai_finding_attempts(manifest_id,candidate_key,attempt,started_at,outcome) "
+                "VALUES(?,?,?,?,'running')"
+            ),
+            (manifest_id, key, attempt, now),
+        )
+        cur.execute(
+            self.sql(
+                "UPDATE ai_finding_groups SET last_claimed_at=?,generation=generation+1 WHERE manifest_id=?"
+            ),
+            (now, manifest_id),
+        )
+        return {
+            "manifest_id": manifest_id,
+            "job_id": job_id,
+            "context": json.loads(context),
+            "candidate_key": key,
+            "candidate": json.loads(candidate),
+            "attempt": attempt,
+            "interruptions": interruptions,
+            "claim_token": token,
+        }
 
     def renew_finding_claim(
         self, manifest_id: str, candidate_key: str, claim_token: str, *, lease_seconds: float
