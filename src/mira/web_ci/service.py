@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -22,11 +23,80 @@ if TYPE_CHECKING:
     from mira.dashboard.db import AppDatabase
     from mira.platforms.github.auth import GitHubAppAuth
 
+log = logging.getLogger(__name__)
 _WEB_JOBS = {
     "MIRA / Web tests",
     "railway-web / MIRA / Web tests",
     "railway-shadow / MIRA / Web tests",
+    "railway-web / MIRA / Quality tests",
+    "railway-shadow / MIRA / Quality tests",
 }
+_RESERVATIONS = {
+    "MIRA / Reserve Railway",
+    "railway-shadow / MIRA / Reserve Railway",
+    "railway-web / MIRA / Reserve Railway",
+}
+
+
+def _same_attempt(run: Run, job: dict[str, Any]) -> bool:
+    return (
+        job.get("run_id") == run.run_id
+        and job.get("run_attempt") == run.attempt
+        and job.get("head_sha") == run.source
+    )
+
+
+def _state_for_log(value: object) -> str:
+    # Only emit known GitHub states. Never echo the response or request headers.
+    if isinstance(value, str) and value in {
+        "completed",
+        "pending",
+        "queued",
+        "in_progress",
+        "waiting",
+        "requested",
+        "success",
+        "failure",
+        "skipped",
+        "timed_out",
+        "cancelled",
+        "stale",
+    }:
+        return value
+    return "unknown"
+
+
+def _job_rejection(run: Run, jobs: list[dict[str, Any]]) -> str | None:
+    # https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt
+    for name, reason in (("PR source policy", "policy"), ("Select quality suites", "plan")):
+        checks = [job for job in jobs if job.get("name") == name]
+        if (
+            len(checks) != 1
+            or not _same_attempt(run, checks[0])
+            or checks[0].get("status") != "completed"
+            or checks[0].get("conclusion") != "success"
+        ):
+            return reason
+
+    reservations = [job for job in jobs if job.get("name") in _RESERVATIONS]
+    if len(reservations) != 1 or not _same_attempt(run, reservations[0]):
+        return "reservation_identity"
+    # Hosted recovery can skip the JIT job even after a successful reservation.
+    if any(
+        job.get("name") in _WEB_JOBS
+        and _same_attempt(run, job)
+        and job.get("status") == "completed"
+        and job.get("conclusion") in {"skipped", "cancelled"}
+        for job in jobs
+    ):
+        return "tests_skipped_or_cancelled"
+    reservation = reservations[0]
+    status, conclusion = reservation.get("status"), reservation.get("conclusion")
+    if status in ("pending", "queued") and conclusion is None:
+        return "reservation_pending"
+    if (status, conclusion) not in (("in_progress", None), ("completed", "success")):
+        return f"reservation_status conclusion={_state_for_log(conclusion)} status={_state_for_log(status)}"
+    return None
 
 
 @dataclass
@@ -56,9 +126,7 @@ class Current:
             job
             for job in await self.jobs(run, headers)
             if job.get("name") in _WEB_JOBS
-            and job.get("run_id") == run.run_id
-            and job.get("run_attempt") == run.attempt
-            and job.get("head_sha") == run.source
+            and _same_attempt(run, job)
             and job.get("status") == "completed"
             and job.get("runner_id") == runner
             and run.label in (job.get("labels") or [])
@@ -77,54 +145,41 @@ class Current:
     async def __call__(self, run: Run) -> bool:
         token = await self.installation_token()
         headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}
+        reason = await self._rejection(run, headers)
+        if reason == "reservation_pending":
+            # The job may already be requesting a runner while GitHub still lists
+            # it as pending. Recheck the entire attempt once, never admit on that state.
+            await asyncio.sleep(1)
+            reason = await self._rejection(run, headers)
+        if reason:
+            log.warning("MIRA Web CI %s pr=%s rejected reason=%s", run.label, run.pr, reason)
+            return False
+        return True
+
+    async def _rejection(self, run: Run, headers: dict[str, str]) -> str | None:
         url = f"https://api.github.com/repos/{REPO}"
         response = await self.client.get(f"{url}/actions/runs/{run.run_id}", headers=headers)
         workflow = response.raise_for_status().json()
-        # The run can return to queued while other matrix jobs are scheduled.
-        # The reservation itself must still be active or successful below.
+        # Workflow concurrency can leave the global run pending as a job starts.
+        # https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency
         # https://docs.github.com/en/rest/actions/workflow-runs#get-a-workflow-run
+        if workflow.get("id") != run.run_id or workflow.get("run_attempt") != run.attempt:
+            return "workflow_attempt"
+        if workflow.get("conclusion") is not None:
+            return f"workflow_concluded conclusion={_state_for_log(workflow['conclusion'])}"
+        if workflow.get("status") not in ("in_progress", "queued", "pending"):
+            return f"workflow_status status={_state_for_log(workflow.get('status'))}"
         if (
-            workflow.get("run_attempt") != run.attempt
-            or workflow.get("status") not in ("in_progress", "queued")
-            or workflow.get("conclusion") is not None
-            or workflow.get("head_sha") != run.source
+            workflow.get("head_sha") != run.source
             or workflow.get("event") != "pull_request"
             or workflow.get("path") != ".github/workflows/pr-quality-gate.yml"
         ):
-            return False
-        jobs = await self.jobs(run, headers)
-        for name in ("PR source policy", "Select quality suites"):
-            if [job.get("conclusion") for job in jobs if job["name"] == name] != ["success"]:
-                return False
-        # A timed-out reservation cannot schedule the JIT job. Other suites
-        # may still be running. Check the reusable job in the same attempt.
-        # https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run-attempt
-        reservations = [
-            (job.get("status"), job.get("conclusion"))
-            for job in jobs
-            if job["name"]
-            in {
-                "MIRA / Reserve Railway",
-                "railway-shadow / MIRA / Reserve Railway",
-                "railway-web / MIRA / Reserve Railway",
-            }
-        ]
-        if reservations not in ([("in_progress", None)], [("completed", "success")]):
-            return False
-        # The reserve response can be lost after admission. Hosted recovery
-        # skips the JIT job even when the reservation step succeeded.
-        if any(
-            job.get("name") in _WEB_JOBS
-            and job.get("run_id") == run.run_id
-            and job.get("run_attempt") == run.attempt
-            and job.get("head_sha") == run.source
-            and job.get("status") == "completed"
-            and job.get("conclusion") in {"skipped", "cancelled"}
-            for job in jobs
-        ):
-            return False
+            return "workflow_revision_or_source"
+        reason = _job_rejection(run, await self.jobs(run, headers))
+        if reason:
+            return reason
         response = await self.client.get(f"{url}/pulls/{run.pr}", headers=headers)
-        return matches(run, response.raise_for_status().json())
+        return None if matches(run, response.raise_for_status().json()) else "pull_request"
 
 
 @dataclass
