@@ -39,6 +39,54 @@ async def test_destroy_reports_provider_start_only_for_the_confirmed_sandbox(mon
             assert await railway.destroy("vm") is None
 
 
+@pytest.mark.parametrize("still_listed", [0, 2, 100])
+async def test_destroy_polls_only_inventory_until_confirmed_or_bounded(monkeypatch, still_listed):
+    from unittest.mock import AsyncMock
+
+    from mira.web_ci.railway import Railway
+
+    # A successful destroy can precede the sandbox disappearing from the list.
+    # https://docs.railway.com/sandboxes
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT_ID", "review")
+    sleep = AsyncMock()
+    monkeypatch.setattr("asyncio.sleep", sleep)
+    mutations = 0
+    confirmations = 0
+    start = datetime(2026, 12, 17, 4, 13, tzinfo=UTC)
+
+    def respond(request):
+        nonlocal mutations, confirmations
+        data = json.loads(request.content)
+        if "sandboxDestroy(" in data["query"]:
+            mutations += 1
+            assert mutations == 1
+            assert data["variables"] == {"id": "owned", "env": "review"}
+            retired = {"id": "owned", "status": "DESTROYED", "createdAt": start.isoformat()}
+            return httpx.Response(200, json={"data": {"sandboxDestroy": retired}})
+        assert "sandboxes(" in data["query"]
+        assert data["variables"] == {"env": "review"}
+        if mutations:
+            confirmations += 1
+        edges = [{"node": {"id": "other", "status": "RUNNING"}}]
+        if confirmations <= still_listed:
+            edges.append({"node": {"id": "owned", "status": "RUNNING"}})
+        page = {"edges": edges, "pageInfo": {"hasNextPage": False}}
+        return httpx.Response(200, json={"data": {"sandboxes": page}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        railway = Railway(client, "project")
+        if still_listed == 100:
+            with pytest.raises(RuntimeError, match="removal unconfirmed"):
+                await railway.destroy("owned")
+            assert 2 <= confirmations <= 5
+        else:
+            assert await railway.destroy("owned") == start
+            assert confirmations == still_listed + 1
+        assert mutations == 1
+        assert sleep.await_count == confirmations - 1
+        assert sum(call.args[0] for call in sleep.await_args_list) <= 15
+
+
 async def test_create_is_bounded_isolated_and_scoped_to_the_reviewer(monkeypatch):
     from mira.web_ci.railway import Railway
 

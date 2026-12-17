@@ -1,5 +1,6 @@
 """Railway Sandbox lifecycle. Project token only, no inherited service variables."""
 
+import asyncio
 import os
 import time
 from datetime import datetime
@@ -10,7 +11,7 @@ import httpx
 
 # https://docs.railway.com/sandboxes#checkpoints and /sandboxes/http-api
 # A 30 minute guest at full capacity costs under USD 1.01 in compute. The runner
-# stops at 1 GB of observed egress. Reservations survive failure and restart.
+# stops at 1 GB of observed egress. MIRA logs estimates for manual monitoring.
 BACKBOARD = "https://backboard.railway.com"
 CHECKPOINT = "mira-web-v2-9c1297bcf6be"
 # Check the clean guest before asking GitHub for credentials. Repeat those
@@ -175,7 +176,15 @@ class Railway:
             id=vm,
             env=self.environment,
         )
-        if vm in await self.live():
+        # Inventory can lag a successful destroy. Poll only the read, keeping
+        # the queue slot and the original creation time until removal is confirmed.
+        # https://docs.railway.com/sandboxes
+        for delay in (0, 1, 2, 4, 8):
+            if delay:
+                await asyncio.sleep(delay)
+            if vm not in await self.live():
+                break
+        else:
             raise RuntimeError("Sandbox removal unconfirmed")
         # Railway does not expose a destroyedAt value. Use its creation time
         # only when it belongs to the VM whose removal we just confirmed.
