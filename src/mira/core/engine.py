@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 if TYPE_CHECKING:
     from mira.llm.base import LLMProviderProtocol
@@ -1046,16 +1047,30 @@ class ReviewEngine:
         try:
             from mira.providers.github import GitHubProvider
 
+            kwargs: dict[str, Any] = {}
+            if self._version_delivery_guarded and isinstance(self.provider, GitHubProvider):
+                kwargs["can_publish"] = self._can_publish
+                if (
+                    self.trial_arm == "v4"
+                    and self.trace
+                    and self.bot_name
+                    and review_limits.verify_fast()
+                ):
+                    identity = (
+                        f"{self._installation_id}:{pr_info.owner}/{pr_info.repo}:{pr_info.number}:"
+                        f"{pr_info.base_sha}:{pr_info.head_sha}:{self.trace.job_id}:{self.audit_generation}"
+                    )
+                    kwargs["external_id"] = (
+                        "mira-audit:" + hashlib.sha256(identity.encode()).hexdigest()
+                    )
+                    if getattr(self.trace, "interrupted_attempt", 0):
+                        kwargs["recover_app"] = self.bot_name
             return await self.provider.start_check_run(
                 pr_info,
                 title="Code Review In Progress",
                 summary="Mira is analyzing your code changes…",
                 details_url=pr_info.url,
-                **(
-                    {"can_publish": self._can_publish}
-                    if self._version_delivery_guarded and isinstance(self.provider, GitHubProvider)
-                    else {}
-                ),
+                **kwargs,
             )
         except Exception as exc:
             logger.warning("Failed to start check run for %s: %s", pr_info.url, exc)

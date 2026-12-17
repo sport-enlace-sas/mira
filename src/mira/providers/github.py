@@ -871,6 +871,8 @@ class GitHubProvider(BaseProvider):
         summary: str = "",
         details_url: str = "",
         can_publish: Callable[[], bool] | None = None,
+        external_id: str = "",
+        recover_app: str = "",
     ) -> int | None:
         """Create an in-progress check run for the PR head commit.
 
@@ -898,12 +900,42 @@ class GitHubProvider(BaseProvider):
         }
         if details_url:
             payload["details_url"] = details_url
+        if external_id:
+            payload["external_id"] = external_id
         try:
             async with httpx.AsyncClient(timeout=10) as client:
+                resumed_id = None
+                if recover_app and external_id:
+                    response = await client.get(
+                        f"{repo_url}/commits/{pr_info.head_sha}/check-runs",
+                        params={
+                            "check_name": _GITHUB_CHECK_RUN_NAME,
+                            "filter": "all",
+                            "per_page": 100,
+                        },
+                        headers=headers,
+                    )
+                    response.raise_for_status()
+                    for row in response.json().get("check_runs", []):
+                        if (
+                            row.get("external_id") == external_id
+                            and row.get("name") == _GITHUB_CHECK_RUN_NAME
+                            and row.get("head_sha") == pr_info.head_sha
+                            and (row.get("app") or {}).get("slug", "").casefold()
+                            == recover_app.casefold().removesuffix("[bot]")
+                            and row.get("status") == "in_progress"
+                            and not row.get("conclusion")
+                            and type(row.get("id")) is int
+                            and row["id"] > 0
+                        ):
+                            resumed_id = int(row["id"])
+                            break
                 if can_publish is not None and not await audit_write_is_current(
                     client, f"{repo_url}/pulls/{pr_info.number}", headers, pr_info, can_publish
                 ):
                     return None
+                if resumed_id is not None:
+                    return resumed_id
                 resp = await client.post(
                     url,
                     json=payload,
