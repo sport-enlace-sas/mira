@@ -7,8 +7,8 @@ import hashlib
 import json
 import os
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Collection
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Collection, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from itertools import chain
 
@@ -472,6 +472,17 @@ class AccountRouter:
     def slots(self, route: AccountRoute) -> int:
         return self.codex_slots if route.connection["provider"] == "codex-cli" else 1
 
+    @contextmanager
+    def track_demand(self, capacity_key: str) -> Iterator[None]:
+        """Count the reservation only until it releases or yields to a current PR."""
+        self.demand[capacity_key] = self.demand.get(capacity_key, 0) + 1
+        try:
+            yield
+        finally:
+            self.demand[capacity_key] -= 1
+            if not self.demand[capacity_key]:
+                del self.demand[capacity_key]
+
     @asynccontextmanager
     async def inference_slot(
         self, route: AccountRoute, preferred_slot: int | None
@@ -619,16 +630,7 @@ class AccountRouter:
                     route.detail = "model_access"
                 else:
                     route.detail = "available_capacity"
-                capacity_key = route.capacity_key
-                if pooled:
-                    self.demand[capacity_key] = self.demand.get(capacity_key, 0) + 1
-                try:
-                    yield position, index, node, route
-                finally:
-                    if pooled:
-                        self.demand[capacity_key] -= 1
-                        if not self.demand[capacity_key]:
-                            del self.demand[capacity_key]
+                yield position, index, node, route
                 if phase in {"starred", "same_pr"} and pooled and not route.login_failed:
                     tried_starred_accounts.setdefault(index, set()).update(route.identities)
                 if route.busy:

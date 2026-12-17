@@ -1,17 +1,34 @@
-"""Durable Web pilot queue. Reservations never reset on deploy, failure or month change."""
+"""Durable Web pilot queue. Unknown costs retain their reservation across restarts."""
 
+import logging
+import math
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import astuple, dataclass
+from datetime import datetime
 from typing import Any
 
 from mira.db.postgres import connect
 
+log = logging.getLogger(__name__)
 CAP_CENTS = 2000
 PREFLIGHT_CENTS = 850  # USD 7 prior allocation + 1.50 preinstalled image and replay.
 RESERVE_CENTS = 150
 _LOCK = 627012151
 _COLUMNS = "run_id, attempt, pr, source, base, revision"
+
+
+@dataclass(frozen=True)
+class Budget:
+    reserved_cents: int
+    held_cents: int
+    actual_cents: int | None
+    done: int
+    failed: int
+
+    @property
+    def remaining_cents(self) -> int:
+        return CAP_CENTS - PREFLIGHT_CENTS - self.held_cents - (self.actual_cents or 0)
 
 
 @dataclass(frozen=True)
@@ -61,10 +78,45 @@ class Queue:
                 CREATE UNIQUE INDEX IF NOT EXISTS mira_web_ci_singleton
                 ON mira_web_ci (active) WHERE active
             """)
+            db.execute("""
+                ALTER TABLE mira_web_ci
+                    ADD COLUMN IF NOT EXISTS sandbox_created_at timestamptz,
+                    ADD COLUMN IF NOT EXISTS sandbox_removed_at timestamptz,
+                    ADD COLUMN IF NOT EXISTS estimated_cents integer,
+                    ADD COLUMN IF NOT EXISTS web_conclusion text
+            """)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS mira_web_ci_costs (
+                    run_id bigint NOT NULL, attempt integer NOT NULL,
+                    sandbox text NOT NULL UNIQUE,
+                    actual_usd numeric NOT NULL CHECK (actual_usd > 0 AND actual_usd < 'Infinity'::numeric),
+                    evidence text NOT NULL UNIQUE, operator text NOT NULL,
+                    recorded_at timestamptz NOT NULL DEFAULT now(),
+                    PRIMARY KEY (run_id, attempt),
+                    FOREIGN KEY (run_id, attempt) REFERENCES mira_web_ci (run_id, attempt)
+                )
+            """)
+            log.info("MIRA Web CI pilot %s", self._budget(db))
 
-    def _full(self, db: Any) -> bool:
-        spent = db.execute("SELECT COALESCE(sum(reserved_cents),0) FROM mira_web_ci").fetchone()[0]
-        return bool(PREFLIGHT_CENTS + spent + RESERVE_CENTS > CAP_CENTS)
+    def _budget(self, db: Any) -> Budget:
+        # Round each verified gross amount up separately, including overruns.
+        # Joining on the guest as well as the attempt keeps unknowns fully held.
+        row = db.execute("""
+            SELECT COALESCE(sum(q.reserved_cents),0),
+                   COALESCE(sum(GREATEST(q.reserved_cents,q.estimated_cents))
+                            FILTER (WHERE c.actual_usd IS NULL),0),
+                   sum(ceil(c.actual_usd * 100))::bigint,
+                   count(*) FILTER (WHERE q.state='done'),
+                   count(*) FILTER (WHERE q.state='failed')
+            FROM mira_web_ci q LEFT JOIN mira_web_ci_costs c
+              ON (q.run_id,q.attempt,q.sandbox)=(c.run_id,c.attempt,c.sandbox)
+             AND NOT q.active AND q.state IN ('done','failed')
+        """).fetchone()
+        return Budget(*row)
+
+    def budget(self) -> Budget:
+        with connect(self.url) as db:
+            return self._budget(db)
 
     def enqueue(self, run: Run) -> str:
         with self.transaction() as db:
@@ -76,7 +128,15 @@ class Queue:
                 if Run(*row[:6]) != run:
                     return "conflict"
                 return "superseded" if row[7] else str(row[6])
-            if self._full(db):
+            budget = self._budget(db)
+            if budget.remaining_cents < RESERVE_CENTS:
+                log.warning(
+                    "MIRA Web CI %s budget exhausted remaining_cents=%s required_cents=%s %s",
+                    run.label,
+                    budget.remaining_cents,
+                    RESERVE_CENTS,
+                    budget,
+                )
                 return "budget_exhausted"
             if db.execute(
                 "SELECT 1 FROM mira_web_ci WHERE pr=%s AND (run_id,attempt)>(%s,%s)",
@@ -96,7 +156,7 @@ class Queue:
         with self.transaction() as db:
             db.execute("""UPDATE mira_web_ci SET state='expired'
                         WHERE state='queued' AND enqueued_at < now()-interval '150 seconds'""")
-            if self._full(db):
+            if self._budget(db).remaining_cents < RESERVE_CENTS:
                 db.execute("UPDATE mira_web_ci SET state='budget_exhausted' WHERE state='queued'")
                 return None
             row = db.execute(
@@ -184,3 +244,49 @@ class Queue:
 
     def finish(self, run: Run, state: str) -> None:
         self.update(run, "state=%s, active=false", "state IN ('starting','ready')", state)
+
+    def destroyed(self, run: Run, vm: str, created: datetime | None, removed: datetime) -> None:
+        # https://docs.railway.com/sandboxes#pricing
+        # Full-size 24 vCPU / 24 GB at 926 / 463 micro-USD per minute, plus
+        # 1 GB egress. An estimate can increase a hold but never lower one.
+        estimate = None
+        if created and created < removed:
+            minutes = math.ceil((removed - created).total_seconds() / 60)
+            estimate = math.ceil(minutes * 24 * (926 + 463) / 10_000) + 5
+        self.update(
+            run,
+            """sandbox_created_at=COALESCE(sandbox_created_at,%s),
+               sandbox_removed_at=COALESCE(sandbox_removed_at,%s),
+               estimated_cents=COALESCE(estimated_cents,%s)""",
+            "sandbox=%s",
+            created,
+            removed,
+            estimate,
+            vm,
+        )
+
+    def report(self, run: Run, conclusion: str | None) -> None:
+        # Runner shutdown and the test result are independent, including
+        # when the GitHub jobs API is temporarily unavailable.
+        with connect(self.url) as db:
+            row = db.execute(
+                """
+                UPDATE mira_web_ci SET web_conclusion=COALESCE(web_conclusion,%s)
+                WHERE (run_id,attempt)=(%s,%s) AND NOT active
+                RETURNING state, web_conclusion,
+                    CASE WHEN sandbox_removed_at > sandbox_created_at THEN
+                        ceil(extract(epoch FROM sandbox_removed_at-sandbox_created_at)) END,
+                    estimated_cents, reserved_cents
+            """,
+                (conclusion, *run.key),
+            ).fetchone()
+            if row:
+                budget = self._budget(db)
+                log.info(
+                    "MIRA Web CI %s runner=%s web_conclusion=%s sandbox_seconds=%s "
+                    "estimated_cents=%s reserved_cents=%s pilot_remaining_cents=%s %s",
+                    run.label,
+                    *row,
+                    budget.remaining_cents,
+                    budget,
+                )

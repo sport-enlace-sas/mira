@@ -20,6 +20,7 @@ from mira.config import MiraConfig, RelatedReviewContract
 from mira.core import promotion, review_evidence
 from mira.core.batch_checkpoints import V4_REVISION, BatchCheckpoints, checkpoint_prefix
 from mira.core.chunker import chunk_files
+from mira.core.ci_snapshot import checks_url, read_ci
 from mira.core.context import expand_context
 from mira.core.diff_parser import parse_diff
 from mira.core.ensemble import merge_ensemble_runs
@@ -847,7 +848,13 @@ class ReviewEngine:
 
     @staticmethod
     def _progress_markdown(pr_info: PRInfo, marker: str, body: str) -> str:
-        return f"{marker}\n## Mira Audit · `{pr_info.head_sha[:12]}`\n\n{body}"
+        url = checks_url(f"{pr_info.owner}/{pr_info.repo}", pr_info.number, pr_info.head_sha)
+        tests = (
+            f"[🧪 Tests & CI for this commit]({url}) · Independent of the review below.\n\n"
+            if url and pr_info.platform == "github"
+            else ""
+        )
+        return f"{marker}\n## Mira Audit · `{pr_info.head_sha[:12]}`\n\n{tests}{body}"
 
     async def _track_stage(self, stage: str, work: Awaitable[_T]) -> _T:
         return await self.trace.track(stage, work) if self.trace else await work
@@ -2354,6 +2361,9 @@ class ReviewEngine:
                     fallback_used = self.llm.fallback_attempted
                     provider_used = self.llm.shared.get("last_success_provider", "unknown")
                 markdown = build_compact_audit_report(
+                    ci_status=await read_ci(self.provider, pr_info)
+                    if report_scope == pr_info.head_sha
+                    else None,
                     head_sha=report_scope,
                     previous_sha=previous_reviewed_sha,
                     walkthrough=compact_walkthrough,
@@ -4040,6 +4050,8 @@ class ReviewEngine:
                         summary=summary_text,
                         behavior=behavior,
                     )
+                except ReviewBatchHandoff:
+                    raise
                 except StructuredOutputError as exc:
                     logger.warning(
                         "Chunk %d/%d structured-output failure: %s",

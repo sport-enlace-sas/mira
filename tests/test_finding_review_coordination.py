@@ -41,7 +41,7 @@ def stores(tmp_path):
         db._sqlite_conn.close()
 
 
-def admit(stores, manifest, titles, *, number=7):
+def admit(stores, manifest, titles, *, number=7, consolidated=False):
     db, store, _ = stores
     pr = PRInfo("Review", "", "main", "feature", "", number, "acme", "jobs", "a" * 40, "b" * 40)
     db.enqueue_review_job(
@@ -72,9 +72,10 @@ def admit(stores, manifest, titles, *, number=7):
             for title in titles
         ]
     )
-    store.enqueue_finding_verifications(
-        original, {"pr": asdict(pr), "job_id": job, "installation_id": 42}, records
-    )
+    context = {"pr": asdict(pr), "job_id": job, "installation_id": 42}
+    if consolidated:
+        context["delivery_mode"] = "consolidated"
+    store.enqueue_finding_verifications(original, context, records)
     store.attach_finding_delivery(manifest, comment_id=number)
     return list(records)
 

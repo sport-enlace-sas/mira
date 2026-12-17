@@ -46,9 +46,18 @@ class ReviewTurns:
         return bool(self._active) and all(entry[3] == pr for entry in self._active.values())
 
     def _grant(self) -> None:
-        if len(self._active) >= self.capacity:
-            return
-        while self.foreground or self.background:
+        while len(self._active) < self.capacity and (self.foreground or self.background):
+            # A foreground batch may own a slot or be waking at its phase gate
+            # without a ready ticket. Leave spare capacity for the live PR.
+            if (
+                not self.foreground
+                and current_first()
+                and (
+                    any(not entry[2] for entry in self._active.values())
+                    or any(not key[1] for key in self._users)
+                )
+            ):
+                return
             now = self._clock()
             # Age is a guard for the next available turn, never a promise to
             # interrupt a running CLI. Keep alternating when both lanes are old.
@@ -90,7 +99,6 @@ class ReviewTurns:
             self.last[background] = pr
             self.turn += 1
             ticket.set_result(slot)
-            return
         # An idle session carries no credit or debt into the next busy period.
         if not self._active:
             self._credit = 0.0
@@ -123,6 +131,9 @@ class ReviewTurns:
             self._users[key] -= 1
             if not self._users[key]:
                 del self._users[key], self._admission[key]
+            if self.background:
+                # The last live gate may have released or been cancelled.
+                self._grant()
 
     @asynccontextmanager
     async def _ticket(self, pr: str, background: bool, rank: int, wait: bool) -> AsyncIterator[int]:

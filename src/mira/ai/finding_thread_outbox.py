@@ -34,11 +34,11 @@ CREATE TABLE IF NOT EXISTS ai_finding_review_members (
 );
 """
 
-# Only new, explicitly grouped audits wait. Existing in-flight receipts keep
-# their original publication semantics, including resuming a lost response.
+# Managed audits hold questions until verification settles. Older manifests
+# retain their original batches so a retry can reconcile a lost response.
 _BATCH_READY = (
     "(g.finished_count=g.candidate_count OR NOT EXISTS "
-    "(SELECT 1 FROM ai_finding_batches batch WHERE batch.manifest_id=g.manifest_id)) AND "
+    "(SELECT 1 FROM ai_finding_batches batch WHERE batch.manifest_id=g.manifest_id))"
 )
 _THREAD_READY = (
     "c.status IN ('confirmed','inconclusive') AND "
@@ -164,8 +164,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
                     "g.check_run_id,c.candidate_key,c.candidate_data,c.status,c.verdict,t.attempt "
                     "FROM ai_finding_groups g JOIN ai_finding_threads t ON t.manifest_id=g.manifest_id "
                     "JOIN ai_finding_candidates c ON c.manifest_id=t.manifest_id AND c.candidate_key=t.candidate_key "
-                    "WHERE g.attached=1 AND "
-                    + _BATCH_READY
+                    f"WHERE g.attached=1 AND {_BATCH_READY} AND "
                     + _NOT_CANCELLED
                     + " AND NOT EXISTS (SELECT 1 FROM ai_finding_review_members b WHERE "
                     "b.manifest_id=t.manifest_id AND b.candidate_key=t.candidate_key) AND "
@@ -239,12 +238,13 @@ class FindingThreadOutbox(FindingVerificationQueue):
             self._restore_current_finding_threads(cur, now)
             cur.execute(
                 self.sql(
-                    "SELECT g.manifest_id,g.job_id,g.repository,g.pr_number,g.base_sha,g.head_sha,g.context_data,b.review_marker,t.attempt "
+                    "SELECT g.manifest_id,g.job_id,g.repository,g.pr_number,g.base_sha,g.head_sha,g.context_data,b.review_marker,t.attempt,"
+                    f"{_BATCH_READY} AS batch_ready "
                     "FROM ai_finding_groups g JOIN ai_finding_threads t ON t.manifest_id=g.manifest_id "
                     "JOIN ai_finding_candidates c ON c.manifest_id=t.manifest_id AND c.candidate_key=t.candidate_key "
                     + _REVIEW_MEMBERS
                     + "WHERE g.attached=1 AND g.superseded_by='' AND "
-                    + _BATCH_READY
+                    + f"(c.status='confirmed' OR {_BATCH_READY}) AND "
                     + _NOT_CANCELLED
                     + " AND "
                     + _THREAD_READY
@@ -257,12 +257,26 @@ class FindingThreadOutbox(FindingVerificationQueue):
             group = cur.fetchone()
             if group is None:
                 return None
-            manifest, job, repo, number, base, head, context, marker, prior_attempts = group
+            (
+                manifest,
+                job,
+                repo,
+                number,
+                base,
+                head,
+                context,
+                marker,
+                prior_attempts,
+                batch_ready,
+            ) = group
             batch_scope = "b.review_marker=?"
             if marker is None:
                 batch_scope = "b.review_marker IS NULL AND " + (
                     "t.attempt>0" if prior_attempts else "t.attempt=0"
                 )
+            if not batch_ready:
+                # The group lock freezes this decision for the whole claim, including retries.
+                batch_scope += " AND c.status='confirmed'"
             cur.execute(
                 self.sql(
                     "SELECT t.candidate_key,c.candidate_data,c.status,c.verdict,t.attempt,t.delivery "
@@ -378,6 +392,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
                 "head_sha": head,
                 "context": json.loads(context),
                 "entries": entries,
+                "verification_in_progress": not batch_ready,
                 "claim_token": token,
                 "review_marker": marker,
                 "attempt": max(entry["attempt"] for entry in entries),

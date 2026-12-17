@@ -60,6 +60,54 @@ async def test_current_pr_rechecks_attempt_before_admission():
     auth.get_installation_token.assert_awaited_once_with(45)
 
 
+async def test_web_result_is_bound_to_completed_attempt_and_runner():
+    import httpx
+
+    from mira.web_ci.queue import Run
+    from mira.web_ci.service import Current
+
+    run = Run(1001, 2, 12, "a" * 40, "b" * 40, "c" * 40)
+    db = Mock()
+    db.get_repo.return_value = SimpleNamespace(installation_id=12)
+    auth = Mock()
+    auth.get_installation_token = AsyncMock(return_value="app")
+    job = {
+        "name": "railway-web / MIRA / Web tests",
+        "run_id": 1001,
+        "run_attempt": 2,
+        "head_sha": run.source,
+        "status": "completed",
+        "conclusion": "success",
+        "runner_id": 7,
+        "labels": [run.label],
+    }
+    jobs = [job]
+
+    def respond(request):
+        assert request.url.path.endswith("/actions/runs/1001/attempts/2/jobs")
+        assert request.headers["Authorization"] == "Bearer app"
+        return httpx.Response(200, json={"jobs": jobs})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        current = Current(client, db, auth)
+        assert await current.conclusion(run, 7) == "success"
+        job["conclusion"] = "failure"
+        assert await current.conclusion(run, 7) == "failure"
+        for change in (
+            {"name": "Unrelated / MIRA / Web tests"},
+            {"status": "in_progress"},
+            {"run_attempt": 1},
+            {"runner_id": 8},
+            {"labels": ["other"]},
+            {"head_sha": run.revision},
+            {"run_id": 2},
+        ):
+            jobs = [job | change]
+            assert await current.conclusion(run, 7) is None
+        jobs = [job, job]
+        assert await current.conclusion(run, 7) is None
+
+
 @pytest.mark.parametrize("workflow_status", ["in_progress", "queued"])
 async def test_official_plan_and_policy_for_the_attempt_are_required(workflow_status):
     import httpx

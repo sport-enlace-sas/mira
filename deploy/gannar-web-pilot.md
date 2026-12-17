@@ -32,9 +32,28 @@ La [imagen guardada de Railway](https://docs.railway.com/sandboxes#checkpoints) 
 
 ## Presupuesto y capacidad
 
-El [presupuesto](../src/mira/web_ci/queue.py) combina la preparación ya reservada con los intentos contabilizados en la base de datos. El límite acumulado es US$20. Se mantienen US$8,50 para la preparación y las mediciones supervisadas de los PR #1466 y #1474, incluidas las dos imágenes. Cada ejecución automática reserva US$1,50. En total caben siete intentos antes de agotar la capacidad. El dólar restante no alcanza para otro intento. La suma incluye las reservas persistidas antes del último despliegue. Los fallos consumen reserva y los reenvíos del mismo intento no crean otra. No borrar filas, rotar la base ni reiniciar el presupuesto durante el piloto.
+El [presupuesto](../src/mira/web_ci/queue.py) tiene un límite acumulado de US$20. Se mantienen US$8,50 para la preparación y las mediciones supervisadas de los PR #1466 y #1474, incluidas las dos imágenes. Cada intento automático, incluidos los reintentos, requiere US$1,50 disponibles. Después de siete intentos sin conciliar quedan US$1 y MIRA responde `budget_exhausted`. Un fallo, un cambio de mes o un despliegue conserva las reservas. Los reenvíos del mismo intento no crean otra. No borrar filas, rotar la base ni reiniciar el presupuesto durante el piloto.
 
 Cada lote usa una sola máquina de hasta 24 vCPU y 24 GB, el [máximo estándar de Pro](https://docs.railway.com/sandboxes#sandbox-size). A plena carga, 30 minutos suponen aproximadamente US$1 de cómputo según las [tarifas de Sandbox](https://docs.railway.com/sandboxes#pricing). El supervisor limita la ejecución, vigila el tráfico enviado por la interfaz y detiene el runner al alcanzar 1 GB observado. La VM tiene un plazo de inactividad de dos minutos. La reserva es conservadora y no equivale a una garantía de facturación individual. El control de gasto del espacio de trabajo abarca otros servicios. No reducirlo para este ensayo.
+
+### Lectura y conciliación
+
+Al iniciar el supervisor, la migración agrega campos opcionales a `mira_web_ci` y crea `mira_web_ci_costs`. No reconstruye tiempos ni importes históricos. Los registros de MIRA muestran los siguientes datos.
+
+- `runner=done` y `runner=failed` describen el cierre de la máquina. `web_conclusion` procede del trabajo Web completado en GitHub para ese intento, SHA y runner. Un dato ausente queda desconocido.
+- `sandbox_seconds` mide desde `createdAt` de Railway hasta que MIRA confirma la retirada. Incluye la demora de confirmación. `estimated_cents` supone minutos completos a plena carga y 1 GB de salida. Una estimación superior a la reserva aumenta la retención. Una inferior mantiene la reserva completa.
+- `reserved_cents` conserva las reservas originales. `held_cents` suma las retenciones pendientes. `actual_cents` suma únicamente cargos brutos conciliados, redondeados al centavo superior por máquina. Sin cargos confirmados se muestra `None`. El saldo descuenta de US$20 la preparación, las retenciones pendientes y los cargos conciliados.
+
+La consulta de uso del proyecto devuelve métricas agregadas sin identificador de máquina verificable. Mantener la reserva si falta evidencia individual del coste bruto completo antes de créditos o descuentos. Evitar repartir la factura del proyecto por duración o por número de intentos.
+
+Solo un operador autorizado que haya verificado el importe y la referencia única del cargo en Railway puede conciliar. En el entorno protegido de MIRA, con las mismas variables del servicio, revisar primero la vista previa.
+
+```bash
+python -m mira.web_ci.reconcile --run-id "$RUN_ID" --attempt "$ATTEMPT" \
+  --sandbox "$VM" --gross-usd "$GROSS_USD" --evidence "$BILLING_LINE_ID" --operator "$OPERATOR"
+```
+
+La consulta confirma que Railway registra la VM como destruida en el entorno correcto. El operador verifica el importe por separado y aporta una referencia sin secretos. La vista previa muestra el saldo actual y el importe propuesto. Únicamente con autorización para registrar el cargo, repetir con `--apply`. Cada cargo se guarda una vez con su identificador, operador y fecha. Una reserva activa, una creación incierta, una discrepancia o una referencia repetida impiden la operación. La conciliación conserva la reserva original para auditoría y contabiliza también los sobrecostes.
 
 ## Operación
 

@@ -9,6 +9,7 @@ import logging
 import re
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import asdict
 from typing import Any
 
@@ -19,6 +20,23 @@ from mira.models import FileDiff, PRInfo, ReviewComment, Severity
 logger = logging.getLogger(__name__)
 
 V4_REVISION = "v4-hybrid-1"
+
+# Only the owning task may withdraw its batch from the drain barrier. An
+# ensemble child inherits the context, but has no independent batch to yield.
+_waiting: ContextVar[tuple[BatchCheckpoints, asyncio.Task | None] | None] = ContextVar(
+    "waiting_review_batch", default=None
+)
+
+
+def waiting_batch() -> BatchCheckpoints | None:
+    entry = _waiting.get()
+    return entry[0] if entry and entry[1] is asyncio.current_task() else None
+
+
+def mark_inference_started() -> None:
+    # A started batch (including an agentic transcript) must finish and save.
+    if _waiting.get() is not None:
+        _waiting.set(None)
 
 
 def checkpoint_prefix(
@@ -69,6 +87,34 @@ class BatchCheckpoints:
 
     @asynccontextmanager
     async def batch(self):
+        await self._drain_if_requested()
+        self._enter()
+        token = _waiting.set((self, asyncio.current_task()))
+        try:
+            yield
+        finally:
+            _waiting.reset(token)
+            self._leave()
+
+    def _enter(self) -> None:
+        self._active += 1
+        self._idle.clear()
+
+    def _leave(self) -> None:
+        self._active -= 1
+        if not self._active:
+            self._idle.set()
+
+    async def yield_turn(self) -> None:
+        """Drain siblings after releasing the session, without waiting on ourselves."""
+        self._leave()
+        try:
+            await self._drain_if_requested()
+        finally:
+            # Balance batch() even if cancelled. If saving failed, keep running.
+            self._enter()
+
+    async def _drain_if_requested(self) -> None:
         if self._handoff_task is not None or self._should_yield():
             await self._idle.wait()
             if self._handoff_task is None and self._should_yield():
@@ -77,17 +123,12 @@ class BatchCheckpoints:
                 self._handoff_task = asyncio.create_task(self.save_continuation())
             if self._handoff_task is not None and await self._handoff_task:
                 raise ReviewBatchHandoff("Historical review drained its active batches")
-        self._active += 1
-        self._idle.clear()
-        try:
-            yield
-        finally:
-            self._active -= 1
-            if not self._active:
-                self._idle.set()
 
     def _should_yield(self) -> bool:
         return bool(not self._save_failed and self._handoff_requested and self._handoff_requested())
+
+    def turn_should_yield(self) -> bool:
+        return bool(self._handoff_key and self._should_yield())
 
     async def save_continuation(self) -> bool:
         return bool(

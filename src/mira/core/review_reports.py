@@ -9,6 +9,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from urllib.parse import quote
 
+from mira.core.ci_snapshot import CIStatus
 from mira.core.diff_parser import parse_diff
 from mira.core.review_surfaces import (
     app_root_for_path,
@@ -1833,12 +1834,49 @@ def _technical_cover(
     else:
         state = "✅ Review complete"
     counts = manifest["counts"]
+    eligible = counts["reviewed"] + counts["pending"] + counts["failed"]
+    coverage = (
+        f"{counts['reviewed']} of {eligible} eligible files reviewed · {counts['ignored']} ignored"
+    )
+    if not manifest.get("inventory_complete"):
+        coverage += " · inventory incomplete"
+    if counts["pending"] or counts["failed"]:
+        coverage += f" · {counts['pending']} pending · {counts['failed']} failed"
+    if queue_counts:
+        verification_status = (
+            f"{finding_progress_text(queue_counts)} · {finding_counts_text(queue_counts)}"
+        )
+    elif manifest.get("verification_pending") or pending:
+        verification_status = "Verification pending"
+    elif open_items:
+        verification_status = (
+            f"{len(open_items)} open · {len(groups['prior'])} from previous reviews"
+        )
+    elif scope_failed:
+        verification_status = "Review incomplete"
+    else:
+        verification_status = "No open findings"
+    ci_status = manifest.get("_ci_status")
+    if not isinstance(ci_status, CIStatus):
+        ci_status = CIStatus()
     lines = [
         f"**{verdict.approval_label}** · **{state}** · **Approval confidence {verdict.score}/5**",
         "",
-        f"**File coverage** · {counts['reviewed']} reviewed · {counts['pending']} pending · {counts['failed']} failed",
+        f"| Review area | Result for `{manifest['head_sha'][:12]}` |",
+        "| --- | --- |",
+        f"| 🧪 **Tests & CI** | {ci_status.markdown(manifest)} |",
+        f"| 📂 **Diff coverage** | {coverage} |",
+        f"| 🔎 **Finding verification** | {verification_status} |",
+        "",
         *_approval_actions(verdict, manifest),
     ]
+    if ci_status.state in {"failed", "incomplete"}:
+        lines.extend(
+            [
+                "",
+                f"**CI {ci_status.state}.** Resolve the checks before merging. The score reflects code review only.",
+            ]
+        )
     if open_items:
         primary = (blockers or open_items)[0]
         lines.extend(
@@ -1855,8 +1893,6 @@ def _technical_cover(
             and not re.search(r"https?:|#[0-9]+|\.\w+:\d", primary.reason)
         ):
             lines.extend(["", _public_prose(primary.reason, 240)])
-    elif not incomplete and verdict.approval_allowed:
-        lines.extend(["", "No open findings."])
     candidates = verification.get("verdicts", [])
     preview = [row for row in candidates if row.get("queue_status") == "inconclusive"]
     label = "Possible finding"
@@ -2190,7 +2226,6 @@ def replace_finding_verification(
             failure_notice=baseline.get("failure_notice", ""),
         ),
         "",
-        f"**Finding verification** · {finding_progress_text(queue_counts)} · {finding_counts_text(queue_counts)}",
     ]
     if queue.get("retrying"):
         lines.append(f"{queue['retrying']} scheduled for retry after a technical error.")
@@ -2329,8 +2364,11 @@ def build_compact_audit_report(
     previously_resolved_ids: set[str] | None = None,
     technical_verdict: TechnicalVerdict | None = None,
     product_summary: str = "",
+    ci_status: CIStatus | None = None,
 ) -> str:
     """Render one high-signal, immutable audit comment for a reviewed SHA."""
+    if ci_status and coverage_manifest and coverage_manifest.get("head_sha") == head_sha:
+        coverage_manifest = {**coverage_manifest, "_ci_status": ci_status}
     cover = [audit_comment_marker(head_sha, marker_base_sha), "## 🧭 What this PR changes", ""]
     parts = [f"## Mira Audit · `{head_sha[:12]}`"]
     if coverage_manifest is not None:

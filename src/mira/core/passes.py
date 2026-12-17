@@ -21,7 +21,7 @@ from mira.config import load_config
 from mira.core.batch_checkpoints import BatchCheckpoints
 from mira.core.related_review_context import RelatedContext
 from mira.dashboard.models_config import llm_config_for
-from mira.exceptions import ResponseParseError, StructuredOutputError
+from mira.exceptions import ResponseParseError, ReviewBatchHandoff, StructuredOutputError
 from mira.llm import create_llm
 from mira.llm.base import LLMProviderProtocol
 from mira.llm.prompts.review import (
@@ -376,6 +376,8 @@ async def agentic_review_loop(
     for hop in range(max_hops):
         try:
             msg = await llm.complete_agentic(convo, tools=tools)
+        except ReviewBatchHandoff:
+            raise
         except Exception as exc:
             logger.warning("Agentic hop %d failed: %s", hop + 1, exc)
             error = f"{type(exc).__name__}: {_response_excerpt(str(exc))}"
@@ -694,6 +696,8 @@ async def _security_scan_once(
                     result.hit_hop_cap,
                     result.error or "no structured output",
                 )
+        except ReviewBatchHandoff:
+            raise
         except Exception as exc:
             logger.warning(
                 "Security pass agentic loop failed (%s); falling back to one-shot",
@@ -709,6 +713,8 @@ async def _security_scan_once(
                 temperature=0.0,
                 force_tool="submit_review",
             )
+    except ReviewBatchHandoff:
+        raise
     except Exception as exc:
         # Retry on the main LLM rather than drop the security pass entirely.
         if (
@@ -830,6 +836,8 @@ async def dependency_review_pass(
             temperature=0.0,
             force_tool="submit_review",
         )
+    except ReviewBatchHandoff:
+        raise
     except Exception as exc:
         # Retry on the main LLM rather than drop the pass entirely.
         if (

@@ -1,4 +1,5 @@
 import asyncio
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, Mock, call
 
 import pytest
@@ -36,6 +37,24 @@ async def test_ready_only_after_registration_and_cleanup_before_release():
     w.railway.destroy.assert_awaited_once_with("vm-1")
     w.runners.remove.assert_awaited_once_with(77)
     w.queue.finish.assert_called_once_with(RUN, "done")
+
+
+async def test_test_conclusion_lookup_cannot_block_capacity_release():
+    w = worker()
+    start = datetime(2026, 12, 17, tzinfo=UTC)
+    w.railway.destroy.return_value = start
+
+    async def failed_lookup(run, runner):
+        w.queue.finish.assert_called_once_with(RUN, "done")
+        assert (run, runner) == (RUN, 77)
+        raise TimeoutError("GitHub unavailable")
+
+    w.conclusion = failed_lookup
+    await w.execute(RUN)
+    run, vm, created, removed = w.queue.destroyed.call_args.args
+    assert (run, vm, created) == (RUN, "vm-1", start)
+    assert removed.tzinfo == UTC
+    w.queue.report.assert_called_once_with(RUN, None)
 
 
 async def test_cancel_destroys_runner_and_vm():

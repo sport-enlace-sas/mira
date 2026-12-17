@@ -1,6 +1,7 @@
 import hashlib
 import json
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -9,6 +10,33 @@ import pytest
 from mira.web_ci.queue import Run
 
 RUN = Run(100, 3, 28, "a" * 40, "b" * 40, "c" * 40)
+
+
+async def test_destroy_reports_provider_start_only_for_the_confirmed_sandbox(monkeypatch):
+    from mira.web_ci.railway import Railway
+
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT_ID", "review")
+    sandbox = {"id": "vm", "status": "RUNNING", "createdAt": "2026-12-17T01:47:07.946Z"}
+    mutation = {"id": "vm", "status": "DESTROYED", "createdAt": sandbox["createdAt"]}
+
+    def respond(request):
+        request_data = json.loads(request.content)
+        if "sandboxDestroy(" in request_data["query"]:
+            assert "createdAt" in request_data["query"]
+            assert request_data["variables"] == {"id": "vm", "env": "review"}
+            sandbox["status"] = "DESTROYED"
+            return httpx.Response(200, json={"data": {"sandboxDestroy": mutation}})
+        page = {"edges": [{"node": sandbox}], "pageInfo": {"hasNextPage": False}}
+        return httpx.Response(200, json={"data": {"sandboxes": page}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        railway = Railway(client, "project")
+        assert await railway.destroy("vm") == datetime(2026, 12, 17, 1, 47, 7, 946000, tzinfo=UTC)
+        assert await railway.destroy("vm") is None
+        for timestamp in (None, "not a timestamp", "2026-12-17T01:47:07"):
+            mutation["createdAt"] = timestamp
+            sandbox["status"] = "RUNNING"
+            assert await railway.destroy("vm") is None
 
 
 async def test_create_is_bounded_isolated_and_scoped_to_the_reviewer(monkeypatch):
