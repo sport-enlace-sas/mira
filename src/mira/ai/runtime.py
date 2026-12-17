@@ -34,7 +34,8 @@ from mira.ai.review_turns import ReviewTurns
 from mira.ai.store import AIStore, ConflictError, CredentialNotFound, new_id
 from mira.config import LLMConfig, load_config
 from mira.core.batch_checkpoints import mark_inference_started, waiting_batch
-from mira.exceptions import CoverageStage, LLMError, ReviewBatchHandoff
+from mira.core.review_limits import latest_only
+from mira.exceptions import CoverageStage, LLMError, ReviewBatchHandoff, ReviewSnapshotChanged
 from mira.llm.utils import OUTPUT_LANGUAGE
 
 _runtime: AIRuntime | None = None
@@ -64,6 +65,8 @@ async def _revalidate_turn(
     if historical is None:
         return False
     latest = bool(await asyncio.to_thread(historical))
+    if latest and latest_only():
+        raise ReviewSnapshotChanged("This revision no longer owns the review")
     batch = waiting_batch()
     if (archived is not None and archived != latest) or (
         latest and batch and await asyncio.to_thread(batch.turn_should_yield)
@@ -873,9 +876,10 @@ class FlowProvider:
                                 step.get("turn_wait_ms", 0) + step["credential_wait_ms"]
                             )
 
-                        if not renewal:
+                        if not renewal or latest_only():
                             # The account or credential can have its own cross-process wait.
                             await _revalidate_turn(historical, archived)
+                        if not renewal:
                             if self.scenario == "learning":
                                 run["budget_lane"] = "learning"
                             elif archived:
@@ -912,7 +916,7 @@ class FlowProvider:
                     if shared_revision is not None:
                         self.runtime.broker.touch_shared(active_id, shared_revision)
                     return result
-                except (CredentialNotFound, _RouteUnavailable, _RequeueTurn):
+                except (CredentialNotFound, _RouteUnavailable, _RequeueTurn, ReviewSnapshotChanged):
                     raise
                 except Exception as error:
                     if renewal == 0 and metadata.get("renewable") and classify(error)[0] == "auth":
@@ -1247,6 +1251,10 @@ class FlowProvider:
                         self.shared["last_success_model"] = node.model
                         run["status"] = "success"
                         return result
+                    except ReviewSnapshotChanged:
+                        step.update(result="cancelled", phase="finished", cause="superseded")
+                        run["status"] = "cancelled"
+                        raise
                     except ReviewBatchHandoff:
                         step.update(result="skipped", phase="finished", cause="history_handoff")
                         run["status"] = "cancelled"

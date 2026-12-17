@@ -49,6 +49,11 @@ def current_first() -> bool:
     return os.getenv("MIRA_CURRENT_FIRST") == "1"
 
 
+def latest_only() -> bool:
+    """Keep immutable evidence, but retire work for displaced GitHub revisions."""
+    return os.getenv("MIRA_LATEST_ONLY") == "1"
+
+
 def live_work(*, with_ai: bool) -> str:
     """Do not let a paused merge or a future retry hold the historical queue."""
     now = int(time.time() * 1000) / 1000
@@ -65,6 +70,8 @@ def live_work(*, with_ai: bool) -> str:
 
 
 def history_allowed(*, with_ai: bool = True) -> str:
+    if latest_only():
+        return "(1=0)"
     budget = within_budget("history")
     if current_first():
         return f"({budget} AND NOT {live_work(with_ai=with_ai)})"
@@ -72,6 +79,15 @@ def history_allowed(*, with_ai: bool = True) -> str:
 
 
 def job_scope(current_only: bool, *, with_ai: bool = False) -> str:
+    if latest_only():
+        # A previous revision may still be unwinding its inference. Other
+        # PRs can continue using the pool while its worker releases the claim.
+        return (
+            f"AND {OPEN_JOB} AND historical=0 AND NOT EXISTS (SELECT 1 FROM mira_review_jobs busy "
+            "WHERE busy.platform=mira_review_jobs.platform AND busy.owner=mira_review_jobs.owner "
+            "AND busy.repo=mira_review_jobs.repo AND busy.pr_number=mira_review_jobs.pr_number "
+            "AND busy.status IN ('running','cancelling')) "
+        )
     lane = (
         "historical=0" if current_only else f"(historical=0 OR {history_allowed(with_ai=with_ai)})"
     )

@@ -14,13 +14,14 @@ from typing import TYPE_CHECKING
 
 from mira.ai.runtime import FlowProvider
 from mira.config import load_config
+from mira.core import review_limits
 from mira.core.coverage_report import _dashboard_origin
 from mira.core.diff_parser import parse_diff
 from mira.core.flow_orchestrator import domain_for_path
 from mira.core.patch_archive import ArchivedPatch
 from mira.core.review_reports import narrative_status_lines, replace_narrative_section
 from mira.dashboard.models_config import llm_config_for
-from mira.exceptions import LLMError
+from mira.exceptions import LLMError, ReviewSnapshotChanged
 from mira.llm import create_llm
 from mira.llm.mermaid import harden_mermaid
 from mira.llm.prompts.review import (
@@ -357,6 +358,8 @@ async def _deliver_overlap(report: dict, pr: PRInfo, provider, llm) -> None:
         report["overlap_status"] = "completed"
         report.pop("overlap_error", None)
     except Exception as exc:
+        if review_limits.latest_only() and isinstance(exc, ReviewSnapshotChanged):
+            raise
         report["overlap_status"] = "failed"
         report["overlap_error"] = type(exc).__name__
         logger.warning("Deferred PR comparison could not finish (%s)", type(exc).__name__)
@@ -380,9 +383,34 @@ async def attempt_report_delivery(
     started = time.monotonic()
     saved_status = report.get("private_terminal_status")
     reason = "incomplete_private_narrative" if saved_status in {"partial", "failed"} else ""
-    allowed = can_continue or (lambda: True)
+    latest = review_limits.latest_only()
+
+    def allowed() -> bool:
+        if can_continue is not None and not can_continue():
+            return False
+        return not latest or store.review_report_delivery_allowed(job_id, report, attempt=attempt)
+
+    async def suspend_delivery() -> None:
+        # A real force push can restore this exact pair. Keep the messages,
+        # already generated pages and evidence, without spending a retry.
+        history = report.setdefault("history", [])
+        if not history or history[-1]["attempt"] != attempt:
+            history.append({"attempt": attempt, **(meter.summary() if meter is not None else {})})
+        history[-1].update(
+            outcome="superseded",
+            finished_at=time.time(),
+            duration_ms=max(0, int((time.monotonic() - started) * 1000)),
+        )
+        report["duration_ms"] = sum(item["duration_ms"] for item in history)
+        report["interruptions"] = report.get("interruptions", 0) + 1
+        await asyncio.to_thread(
+            store.update_review_report, job_id, attempt, report, status="pending"
+        )
 
     async def cancel_delivery() -> None:
+        if latest and await asyncio.to_thread(store.review_report_is_historical, job_id):
+            await suspend_delivery()
+            return
         report["publication"] = "cancelled"
         if report.get("history"):
             report["history"][-1]["duration_ms"] = max(0, int((time.monotonic() - started) * 1000))
@@ -409,6 +437,9 @@ async def attempt_report_delivery(
         if not await asyncio.to_thread(
             store.update_review_report, job_id, attempt, report, status="running"
         ):
+            return
+        if latest and not await asyncio.to_thread(allowed):
+            await cancel_delivery()
             return
 
     large = len(flows) > _FLOWS_PER_PAGE
@@ -465,6 +496,9 @@ async def attempt_report_delivery(
                     },
                 ]
         except Exception as exc:
+            if latest and isinstance(exc, ReviewSnapshotChanged):
+                await suspend_delivery()
+                return
             reason = exc.code if isinstance(exc, LLMError) else type(exc).__name__
 
     # Page large narratives and reset the retry budget only when the entire
@@ -475,7 +509,9 @@ async def attempt_report_delivery(
         and bool(requested_flows)
         and not _pending_flows(requested_flows)
     )
-    failures = int(report.get("failures", 0)) + 1 if paged else attempt
+    failures = (
+        int(report.get("failures", 0)) + 1 if paged else attempt - report.get("interruptions", 0)
+    )
     if (
         paged
         and reason
@@ -493,7 +529,11 @@ async def attempt_report_delivery(
             report["technical_fallback"] = True
     if report.get("overlap_status") == "pending" and await asyncio.to_thread(allowed):
         if llm is not None:
-            await _deliver_overlap(report, pr, provider, llm)
+            try:
+                await _deliver_overlap(report, pr, provider, llm)
+            except ReviewSnapshotChanged:
+                await suspend_delivery()
+                return
         else:
             report["overlap_status"] = "failed"
             report["overlap_error"] = setup_error or "provider_unavailable"
@@ -559,10 +599,17 @@ async def attempt_report_delivery(
             )
 
         options = {"expected_author": report["bot_name"]} if report.get("bot_name") else {}
+        if latest:
+            # The provider checks the live GitHub pair and then the claim again
+            # immediately before editing, including on a transient retry.
+            options["can_publish"] = allowed
         try:
             from mira.core.finding_delivery import audit_comment_lock
 
             async with store.session_lock(audit_comment_lock(pr, comment_id)):
+                if latest and not await asyncio.to_thread(allowed):
+                    await cancel_delivery()
+                    return
                 delivered = await provider.edit_audit_comment(pr, comment_id, rewrite, **options)
         except Exception as exc:
             delivered = False
@@ -651,6 +698,7 @@ async def _consume_reports(store: AIStore, app_auth: GitHubAppAuth) -> None:
             setup_error = type(exc).__name__
         runtime = current()
         meter = ReportMeter(runtime.audit_writer) if runtime is not None else None
+        latest = review_limits.latest_only()
         if isinstance(llm, FlowProvider):
             llm.shared.update(
                 job_id=str(job_id),
@@ -658,7 +706,13 @@ async def _consume_reports(store: AIStore, app_auth: GitHubAppAuth) -> None:
                 review_strategy=report.get("review_version") or report.get("trial_arm"),
                 adaptive_audit=True,
                 background=True,
-                is_historical=partial(store.review_report_is_historical, job_id),
+                is_historical=(
+                    lambda: (
+                        not store.review_report_delivery_allowed(job_id, report, attempt=attempt)
+                    )
+                )
+                if latest
+                else partial(store.review_report_is_historical, job_id),
                 compact_report=bool(report.get("compact_report"))
                 or len(report.get("flows") or []) > _FLOWS_PER_PAGE,
                 pr_key=f"{report['pr']['owner']}/{report['pr']['repo']}#{report['pr']['number']}",
@@ -673,7 +727,9 @@ async def _consume_reports(store: AIStore, app_auth: GitHubAppAuth) -> None:
             llm,
             meter,
             setup_error=setup_error,
-            can_continue=partial(store.review_report_delivery_allowed, job_id, report),
+            can_continue=None
+            if latest
+            else partial(store.review_report_delivery_allowed, job_id, report),
         )
 
     async def consume() -> None:

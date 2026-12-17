@@ -20,6 +20,7 @@ from fastapi import BackgroundTasks
 
 from mira.config import load_config
 from mira.core.live_trial import Assignment, admit_pr, assigned_pr, configured_trial
+from mira.core.review_limits import latest_only
 from mira.index.indexer import _should_index
 from mira.index.store import IndexStore
 from mira.models import PRInfo
@@ -492,7 +493,7 @@ async def dispatch_github_event(
         if owner and repo and number:
             if freeze:
                 background_tasks.add_task(
-                    _observe_review_version, app_auth, payload, owner, repo, number
+                    _observe_review_version, app_auth, payload, owner, repo, number, bot_name
                 )
             else:
                 _get_app_db().cancel_pr_review_jobs(
@@ -513,7 +514,7 @@ async def dispatch_github_event(
             if owner and repo and number:
                 if freeze:
                     background_tasks.add_task(
-                        _observe_review_version, app_auth, payload, owner, repo, number
+                        _observe_review_version, app_auth, payload, owner, repo, number, bot_name
                     )
                 else:
                     _get_app_db().cancel_pr_review_jobs(owner, repo, number, reason="pr_draft")
@@ -593,7 +594,7 @@ async def dispatch_github_event(
             )
             if snapshot:
                 background_tasks.add_task(
-                    _capture_admitted_snapshot, snapshot, app_auth, payload, cfg.review
+                    _capture_admitted_snapshot, snapshot, app_auth, payload, cfg.review, bot_name
                 )
         else:
             background_tasks.add_task(
@@ -681,11 +682,57 @@ async def dispatch_github_event(
     return "ignored"
 
 
-async def _observe_review_version(app_auth, payload, owner: str, repo: str, number: int) -> None:
+def _observed_successor(payload, current, owner, repo, number, bot_name) -> dict | None:
+    """Recover a missed push only for the same trusted repository and automatic review policy."""
+    cfg = load_config()
+    head, base = current["head"], current["base"]
+    repository = f"{owner}/{repo}"
+    source = head.get("repo") or {}
+    target = base.get("repo") or {}
+    author = (current.get("user") or {}).get("login", "")
+    if (
+        not cfg.review.review_on_synchronize
+        or not cfg.review.retains_review_versions()
+        or current.get("number") != number
+        or source.get("fork")
+        or source.get("full_name") != repository
+        or target.get("full_name") != repository
+        or author == f"{bot_name}[bot]"
+        or author_is_filtered(author, cfg.filter.allowed_authors, cfg.filter.blocked_authors)
+    ):
+        return None
+    text = current.get("body") or ""
+    info = PRInfo(
+        title=current.get("title") or "",
+        description=text,
+        base_branch=base.get("ref") or "",
+        head_branch=head.get("ref") or "",
+        url=f"https://github.com/{repository}/pull/{number}",
+        number=number,
+        owner=owner,
+        repo=repo,
+        head_sha=head["sha"],
+        base_sha=base["sha"],
+        author=author,
+    )
+    return {
+        "pr_url": info.url,
+        "pr_title": info.title,
+        "installation_id": int(payload["installation"]["id"]),
+        "is_private": bool(target.get("private", True)),
+        "snapshot_data": json.dumps(asdict(info)),
+        "review_strategy": cfg.review.exact_review_strategy,
+        "defer_seconds": cfg.review.synchronize_debounce_seconds,
+    }
+
+
+async def _observe_review_version(
+    app_auth, payload, owner: str, repo: str, number: int, bot_name: str = "miracodeai"
+) -> tuple[str, str] | None:
     """Fence delayed lifecycle deliveries against the live GitHub snapshot."""
     installation = (payload.get("installation") or {}).get("id")
     if not installation:
-        return
+        return None
     checked_at = time.time()
     try:
         signed = payload.get("pull_request") or {}
@@ -701,7 +748,7 @@ async def _observe_review_version(app_auth, payload, owner: str, repo: str, numb
                 app_auth.get_pull(installation, owner, repo, number), timeout=10
             )
         if not current:
-            return
+            return None
         head = (current.get("head") or {}).get("sha", "")
         base = (current.get("base") or {}).get("sha", "")
         closed = current.get("state") != "open" or current.get("merged")
@@ -720,7 +767,44 @@ async def _observe_review_version(app_auth, payload, owner: str, repo: str, numb
             and not draft
             and all(re.fullmatch(r"[a-f0-9]{40}", value) for value in (head, base))
         )
-        _get_app_db().observe_review_version(
+        successor = None
+        paused = False
+        if latest_only():
+            if (not current.get("merged") and current.get("state") not in {"open", "closed"}) or (
+                not closed and not draft and not eligible
+            ):
+                # A partial API result is not an instruction to retire a valid revision.
+                return None
+            event_pair = (
+                (signed.get("head") or {}).get("sha"),
+                (signed.get("base") or {}).get("sha"),
+            )
+            body = current.get("body") or ""
+            if eligible:
+                source = (current.get("head") or {}).get("repo") or {}
+                eligible = not (
+                    source.get("fork")
+                    or source.get("full_name", f"{owner}/{repo}") != f"{owner}/{repo}"
+                )
+                paused = any(
+                    label.get("name") == PAUSE_LABEL for label in current.get("labels") or []
+                ) or (
+                    "@" in body
+                    and any(
+                        re.search(rf"@{re.escape(name)}[ \t]+ignore\b", body, re.I)
+                        for name in mention_names(bot_name, await app_auth.get_bot_identity())
+                    )
+                )
+            if (
+                eligible
+                and not paused
+                and (
+                    event_pair != (head, base)
+                    or payload.get("action") in {"closed", "converted_to_draft"}
+                )
+            ):
+                successor = _observed_successor(payload, current, owner, repo, number, bot_name)
+        accepted = _get_app_db().observe_review_version(
             owner,
             repo,
             number,
@@ -729,7 +813,11 @@ async def _observe_review_version(app_auth, payload, owner: str, repo: str, numb
             eligible=eligible,
             checked_at=checked_at,
             legacy_cancel_reason=reason,
+            **({"successor": successor} if successor else {}),
+            **({"allow_restore": False} if paused else {}),
         )
+        if accepted and eligible and not paused:
+            return head, base
     except Exception as exc:
         logger.warning(
             "PR state confirmation deferred for %s/%s#%s (%s)",
@@ -739,16 +827,25 @@ async def _observe_review_version(app_auth, payload, owner: str, repo: str, numb
             type(exc).__name__,
         )
 
+    return None
 
-async def _capture_admitted_snapshot(info, app_auth, payload, policy) -> None:
+
+async def _capture_admitted_snapshot(
+    info, app_auth, payload, policy, bot_name="miracodeai"
+) -> None:
+    if latest_only():
+        live = await _observe_review_version(
+            app_auth, payload, info.owner, info.repo, info.number, bot_name
+        )
+        if live != (info.head_sha, info.base_sha):
+            return
     installation = payload["installation"]["id"]
     provider = create_provider("github", partial(app_auth.get_installation_token, installation))
     defaults = policy.coverage_defaults.get(f"{info.owner}/{info.repo}".casefold())
-    patch_result, _ = await asyncio.gather(
-        provider.get_review_snapshot(info, fallback_exclusions=defaults, archive=True),
-        _observe_review_version(app_auth, payload, info.owner, info.repo, info.number),
-        return_exceptions=True,
-    )
+    tasks = [provider.get_review_snapshot(info, fallback_exclusions=defaults, archive=True)]
+    if not latest_only():
+        tasks.append(_observe_review_version(app_auth, payload, info.owner, info.repo, info.number))
+    patch_result, *_ = await asyncio.gather(*tasks, return_exceptions=True)
     if isinstance(patch_result, Exception):
         # The queue contains the immutable refs and the review worker will retry.
         logger.warning(
