@@ -384,11 +384,11 @@ async def attempt_report_delivery(
     saved_status = report.get("private_terminal_status")
     reason = "incomplete_private_narrative" if saved_status in {"partial", "failed"} else ""
     latest = review_limits.latest_only()
-    allowed = can_continue or (
-        partial(store.review_report_delivery_allowed, job_id, report, attempt=attempt)
-        if latest
-        else lambda: True
-    )
+
+    def allowed() -> bool:
+        if can_continue is not None and not can_continue():
+            return False
+        return not latest or store.review_report_delivery_allowed(job_id, report, attempt=attempt)
 
     async def suspend_delivery() -> None:
         # A real force push can restore this exact pair. Keep the messages,
@@ -699,12 +699,6 @@ async def _consume_reports(store: AIStore, app_auth: GitHubAppAuth) -> None:
         runtime = current()
         meter = ReportMeter(runtime.audit_writer) if runtime is not None else None
         latest = review_limits.latest_only()
-        allowed = partial(
-            store.review_report_delivery_allowed,
-            job_id,
-            report,
-            attempt=attempt if latest else None,
-        )
         if isinstance(llm, FlowProvider):
             llm.shared.update(
                 job_id=str(job_id),
@@ -712,7 +706,11 @@ async def _consume_reports(store: AIStore, app_auth: GitHubAppAuth) -> None:
                 review_strategy=report.get("review_version") or report.get("trial_arm"),
                 adaptive_audit=True,
                 background=True,
-                is_historical=(lambda: not allowed())
+                is_historical=(
+                    lambda: (
+                        not store.review_report_delivery_allowed(job_id, report, attempt=attempt)
+                    )
+                )
                 if latest
                 else partial(store.review_report_is_historical, job_id),
                 compact_report=bool(report.get("compact_report"))
@@ -729,7 +727,9 @@ async def _consume_reports(store: AIStore, app_auth: GitHubAppAuth) -> None:
             llm,
             meter,
             setup_error=setup_error,
-            can_continue=allowed,
+            can_continue=None
+            if latest
+            else partial(store.review_report_delivery_allowed, job_id, report),
         )
 
     async def consume() -> None:

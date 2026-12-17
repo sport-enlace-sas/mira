@@ -56,6 +56,23 @@ def _review_marker(repo: str, number: int, head: str, manifest: str, keys=()) ->
 class FindingThreadOutbox(FindingVerificationQueue):
     def _enqueue_finding_threads(self, cur: Any, manifest_id: str, key: str | None = None) -> None:
         scope = " AND c.candidate_key=?" if key is not None else ""
+        if review_limits.latest_only():
+            transfer = (
+                "ai_finding_threads.manifest_id<>excluded.manifest_id AND EXISTS ("
+                "SELECT 1 FROM ai_finding_groups g WHERE g.manifest_id=excluded.manifest_id "
+                f"AND {_active_group()})"
+            )
+        else:
+            transfer = (
+                "NOT EXISTS (SELECT 1 FROM ai_finding_groups g JOIN mira_review_jobs j ON "
+                + _PARENT_SCOPE
+                + " WHERE g.manifest_id=excluded.manifest_id AND j.historical=1) AND "
+                "(EXISTS (SELECT 1 FROM ai_finding_groups g JOIN mira_review_jobs j ON "
+                + _PARENT_SCOPE
+                + " WHERE g.manifest_id=ai_finding_threads.manifest_id AND j.historical=1) OR "
+                "excluded.source_created_at>ai_finding_threads.source_created_at OR "
+                "(excluded.source_created_at=ai_finding_threads.source_created_at AND excluded.manifest_id>ai_finding_threads.manifest_id))"
+            )
         cur.execute(
             self.sql(
                 "INSERT INTO ai_finding_threads(repository,pr_number,head_sha,candidate_key,manifest_id,source_created_at) "
@@ -66,15 +83,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
                 + " ON CONFLICT(repository,pr_number,head_sha,candidate_key) DO UPDATE SET "
                 "manifest_id=excluded.manifest_id,source_created_at=excluded.source_created_at,status='queued',"
                 "claim_token='',lease_until=0,available_at=0,finished_at=NULL,error='',delivery=NULL "
-                "WHERE ai_finding_threads.status NOT IN ('posted','existing') AND "
-                "NOT EXISTS (SELECT 1 FROM ai_finding_groups g JOIN mira_review_jobs j ON "
-                + _PARENT_SCOPE
-                + " WHERE g.manifest_id=excluded.manifest_id AND j.historical=1) AND "
-                "(EXISTS (SELECT 1 FROM ai_finding_groups g JOIN mira_review_jobs j ON "
-                + _PARENT_SCOPE
-                + " WHERE g.manifest_id=ai_finding_threads.manifest_id AND j.historical=1) OR "
-                "excluded.source_created_at>ai_finding_threads.source_created_at OR "
-                "(excluded.source_created_at=ai_finding_threads.source_created_at AND excluded.manifest_id>ai_finding_threads.manifest_id))"
+                "WHERE ai_finding_threads.status NOT IN ('posted','existing') AND " + transfer
             ),
             (manifest_id, key) if key is not None else (manifest_id,),
         )

@@ -146,7 +146,10 @@ def test_retarget_pauses_publications_and_restores_existing_receipts(followups, 
     assert store.finding_thread_deliveries("audit")["a"]["review_id"] == 99
 
 
-def test_restoration_reassigns_an_unsent_thread_from_a_legacy_orphan(followups, monkeypatch):
+@pytest.mark.parametrize("late_attach", [True, False])
+def test_restoration_reassigns_an_unsent_thread_from_a_legacy_orphan(
+    followups, monkeypatch, late_attach
+):
     store, job = followups
     _group(store, job)
     candidate = store.claim_finding_verification()
@@ -162,13 +165,18 @@ def test_restoration_reassigns_an_unsent_thread_from_a_legacy_orphan(followups, 
                 "orphan", repo="repo", number=5, job=job + 10, head="a", base="1", candidates=("a",)
             )
         )
-        store.attach_finding_delivery("orphan", comment_id=92)
+        if not late_attach:
+            store.attach_finding_delivery("orphan", comment_id=92)
         orphan = store.claim_finding_verification()
         assert store.finish_finding_verification(
             "orphan", "a", orphan["claim_token"], {"disposition": "confirmed"}
         )
-    assert admission.observe(store.db, PR, time.time())
-    assert store.claim_finding_review()["manifest_id"] == "audit"
+    if late_attach:
+        store.attach_finding_delivery("orphan", comment_id=92)
+    else:
+        assert admission.observe(store.db, PR, time.time())
+    claim = store.claim_finding_review()
+    assert claim and claim["manifest_id"] == "audit"
 
 
 def test_supersession_fences_claims_and_recovery(followups):
@@ -253,20 +261,25 @@ async def test_verification_session_checks_the_claim_after_waiting(followups, mo
     assert (item["status"], item["attempt"]) == ("running", 2)
 
 
-@pytest.mark.parametrize("interrupted", [True, False])
-async def test_stale_report_resumes_without_repeating_inference(followups, interrupted):
+@pytest.mark.parametrize("stage", ["before", "interrupted", "generated"])
+async def test_stale_report_resumes_without_repeating_inference(followups, stage):
     store, job = followups
     store.enqueue_review_report(job, _report())
+    claim = store.claim_review_report()
     now = time.time()
+    if stage == "before":
+        assert admission.observe(store.db, RETARGET, now)
 
     async def generate(messages):
+        if stage == "before":
+            pytest.fail("A stale report reached the model")
         assert admission.observe(store.db, RETARGET, now)
-        if interrupted:
+        if stage == "interrupted":
             raise ReviewSnapshotChanged
         return json.dumps({"summary": "Saved summary"})
 
     await attempt_report_delivery(
-        store, *store.claim_review_report(), None, SimpleNamespace(walkthrough=generate)
+        store, *claim, None, SimpleNamespace(walkthrough=generate), can_continue=lambda: True
     )
     assert not store.claim_review_report()
     assert admission.observe(store.db, PR, now + 1)
@@ -278,9 +291,9 @@ async def test_stale_report_resumes_without_repeating_inference(followups, inter
     )
     await attempt_report_delivery(store, *resumed, None, llm)
     assert store.review_report_detail(job)["summary"] == (
-        "New summary" if interrupted else "Saved summary"
+        "Saved summary" if stage == "generated" else "New summary"
     )
-    assert llm.walkthrough.await_count == int(interrupted)
+    assert llm.walkthrough.await_count == int(stage != "generated")
 
 
 @pytest.mark.parametrize("retarget", [True, False])
