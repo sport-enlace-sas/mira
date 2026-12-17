@@ -370,6 +370,43 @@ def test_checkpoint_recipe_and_cache_handoff(tmp_path):
     assert subprocess.run(["bash", str(hook)], env=env).returncode
 
 
+def test_quality_per_job_keepers_have_distinct_state_and_private_control_sockets(tmp_path):
+    from mira.web_ci.railway import QUALITY_NS
+
+    # Run just the guest launcher with a local stand-in for the privileged
+    # mapping step. Real namespaces and Docker are exercised in Railway.
+    stub = tmp_path / "socket-keeper.py"
+    stub.write_text(
+        """import os, signal, socket, sys
+from pathlib import Path
+root=Path(next(x.split('=',1)[1] for x in sys.argv if x.startswith('--state-dir=')))
+root.mkdir()
+sock=socket.socket(socket.AF_UNIX)
+sock.bind(str(root/'api.sock'))
+(root/'holder').write_text(str(os.getpid()))
+signal.pause()
+"""
+    )
+    setup = """
+set -eu
+runuser() {
+  shift 3
+  if [ "$1" = mkdir ]; then "$@"; return; fi
+  exec python3 socket-keeper.py "$@"
+}
+"""
+    script = setup + QUALITY_NS.replace("/home/miraweb", str(tmp_path))
+    script += """
+test ! -e .quality-ns/api.sock
+test "$(find .quality-ns -name api.sock -type s | wc -l)" = 12
+for i in $(seq 1 12); do
+  test -S ".quality-ns/$i/api.sock"
+  test -s ".quality-ns/$i/holder"
+done
+"""
+    subprocess.run(["sh", "-s"], cwd=tmp_path, input=script, text=True, check=True, timeout=16)
+
+
 async def test_quality_checkpoint_requires_the_exact_seed_and_isolated_user_namespace(monkeypatch):
     from unittest.mock import AsyncMock
 
