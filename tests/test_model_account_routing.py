@@ -995,3 +995,265 @@ def test_duplicate_native_logins_are_one_review_slot(store, monkeypatch):
     for member in store.routing_credentials(anchor):
         store.set_state("account-usage:" + member["id"], {})
     assert not assigned_review_profiles(store, store.connection(anchor))
+
+
+def _fast_verifier(store, monkeypatch, *, codex_first=False):
+    from mira.ai.account_routing import assigned_review_profiles
+    from mira.ai.review_turns import ReviewTurns
+
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
+    claude = _review_profiles(store, monkeypatch)
+    profiles = sorted(assigned_review_profiles(store, store.connection(claude)))
+    codex = connection(store, "code")
+    account = ready_session(store, codex, "code")
+    # A routine task tries Sol before Astra. Both nodes use authorized test profiles.
+    if codex_first:
+        adaptive_flow(store, claude, alternate=codex)
+    else:
+        adaptive_flow(store, codex, alternate=claude)
+    runtime = AIRuntime(store)
+    provider = runtime.provider(LLMConfig(ai_scenario="self_critique"))
+    provider.shared.update(
+        pr_key="acme/repo#1489",
+        job_id="6237",
+        worker=5,
+        review_strategy="v4",
+        finding_verification=True,
+        is_historical=lambda: False,
+    )
+    runtime._review_turns = {c: ReviewTurns() for c in [*profiles, account]}
+    calls = []
+
+    async def call(client, prompt):
+        calls.append((type(client).__name__, client.effective_model))
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedCodex, "_run_codex_once", call)
+    monkeypatch.setattr(ManagedClaude, "_run_codex", call)
+    return (
+        provider,
+        [runtime._review_turns[c] for c in profiles],
+        runtime._review_turns[account],
+        account,
+        calls,
+    )
+
+
+async def _wait_for_verification_turn(turns):
+    async with asyncio.timeout(2):
+        while not all(getattr(turn, "_verification", None) for turn in turns):
+            await asyncio.sleep(0.005)
+
+
+async def test_busy_claude_rechecks_codex_quota_while_queued(store, monkeypatch):
+    provider, accounts, _, account, calls = _fast_verifier(store, monkeypatch, codex_first=True)
+    store.set_state(f"quota:{account}:sol", {"until": time.time() + 0.8, "cause": "quota"})
+    async with (
+        accounts[0].acquire("busy", background=False),
+        accounts[1].acquire("busy", background=False),
+    ):
+        task = asyncio.create_task(provider.complete([]))
+        try:
+            await _wait_for_verification_turn(accounts)
+            assert not calls and not task.done()
+            assert await asyncio.wait_for(task, 3) == '{"ok":true}'
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert calls == [("ManagedCodex", "sol")]
+    assert not any(a.owner or a._verification for a in accounts)
+    assert store.runs()[0]["steps"][-1]["session_wait_ms"] > 0
+
+
+async def test_first_released_account_takes_the_only_request(store, monkeypatch):
+    provider, accounts, codex, _, calls = _fast_verifier(store, monkeypatch)
+    async with (
+        accounts[0].acquire("a", background=False),
+        accounts[1].acquire("b", background=False),
+    ):
+        async with codex.acquire("c", background=False):
+            task = asyncio.create_task(provider.complete([]))
+            try:
+                await _wait_for_verification_turn([*accounts, codex])
+                assert not task.done()
+            except BaseException:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+        assert await asyncio.wait_for(task, 2) == '{"ok":true}'
+        assert not any(a._verification for a in accounts)
+    assert calls == [("ManagedCodex", "astra")]
+    assert provider.shared["fallback"]
+    assert not provider.runtime.account_router.demand
+
+
+async def test_fast_verifier_probes_other_accounts_before_same_pr_wait(store, monkeypatch):
+    provider, _, codex, _, calls = _fast_verifier(store, monkeypatch, codex_first=True)
+    async with codex.acquire("acme/repo#1489", background=False):
+        assert await asyncio.wait_for(provider.complete([]), 2) == '{"ok":true}'
+    assert calls == [("ManagedClaude", "astra")]
+
+
+async def test_cancellation_releases_every_pending_turn(store, monkeypatch):
+    provider, accounts, codex, _, calls = _fast_verifier(store, monkeypatch)
+    async with (
+        accounts[0].acquire("a", background=False),
+        accounts[1].acquire("b", background=False),
+        codex.acquire("c", background=False),
+    ):
+        task = asyncio.create_task(provider.complete([]))
+        try:
+            await _wait_for_verification_turn([*accounts, codex])
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+    assert not calls and not provider.runtime.account_router.demand
+    assert not any(a.owner or a._verification for a in [*accounts, codex])
+
+
+async def test_expired_verification_cannot_infer_after_queueing(store, monkeypatch):
+    from mira.exceptions import ReviewSnapshotChanged
+
+    monkeypatch.setenv("MIRA_LATEST_ONLY", "1")
+    provider, accounts, codex, _, calls = _fast_verifier(store, monkeypatch)
+    async with (
+        accounts[0].acquire("a", background=False),
+        accounts[1].acquire("b", background=False),
+        codex.acquire("c", background=False),
+    ):
+        task = asyncio.create_task(provider.complete([]))
+        try:
+            await _wait_for_verification_turn([*accounts, codex])
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        provider.shared["is_historical"] = lambda: True
+    with pytest.raises(ReviewSnapshotChanged):
+        await asyncio.wait_for(task, 2)
+    assert not calls and not any(a.owner or a._verification for a in [*accounts, codex])
+
+
+async def test_background_indexing_yields_to_granted_finding(store, monkeypatch):
+    """Unbound indexing cannot jump the queue by going straight to the CLI lease."""
+    from mira.ai.review_turns import ReviewTurns
+
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
+    monkeypatch.setenv("MIRA_CURRENT_FIRST", "1")
+    anchor = _review_profiles(store, monkeypatch)
+    runtime = AIRuntime(store)
+    active = store.connection(anchor)["active_credential"]
+    turns = runtime._review_turns[active] = ReviewTurns()
+    provider = runtime.provider(LLMConfig(ai_scenario="indexing"))
+    seen = asyncio.Event()
+
+    async def infer(client, prompt):
+        seen.set()
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedClaude, "_run_codex", infer)
+    async with turns.acquire("acme/repo#1489", background=False, verification=True):
+        task = asyncio.create_task(provider.complete([]))
+        try:
+            async with asyncio.timeout(2):
+                while not turns.background and not task.done():
+                    await asyncio.sleep(0.005)
+            assert turns.background and not seen.is_set()
+        except BaseException:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+    assert await asyncio.wait_for(task, 2) == '{"ok":true}'
+    assert seen.is_set()
+    assert store.runs()[0]["steps"][-1]["priority"] == "background"
+
+
+async def test_held_credential_cannot_strand_a_verifier_on_one_account(store, monkeypatch):
+    provider, profiles, _, account, calls = _fast_verifier(store, monkeypatch, codex_first=True)
+    # A diagnostic holds the login, but does not participate in PR turns.
+    async with store.session_lock(account):
+        async with (
+            profiles[0].acquire("x", background=False),
+            profiles[1].acquire("y", background=False),
+        ):
+            task = asyncio.create_task(provider.complete([]))
+            await asyncio.sleep(0.25)
+            assert not calls
+        assert await asyncio.wait_for(task, 3) == '{"ok":true}'
+    assert calls == [("ManagedClaude", "astra")]
+    assert not provider.runtime.account_router.demand
+
+
+async def test_quota_learned_at_turn_can_recover_before_other_accounts_release(store, monkeypatch):
+    provider, profiles, codex, account, calls = _fast_verifier(store, monkeypatch, codex_first=True)
+    async with (
+        profiles[0].acquire("a", background=False),
+        profiles[1].acquire("b", background=False),
+    ):
+        async with codex.acquire("c", background=False):
+            task = asyncio.create_task(provider.complete([]))
+            try:
+                await _wait_for_verification_turn([*profiles, codex])
+                # Another worker learns the limit after the initial probes.
+                store.set_state(
+                    f"quota:{account}:sol", {"until": time.time() + 0.8, "cause": "quota"}
+                )
+            except BaseException:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+        assert await asyncio.wait_for(task, 3) == '{"ok":true}'
+    assert calls == [("ManagedCodex", "sol")]
+    steps = store.runs()[0]["steps"]
+    assert any(s.get("cause") == "quota" and s.get("retry_at") for s in steps)
+    assert not provider.runtime.account_router.demand
+
+
+@pytest.mark.parametrize("scenario", ["review", "security"])
+async def test_live_batch_does_not_pin_its_wait_to_the_first_claude_login(
+    store, monkeypatch, scenario
+):
+    from mira.ai.account_routing import assigned_review_profiles
+    from mira.ai.review_turns import ReviewTurns
+
+    monkeypatch.setenv("MIRA_LATEST_ONLY", "1")
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
+    anchor = _review_profiles(store, monkeypatch)
+    primary = store.connection(anchor)["active_credential"]
+    (other,) = assigned_review_profiles(store, store.connection(anchor)) - {primary}
+    runtime = AIRuntime(store)
+    preferred = runtime._review_turns[primary] = ReviewTurns()
+    alternate = runtime._review_turns[other] = ReviewTurns()
+    calls = []
+
+    async def infer(client, prompt):
+        calls.append(client.secret["auth"]["claudeAiOauth"]["accessToken"])
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedClaude, "_run_codex", infer)
+    provider = runtime.provider(LLMConfig()).for_scenario(scenario)
+    provider.shared.update(
+        pr_key="acme/repo#1489",
+        worker=2,
+        job_id="6237",
+        review_strategy="v4",
+        is_historical=lambda: False,
+    )
+    async with preferred.acquire("a", background=False):
+        async with alternate.acquire("b", background=False):
+            task = asyncio.create_task(provider.complete([]))
+            try:
+                async with asyncio.timeout(2):
+                    while not (preferred.foreground and alternate.foreground):
+                        await asyncio.sleep(0.005)
+                assert not preferred._verification and not alternate._verification
+            except BaseException:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+        assert await asyncio.wait_for(task, 2) == '{"ok":true}'
+        assert not preferred.foreground
+    assert calls == ["two"]
+    assert not runtime.account_router.demand
+    assert store.runs()[0]["steps"][-1]["selection_detail"] == "first_available_review_turn"

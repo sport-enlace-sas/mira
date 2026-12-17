@@ -54,6 +54,31 @@ A live GitHub observation can restore the exact pair after a force-push.
 Manual cancellations stay cancelled. Unsetting the flag restores the historical
 scheduling policy for future pushes without replaying retired work.
 
+### Live finding verification
+
+Set `MIRA_VERIFY_FAST=1` with `MIRA_CURRENT_FIRST=1` and `MIRA_LATEST_ONLY=1`
+to prioritize finishing current reviews. A busy single slot alternates review
+and verification. Two slots share competing live work and either lane can
+borrow idle capacity. Secondary reports, learning and standalone indexing wait
+behind live work. These rules do not interrupt a running inference.
+
+After probing eligible accounts in model order, review, security and live verification wait for the
+first available turn across the configured routes. Only one request acquires
+the credential. Account assignments, quota reserves and access checks still
+apply. The trace records `review_wait` or `verification_wait`, followed by
+`first_available_review_turn` or `first_available_verification_turn`.
+A provider with no usable quota cannot take an inference.
+
+Two related first attempts on the same manifest can share the initial source
+pass. Each keeps its own lease, citations, verdict and retry budget. The run
+records `verification_candidate_keys`. Each attempt records `grouped_verification`
+and a share of the usage. Sum the run once. The verifier can relocate a unique
+exact quote within the supplied pinned source or revalidate saved pages on
+retry. Inspect `citation_recovery` on the resulting verdict.
+
+Unset `MIRA_VERIFY_FAST` and redeploy to revert to individual verification.
+No data migration, manual requeue or deletion of review checkpoints is needed.
+
 For private, operator-run CI only, `MIRA_CLAUDE_REVIEW_OWNER` names the GitHub
 owner. `MIRA_CLAUDE_REVIEW_PROFILES` is a comma-separated list of lowercase
 SHA-256 digests of `credential_id:casefolded_email` from ready, identified

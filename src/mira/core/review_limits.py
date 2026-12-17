@@ -49,6 +49,11 @@ def current_first() -> bool:
     return os.getenv("MIRA_CURRENT_FIRST") == "1"
 
 
+def verify_fast() -> bool:
+    """Enable priority turns, grouped verification and evidence reuse together."""
+    return os.getenv("MIRA_VERIFY_FAST") == "1"
+
+
 def latest_only() -> bool:
     """Keep immutable evidence, but retire work for displaced GitHub revisions."""
     return os.getenv("MIRA_LATEST_ONLY") == "1"

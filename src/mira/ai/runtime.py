@@ -29,12 +29,13 @@ from mira.ai.audit import AuditWriter
 from mira.ai.catalog import catalog_ttl
 from mira.ai.credentials import CredentialBroker
 from mira.ai.inference_slots import AccountBusy
+from mira.ai.live_routes import live_routes
 from mira.ai.models import SCENARIOS, FlowInput, FlowNode
 from mira.ai.review_turns import ReviewTurns
 from mira.ai.store import AIStore, ConflictError, CredentialNotFound, new_id
 from mira.config import LLMConfig, load_config
 from mira.core.batch_checkpoints import mark_inference_started, waiting_batch
-from mira.core.review_limits import latest_only
+from mira.core.review_limits import latest_only, verify_fast
 from mira.exceptions import CoverageStage, LLMError, ReviewBatchHandoff, ReviewSnapshotChanged
 from mira.llm.utils import OUTPUT_LANGUAGE
 
@@ -744,7 +745,13 @@ class FlowProvider:
                                 "walkthrough",
                                 "summary",
                                 "overlap",
-                            }
+                            } or (
+                                verify_fast()
+                                and self.scenario == "indexing"
+                                and not self.shared.get("job_id")
+                                and not pr_key
+                                and route.reason != "pinned_credential"
+                            )
                             if (
                                 deferred
                                 or self.shared.get("job_id")
@@ -773,15 +780,24 @@ class FlowProvider:
                                 step["priority"] = "background" if background else "technical"
                                 pr = str(pr_key or self.shared.get("job_id") or run["id"])
                                 try:
-                                    slot = await reservation.enter_async_context(
-                                        session_turns.acquire(
-                                            pr,
-                                            background=background,
-                                            rank=rank,
-                                            phase=self.scenario,
-                                            parallel_batches=self.shared.get("review_strategy")
-                                            == "v4",
-                                            wait=route.wait_for_slot if route.adaptive else True,
+                                    slot = (
+                                        route.reserved_slot
+                                        or await reservation.enter_async_context(
+                                            session_turns.acquire(
+                                                pr,
+                                                background=background,
+                                                verification=bool(
+                                                    verify_fast()
+                                                    and self.shared.get("finding_verification")
+                                                ),
+                                                rank=rank,
+                                                phase=self.scenario,
+                                                parallel_batches=self.shared.get("review_strategy")
+                                                == "v4",
+                                                wait=route.wait_for_slot
+                                                if route.adaptive
+                                                else True,
+                                            )
                                         )
                                     )
                                 except AccountBusy:
@@ -1000,6 +1016,14 @@ class FlowProvider:
         compact_walkthrough = bool(
             mode == "real" and self.shared.get("compact_report") and self.scenario == "walkthrough"
         )
+        technical = self.scenario in {"review", "security"} and latest_only()
+        fast_route = bool(
+            adaptive
+            and pr_key
+            and verify_fast()
+            and (technical or self.shared.get("finding_verification"))
+            and not self.shared.get("background")
+        )
         routes = self.runtime.account_router.routes(
             node_order,
             pinned=credential_id,
@@ -1007,9 +1031,19 @@ class FlowProvider:
             flow_connections={node.connection_id for node in nodes},
             compact_walkthrough=compact_walkthrough,
             adaptive=adaptive,
-            prefer_starred_for_pr=bool(adaptive and pr_key),
+            prefer_starred_for_pr=bool(adaptive and pr_key and not fast_route),
             native_review=mode == "real" and self._native_review(),
         )
+        if fast_route:
+            routes = live_routes(
+                routes,
+                self.runtime,
+                str(pr_key),
+                run,
+                self._publish_run,
+                phase=self.scenario if technical else "",
+                parallel=self.shared.get("review_strategy") == "v4",
+            )
         timed_out_sessions: set[str] = set()
         strategy = self.shared.get("review_strategy") or self.shared.get("live_trial")
         try:
@@ -1110,7 +1144,11 @@ class FlowProvider:
                         "context_window": context_limit,
                     }
                     run["steps"].append(step)
+                    if not attempt and route.reserved_ms:
+                        step["turn_wait_ms"] = step["session_wait_ms"] = route.reserved_ms
                     started = time.monotonic()
+                    if not attempt:
+                        started -= route.reserved_ms / 1000
                     if incompatible or not connection["enabled"]:
                         route.login_failed = not connection["enabled"]
                         step.update(

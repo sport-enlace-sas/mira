@@ -7,6 +7,7 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from typing import NamedTuple
 
 from mira.ai.inference_slots import AccountBusy
 from mira.core.review_limits import current_first
@@ -18,16 +19,26 @@ _MIN_CREDIT = 15
 _MAX_WAIT = 600
 
 
+class _Grant(NamedTuple):
+    slot: int
+    started: float
+    background: bool
+    pr: str
+    verification: bool
+
+
 class ReviewTurns:
     def __init__(self, clock: Callable[[], float] = time.monotonic, *, capacity: int = 1) -> None:
         if capacity not in (1, 2):
             raise ValueError("Expected one or two inference slots")
         self.capacity = capacity
         self.foreground: OrderedDict[str, deque[asyncio.Future]] = OrderedDict()
+        self._verification: OrderedDict[str, deque[asyncio.Future]] = OrderedDict()
         self.background: OrderedDict[str, deque[asyncio.Future]] = OrderedDict()
-        self._active: dict[asyncio.Future, tuple[int, float, bool, str]] = {}
+        self._active: dict[asyncio.Future, _Grant] = {}
         self.turn = 0
-        self.last: dict[bool, str] = {}
+        self._last_pr: dict[tuple[bool, bool], str] = {}
+        self._last_verification = False
         self._clock = clock
         self._queued: dict[asyncio.Future, float] = {}
         self._ranks: dict[asyncio.Future, int] = {}
@@ -43,17 +54,33 @@ class ReviewTurns:
         return next(iter(self._active), None)
 
     def owned_only_by(self, pr: str) -> bool:
-        return bool(self._active) and all(entry[3] == pr for entry in self._active.values())
+        return bool(self._active) and all(entry.pr == pr for entry in self._active.values())
+
+    def _verification_due(self) -> bool:
+        """Split competing live work without leaving an idle slot reserved."""
+        if not self._verification:
+            return False
+        if not self.foreground:
+            return True
+        # With two slots, give the unrepresented lane the available slot.
+        # With one slot, alternate grants starting with the waiting verifier.
+        for active in self._active.values():
+            if not active.background:
+                return not active.verification
+        return not self._last_verification
 
     def _grant(self) -> None:
-        while len(self._active) < self.capacity and (self.foreground or self.background):
+        while len(self._active) < self.capacity and (
+            self.foreground or self._verification or self.background
+        ):
+            live = bool(self.foreground or self._verification)
             # A foreground batch may own a slot or be waking at its phase gate
             # without a ready ticket. Leave spare capacity for the live PR.
             if (
-                not self.foreground
+                not live
                 and current_first()
                 and (
-                    any(not entry[2] for entry in self._active.values())
+                    any(not entry.background for entry in self._active.values())
                     or any(not key[1] for key in self._users)
                 )
             ):
@@ -65,24 +92,26 @@ class ReviewTurns:
             background = bool(
                 self.background
                 and (
-                    not self.foreground
+                    not live
                     or (
                         not current_first()
+                        and (not self._verification or self._last_verification)
                         and not self._last_background
-                        and not any(entry[2] for entry in self._active.values())
+                        and not any(entry.background for entry in self._active.values())
                         and (self._credit >= _MIN_CREDIT or now - oldest >= _MAX_WAIT)
                     )
                 )
             )
-            lane = self.background if background else self.foreground
-            if len(lane) > 1 and next(iter(lane)) == self.last.get(background):
+            verification = not background and self._verification_due()
+            lane = self._lane(background, verification)
+            if len(lane) > 1 and next(iter(lane)) == self._last_pr.get((background, verification)):
                 lane.move_to_end(next(iter(lane)))
             if background:
                 # Round robin breaks ties. Age overrides the class of work.
                 ranks = self._queued if now - oldest >= _MAX_WAIT else self._ranks
                 pr = min(lane, key=lambda key: ranks[lane[key][0]])
             else:
-                active_prs = {entry[3] for entry in self._active.values()}
+                active_prs = {entry.pr for entry in self._active.values()}
                 pr = next((key for key in lane if key not in active_prs), next(iter(lane)))
             waiting = lane.pop(pr)
             ticket = waiting.popleft()
@@ -92,16 +121,26 @@ class ReviewTurns:
             self._ranks.pop(ticket, None)
             if ticket.cancelled():
                 continue
-            occupied = {entry[0] for entry in self._active.values()}
+            occupied = {entry.slot for entry in self._active.values()}
             slot = next(i for i in range(1, self.capacity + 1) if i not in occupied)
-            self._active[ticket] = (slot, now, background, pr)
+            self._active[ticket] = _Grant(slot, now, background, pr, verification)
             self._last_background = background
-            self.last[background] = pr
+            if not background:
+                self._last_verification = verification
+            self._last_pr[background, verification] = pr
             self.turn += 1
             ticket.set_result(slot)
         # An idle session carries no credit or debt into the next busy period.
         if not self._active:
             self._credit = 0.0
+            self._last_verification = False
+
+    def _lane(
+        self, background: bool, verification: bool
+    ) -> OrderedDict[str, deque[asyncio.Future]]:
+        if background:
+            return self.background
+        return self._verification if verification else self.foreground
 
     @asynccontextmanager
     async def acquire(
@@ -111,11 +150,12 @@ class ReviewTurns:
         background: bool,
         rank: int = 0,
         phase: str = "",
+        verification: bool = False,
         parallel_batches: bool = False,
         wait: bool = True,
     ) -> AsyncIterator[int]:
         if phase not in {"security", "review"}:
-            async with self._ticket(pr, background, rank, wait) as slot:
+            async with self._ticket(pr, background, verification, rank, wait) as slot:
                 yield slot
             return
         limit = self.capacity if parallel_batches and not background else 1
@@ -125,7 +165,7 @@ class ReviewTurns:
         try:
             if not wait and gate.locked():
                 raise AccountBusy
-            async with gate, self._ticket(pr, background, rank, wait) as slot:
+            async with gate, self._ticket(pr, background, verification, rank, wait) as slot:
                 yield slot
         finally:
             self._users[key] -= 1
@@ -136,8 +176,10 @@ class ReviewTurns:
                 self._grant()
 
     @asynccontextmanager
-    async def _ticket(self, pr: str, background: bool, rank: int, wait: bool) -> AsyncIterator[int]:
-        lane = self.background if background else self.foreground
+    async def _ticket(
+        self, pr: str, background: bool, verification: bool, rank: int, wait: bool
+    ) -> AsyncIterator[int]:
+        lane = self._lane(background, verification)
         ticket = asyncio.get_running_loop().create_future()
         self._queued[ticket] = self._clock()
         self._ranks[ticket] = rank
@@ -151,7 +193,7 @@ class ReviewTurns:
         finally:
             active = self._active.pop(ticket, None)
             if active is not None:
-                elapsed = max(0.0, self._clock() - active[1])
+                elapsed = max(0.0, self._clock() - active.started)
                 # A long background call consumes future credit. A long
                 # foreground call cannot bank an unlimited burst of reports.
                 delta = -elapsed if background else elapsed * _BACKGROUND_RATIO
