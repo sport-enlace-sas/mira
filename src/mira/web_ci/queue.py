@@ -1,4 +1,4 @@
-"""Durable Web pilot queue. Unknown costs retain their reservation across restarts."""
+"""Durable Web CI queue. Costs are tracked for manual monitoring only."""
 
 import logging
 import math
@@ -11,9 +11,7 @@ from typing import Any
 from mira.db.postgres import connect
 
 log = logging.getLogger(__name__)
-CAP_CENTS = 2000
 PREFLIGHT_CENTS = 850  # USD 7 prior allocation + 1.50 preinstalled image and replay.
-RESERVE_CENTS = 150
 _LOCK = 627012151
 _COLUMNS = "run_id, attempt, pr, source, base, revision"
 
@@ -25,10 +23,6 @@ class Budget:
     actual_cents: int | None
     done: int
     failed: int
-
-    @property
-    def remaining_cents(self) -> int:
-        return CAP_CENTS - PREFLIGHT_CENTS - self.held_cents - (self.actual_cents or 0)
 
 
 @dataclass(frozen=True)
@@ -96,15 +90,15 @@ class Queue:
                     FOREIGN KEY (run_id, attempt) REFERENCES mira_web_ci (run_id, attempt)
                 )
             """)
-            log.info("MIRA Web CI pilot %s", self._budget(db))
+            log.info("MIRA Web CI cost_control=manual %s", self._budget(db))
 
     def _budget(self, db: Any) -> Budget:
         # Round each verified gross amount up separately, including overruns.
-        # Joining on the guest as well as the attempt keeps unknowns fully held.
+        # Only historical reservations contribute to holds. New estimates are informational.
         row = db.execute("""
             SELECT COALESCE(sum(q.reserved_cents),0),
                    COALESCE(sum(GREATEST(q.reserved_cents,q.estimated_cents))
-                            FILTER (WHERE c.actual_usd IS NULL),0),
+                            FILTER (WHERE q.reserved_cents > 0 AND c.actual_usd IS NULL),0),
                    sum(ceil(c.actual_usd * 100))::bigint,
                    count(*) FILTER (WHERE q.state='done'),
                    count(*) FILTER (WHERE q.state='failed')
@@ -128,16 +122,6 @@ class Queue:
                 if Run(*row[:6]) != run:
                     return "conflict"
                 return "superseded" if row[7] else str(row[6])
-            budget = self._budget(db)
-            if budget.remaining_cents < RESERVE_CENTS:
-                log.warning(
-                    "MIRA Web CI %s budget exhausted remaining_cents=%s required_cents=%s %s",
-                    run.label,
-                    budget.remaining_cents,
-                    RESERVE_CENTS,
-                    budget,
-                )
-                return "budget_exhausted"
             if db.execute(
                 "SELECT 1 FROM mira_web_ci WHERE pr=%s AND (run_id,attempt)>(%s,%s)",
                 (run.pr, *run.key),
@@ -156,13 +140,9 @@ class Queue:
         with self.transaction() as db:
             db.execute("""UPDATE mira_web_ci SET state='expired'
                         WHERE state='queued' AND enqueued_at < now()-interval '150 seconds'""")
-            if self._budget(db).remaining_cents < RESERVE_CENTS:
-                db.execute("UPDATE mira_web_ci SET state='budget_exhausted' WHERE state='queued'")
-                return None
             row = db.execute(
                 f"""
-                UPDATE mira_web_ci SET active=true, started_at=now(), state='starting',
-                      reserved_cents=%s
+                UPDATE mira_web_ci SET active=true, started_at=now(), state='starting'
                 WHERE (run_id,attempt)=(
                     SELECT run_id,attempt FROM mira_web_ci
                     WHERE state='queued' AND NOT superseded
@@ -170,7 +150,6 @@ class Queue:
                     ORDER BY enqueued_at,run_id LIMIT 1 FOR UPDATE SKIP LOCKED
                 ) RETURNING {_COLUMNS}
             """,
-                (RESERVE_CENTS,),
             ).fetchone()
             return Run(*row) if row else None
 
@@ -248,7 +227,7 @@ class Queue:
     def destroyed(self, run: Run, vm: str, created: datetime | None, removed: datetime) -> None:
         # https://docs.railway.com/sandboxes#pricing
         # Full-size 24 vCPU / 24 GB at 926 / 463 micro-USD per minute, plus
-        # 1 GB egress. An estimate can increase a hold but never lower one.
+        # 1 GB egress. This is a monitoring estimate, separate from verified costs.
         estimate = None
         if created and created < removed:
             minutes = math.ceil((removed - created).total_seconds() / 60)
@@ -281,12 +260,10 @@ class Queue:
                 (conclusion, *run.key),
             ).fetchone()
             if row:
-                budget = self._budget(db)
                 log.info(
                     "MIRA Web CI %s runner=%s web_conclusion=%s sandbox_seconds=%s "
-                    "estimated_cents=%s reserved_cents=%s pilot_remaining_cents=%s %s",
+                    "estimated_cents=%s reserved_cents=%s cost_control=manual %s",
                     run.label,
                     *row,
-                    budget.remaining_cents,
-                    budget,
+                    self._budget(db),
                 )
