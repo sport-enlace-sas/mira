@@ -278,7 +278,7 @@ async def test_checkpoint_requires_a_unique_pinned_environment_image(monkeypatch
             await Railway(client, "project").verify_checkpoint()
 
 
-async def test_restored_guest_is_checked_without_registration_secrets():
+async def test_restored_guest_is_checked_without_registration_secrets(caplog):
     from unittest.mock import AsyncMock
 
     from mira.web_ci.railway import Railway
@@ -290,7 +290,8 @@ async def test_restored_guest_is_checked_without_registration_secrets():
         await r.verify_guest("vm")
         assert check.call_args.args == ("vm", "POST", "/http/exec")
         data = check.call_args.kwargs["json"]
-        assert data["wait"] is True and data["timeoutSec"] <= 30
+        assert data["wait"] is True and 20 <= data["timeoutSec"] <= 30
+        assert data["timeoutSec"] + 10 < check.call_args.kwargs["timeout"] <= 45
         assert not data.get("env")
         cmd = data["command"]
         for term in (
@@ -307,9 +308,14 @@ async def test_restored_guest_is_checked_without_registration_secrets():
         assert "JIT_CONFIG" not in cmd and "sealed-token" not in cmd
         subprocess.run(["bash", "-n"], input=cmd, text=True, check=True)
         for bad in ({}, {"exitCode": 1}, {"exitCode": 0, "timedOut": True}, {"running": True}):
-            check.return_value = bad
+            check.return_value = {**bad, "stderr": "private-output"}
             with pytest.raises(RuntimeError):
                 await r.verify_guest("vm")
+        assert "preflight timeout" in caplog.text
+        assert "preflight incomplete" in caplog.text
+        assert "preflight rejected" in caplog.text
+        assert "private-output" not in caplog.text and "sealed-token" not in caplog.text
+        assert check.await_count == 5
 
 
 def test_checkpoint_recipe_and_cache_handoff(tmp_path):

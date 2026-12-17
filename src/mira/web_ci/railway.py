@@ -1,6 +1,7 @@
 """Railway Sandbox lifecycle. Project token only, no inherited service variables."""
 
 import asyncio
+import logging
 import os
 import time
 from datetime import datetime
@@ -12,8 +13,8 @@ import httpx
 from mira.web_ci.queue import COMMAND_SECONDS, RUNNER_MINUTES
 
 # https://docs.railway.com/sandboxes#checkpoints and /sandboxes/http-api
-# A 30 minute guest at full capacity costs under USD 1.01 in compute. The runner
-# stops at 1 GB of observed egress. MIRA logs estimates for manual monitoring.
+# MIRA logs estimates for manual monitoring.
+log = logging.getLogger(__name__)
 BACKBOARD = "https://backboard.railway.com"
 CHECKPOINT = "mira-web-v2-9c1297bcf6be"
 QUALITY_CHECKPOINT = "mira-quality-v3-20261217"
@@ -171,17 +172,29 @@ class Railway:
             raise RuntimeError("Missing or replaced Web checkpoint")
 
     async def verify_guest(self, vm: str) -> None:
+        # The first read of the restored runner archive can take longer than
+        # eight seconds. Allow the sandbox its ten-second termination window
+        # before the HTTP deadline, still within the original startup budget.
         result = await self.shell(
             vm,
             "POST",
             "/http/exec",
+            timeout=36,
             json={
                 "command": VERIFY_SEED + (QUALITY_SEED if self.quality else ""),
-                "timeoutSec": 8,
+                "timeoutSec": 24,
                 "wait": True,
             },
         )
         if result.get("exitCode") != 0 or result.get("timedOut") or result.get("running"):
+            cause = (
+                "timeout"
+                if result.get("timedOut")
+                else "incomplete"
+                if result.get("running")
+                else "rejected"
+            )
+            log.warning("MIRA Web CI preflight %s", cause)
             raise RuntimeError("Web checkpoint preflight failed")
 
     async def create(self) -> str:
