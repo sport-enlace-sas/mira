@@ -29,20 +29,29 @@ command -v rootlesskit >/dev/null
 command -v dockerd >/dev/null
 """.replace("__QUALITY_CHECKPOINT__", QUALITY_CHECKPOINT)
 
-# Create only the subordinate UID mapping. No runner credentials are passed
-# to the keeper. Each job enters its own network, filesystem and PID namespaces.
+# One subordinate user namespace and RootlessKit API per Docker job.
+# Keepers carry no runner credentials. Never recycle a slot within a PR.
+# The full plan includes 4 API, 4 API E2E, 3 PostgreSQL and 1 repository job.
 QUALITY_NS = r"""
-runuser -u miraweb -- env -i HOME=/home/miraweb PATH=/usr/local/bin:/usr/bin:/bin \
-  rootlesskit --state-dir=/home/miraweb/.quality-ns --net=host \
-  sh -c 'echo $$ > /home/miraweb/.quality-ns/holder; exec sleep __LIFETIME__' &
-keeper=$!
-trap 'kill "$keeper" 2>/dev/null || true' EXIT
-for i in $(seq 1 50); do
-  test -s .quality-ns/holder && test -S .quality-ns/api.sock && break
-  sleep .1
+runuser -u miraweb -- mkdir -m 0700 /home/miraweb/.quality-ns
+keepers=''
+trap 'for keeper in $keepers; do kill "$keeper" 2>/dev/null || true; done' EXIT
+for slot in $(seq 1 12); do
+  dir=/home/miraweb/.quality-ns/$slot
+  runuser -u miraweb -- env -i HOME=/home/miraweb PATH=/usr/local/bin:/usr/bin:/bin \
+    rootlesskit --state-dir="$dir" --net=host \
+    sh -c 'echo $$ > "$1/holder"; exec sleep __LIFETIME__' sh "$dir" &
+  keepers="$keepers $!"
 done
-test -S .quality-ns/api.sock
-test -e "/proc/$(cat .quality-ns/holder)/ns/user"
+for slot in $(seq 1 12); do
+  dir=/home/miraweb/.quality-ns/$slot
+  for i in $(seq 1 100); do
+    test -s "$dir/holder" && test -S "$dir/api.sock" && break
+    sleep .1
+  done
+  test -S "$dir/api.sock"
+  test -e "/proc/$(cat "$dir/holder")/ns/user"
+done
 """.replace("__LIFETIME__", str(COMMAND_SECONDS + 10))
 
 # Check the clean guest before asking GitHub for credentials. Repeat those
