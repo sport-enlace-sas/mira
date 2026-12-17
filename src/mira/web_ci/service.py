@@ -143,6 +143,9 @@ class Current:
         return job.get("conclusion")
 
     async def __call__(self, run: Run) -> bool:
+        return await self.admission(run) is True
+
+    async def admission(self, run: Run) -> bool | None:
         token = await self.installation_token()
         headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}
         reason = await self._rejection(run, headers)
@@ -153,7 +156,7 @@ class Current:
             reason = await self._rejection(run, headers)
         if reason:
             log.warning("MIRA Web CI %s pr=%s rejected reason=%s", run.label, run.pr, reason)
-            return False
+            return None if reason == "reservation_pending" else False
         return True
 
     async def _rejection(self, run: Run, headers: dict[str, str]) -> str | None:
@@ -214,6 +217,6 @@ def configure(app: FastAPI, auth: GitHubAppAuth | None, db: AppDatabase) -> Pilo
     railway = Railway(client, project)
     # Without a checkpoint we still need to reconcile a guest from the previous deploy.
     if railway.configured:
-        mount(app, queue, current)
+        mount(app, queue, current.admission)
     runners = Runners(client, registrar or current.installation_token)
     return Pilot(Worker(queue, railway, runners, current, current.conclusion), client)

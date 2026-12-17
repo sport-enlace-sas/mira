@@ -11,6 +11,14 @@ from mira.web_ci.queue import Run
 API = "https://api.github.com/orgs/sport-enlace-sas/actions"
 
 
+def rejected_removal(error: httpx.HTTPStatusError, runner: int) -> bool:
+    return (
+        error.response.status_code == 422
+        and error.request.method == "DELETE"
+        and error.request.url == f"{API}/runners/{runner}"
+    )
+
+
 class Runners:
     def __init__(
         self, client: httpx.AsyncClient, token: str | Callable[[], Awaitable[str]]
@@ -65,6 +73,28 @@ class Runners:
     async def status(self, runner: int) -> dict[str, Any] | None:
         r = await self.client.get(API + f"/runners/{runner}", headers=await self.headers())
         return None if r.status_code == 404 else r.raise_for_status().json()
+
+    async def offline_busy(self, run: Run, runner: int) -> bool | None:
+        """Return busy for this exact offline runner, or None if already removed."""
+        # https://docs.github.com/en/rest/actions/self-hosted-runners#get-a-self-hosted-runner-for-an-organization
+        info = await self.status(runner)
+        if info is None:
+            return None
+        labels = [
+            label["name"]
+            for label in info.get("labels") or []
+            if label.get("name", "").startswith("mira-web-")
+        ]
+        busy = info.get("busy")
+        if (
+            info.get("id") != runner
+            or info.get("name") != run.label
+            or labels != [run.label]
+            or info.get("status") != "offline"
+            or not isinstance(busy, bool)
+        ):
+            raise RuntimeError("Cannot confirm offline JIT identity")
+        return busy
 
     async def lookup(self, run: Run) -> int | None:
         response = await self.client.get(
