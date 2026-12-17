@@ -2184,9 +2184,11 @@ async def test_recovered_review_only_continues_its_own_open_check(monkeypatch, c
 
     from mira.config import MiraConfig
     from mira.core.engine import ReviewEngine
+    from mira.providers import github as github_provider
 
     monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
-    provider = GitHubProvider("test-token")
+    # Enterprise configuration tests reload the module and replace its provider class.
+    provider = github_provider.GitHubProvider("test-token")
     pr = replace(_make_pr_info(), head_sha="a" * 40, base_sha="b" * 40)
     repo = {"id": 1, "full_name": "o/r", "fork": False}
     trace = SimpleNamespace(job_id=6262, interrupted_attempt=0)
