@@ -29,10 +29,10 @@ from mira.ai.audit import AuditWriter
 from mira.ai.catalog import catalog_ttl
 from mira.ai.credentials import CredentialBroker
 from mira.ai.inference_slots import AccountBusy
+from mira.ai.live_routes import live_routes
 from mira.ai.models import SCENARIOS, FlowInput, FlowNode
 from mira.ai.review_turns import ReviewTurns
 from mira.ai.store import AIStore, ConflictError, CredentialNotFound, new_id
-from mira.ai.verification_routes import verification_routes
 from mira.config import LLMConfig, load_config
 from mira.core.batch_checkpoints import mark_inference_started, waiting_batch
 from mira.core.review_limits import latest_only, verify_fast
@@ -1016,11 +1016,12 @@ class FlowProvider:
         compact_walkthrough = bool(
             mode == "real" and self.shared.get("compact_report") and self.scenario == "walkthrough"
         )
-        fast_verifier = bool(
+        technical = self.scenario in {"review", "security"} and latest_only()
+        fast_route = bool(
             adaptive
             and pr_key
             and verify_fast()
-            and self.shared.get("finding_verification")
+            and (technical or self.shared.get("finding_verification"))
             and not self.shared.get("background")
         )
         routes = self.runtime.account_router.routes(
@@ -1030,11 +1031,19 @@ class FlowProvider:
             flow_connections={node.connection_id for node in nodes},
             compact_walkthrough=compact_walkthrough,
             adaptive=adaptive,
-            prefer_starred_for_pr=bool(adaptive and pr_key and not fast_verifier),
+            prefer_starred_for_pr=bool(adaptive and pr_key and not fast_route),
             native_review=mode == "real" and self._native_review(),
         )
-        if fast_verifier:
-            routes = verification_routes(routes, self.runtime, str(pr_key), run, self._publish_run)
+        if fast_route:
+            routes = live_routes(
+                routes,
+                self.runtime,
+                str(pr_key),
+                run,
+                self._publish_run,
+                phase=self.scenario if technical else "",
+                parallel=self.shared.get("review_strategy") == "v4",
+            )
         timed_out_sessions: set[str] = set()
         strategy = self.shared.get("review_strategy") or self.shared.get("live_trial")
         try:

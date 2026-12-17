@@ -62,11 +62,12 @@ and verification. Two slots share competing live work and either lane can
 borrow idle capacity. Secondary reports, learning and standalone indexing wait
 behind live work. These rules do not interrupt a running inference.
 
-After probing eligible accounts in model order, a live verifier waits for the
+After probing eligible accounts in model order, review, security and live verification wait for the
 first available turn across the configured routes. Only one request acquires
 the credential. Account assignments, quota reserves and access checks still
-apply. Check `verification_wait` and `first_available_verification_turn` in the
-run trace. A provider with no usable quota cannot take an inference.
+apply. The trace records `review_wait` or `verification_wait`, followed by
+`first_available_review_turn` or `first_available_verification_turn`.
+A provider with no usable quota cannot take an inference.
 
 Two related first attempts on the same manifest can share the initial source
 pass. Each keeps its own lease, citations, verdict and retry budget. The run

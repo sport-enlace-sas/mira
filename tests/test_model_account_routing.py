@@ -1208,3 +1208,52 @@ async def test_quota_learned_at_turn_can_recover_before_other_accounts_release(s
     steps = store.runs()[0]["steps"]
     assert any(s.get("cause") == "quota" and s.get("retry_at") for s in steps)
     assert not provider.runtime.account_router.demand
+
+
+@pytest.mark.parametrize("scenario", ["review", "security"])
+async def test_live_batch_does_not_pin_its_wait_to_the_first_claude_login(
+    store, monkeypatch, scenario
+):
+    from mira.ai.account_routing import assigned_review_profiles
+    from mira.ai.review_turns import ReviewTurns
+
+    monkeypatch.setenv("MIRA_LATEST_ONLY", "1")
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
+    anchor = _review_profiles(store, monkeypatch)
+    primary = store.connection(anchor)["active_credential"]
+    (other,) = assigned_review_profiles(store, store.connection(anchor)) - {primary}
+    runtime = AIRuntime(store)
+    preferred = runtime._review_turns[primary] = ReviewTurns()
+    alternate = runtime._review_turns[other] = ReviewTurns()
+    calls = []
+
+    async def infer(client, prompt):
+        calls.append(client.secret["auth"]["claudeAiOauth"]["accessToken"])
+        return '{"ok":true}'
+
+    monkeypatch.setattr(ManagedClaude, "_run_codex", infer)
+    provider = runtime.provider(LLMConfig()).for_scenario(scenario)
+    provider.shared.update(
+        pr_key="acme/repo#1489",
+        worker=2,
+        job_id="6237",
+        review_strategy="v4",
+        is_historical=lambda: False,
+    )
+    async with preferred.acquire("a", background=False):
+        async with alternate.acquire("b", background=False):
+            task = asyncio.create_task(provider.complete([]))
+            try:
+                async with asyncio.timeout(2):
+                    while not (preferred.foreground and alternate.foreground):
+                        await asyncio.sleep(0.005)
+                assert not preferred._verification and not alternate._verification
+            except BaseException:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+        assert await asyncio.wait_for(task, 2) == '{"ok":true}'
+        assert not preferred.foreground
+    assert calls == ["two"]
+    assert not runtime.account_router.demand
+    assert store.runs()[0]["steps"][-1]["selection_detail"] == "first_available_review_turn"

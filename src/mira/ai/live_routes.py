@@ -1,4 +1,4 @@
-"""Let a live verifier take the first eligible turn without racing model calls."""
+"""Let live PR work take the first eligible turn without racing model calls."""
 
 from __future__ import annotations
 
@@ -19,7 +19,13 @@ Choice = tuple[int, int, FlowNode, AccountRoute]
 
 
 async def _claim(
-    runtime: AIRuntime, lease: AsyncExitStack, candidate: AccountRoute, pr: str, after: float
+    runtime: AIRuntime,
+    lease: AsyncExitStack,
+    candidate: AccountRoute,
+    pr: str,
+    after: float,
+    phase: str,
+    parallel: bool,
 ) -> int:
     if after > time.monotonic():
         await asyncio.sleep(after - time.monotonic())
@@ -27,15 +33,22 @@ async def _claim(
         candidate.credential_id,
         ReviewTurns(capacity=runtime.inference_capacity(candidate.connection)),
     )
-    return await lease.enter_async_context(turns.acquire(pr, background=False, verification=True))
+    return await lease.enter_async_context(
+        turns.acquire(
+            pr, background=False, verification=not phase, phase=phase, parallel_batches=parallel
+        )
+    )
 
 
-async def verification_routes(
+async def live_routes(
     probes: AsyncGenerator[Choice, None],
     runtime: AIRuntime,
     pr: str,
     run: dict,
     publish: Callable[[dict], None],
+    *,
+    phase: str,
+    parallel: bool,
 ) -> AsyncGenerator[Choice, None]:
     """Preserve model and account order for immediate probes, then wait across accounts.
 
@@ -45,6 +58,7 @@ async def verification_routes(
     """
     waiting: list[Choice] = []
     cooling: list[Choice] = []
+    lane = "review" if phase else "verification"
 
     def remember_quota(choice: Choice) -> None:
         # A worker can learn a limit between our probe and the actual lease.
@@ -74,7 +88,7 @@ async def verification_routes(
     while waiting:
         started = time.monotonic()
         # Publish the wait as such even while no single credential owns it.
-        run["verification_wait"] = {
+        run[f"{lane}_wait"] = {
             "since": time.time(),
             "accounts": len({x[3].capacity_key for x in waiting}),
         }
@@ -88,7 +102,7 @@ async def verification_routes(
                         "phase": "waiting_for_session",
                         "result": "running",
                         "cause": "",
-                        "action": "Waiting for the first available verification turn",
+                        "action": f"Waiting for the first available {lane} turn",
                     },
                 ],
             }
@@ -110,7 +124,9 @@ async def verification_routes(
                     return
                 lease = AsyncExitStack()
                 scope.push_async_callback(lease.aclose)
-                grant = _claim(runtime, lease, candidate, pr, blocked_until.get(key, 0))
+                grant = _claim(
+                    runtime, lease, candidate, pr, blocked_until.get(key, 0), phase, parallel
+                )
                 entries[key] = (asyncio.create_task(grant), lease, item)
 
             try:
@@ -139,7 +155,7 @@ async def verification_routes(
                             waiting.append(item)
                             register(item)
             finally:
-                run.pop("verification_wait", None)
+                run.pop(f"{lane}_wait", None)
                 for task, _, _ in tickets.values():
                     if not task.done():
                         task.cancel()
@@ -157,7 +173,7 @@ async def verification_routes(
             route.busy = False
             route.reserved_slot = winner.result()
             route.reserved_ms = int((time.monotonic() - started) * 1000)
-            route.detail = "first_available_verification_turn"
+            route.detail = f"first_available_{lane}_turn"
             yield selected
             if route.busy and not run["steps"][-1].get("session_acquired_at"):
                 # Release this turn before backoff. Other accounts remain eligible.
