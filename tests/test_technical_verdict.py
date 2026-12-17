@@ -750,3 +750,115 @@ def test_optional_description_preserves_inline_diagrams_without_a_report_link():
     assert body.count("```mermaid") == 3
     assert "Ready in the full report" not in body
     assert narrative in body and len(body.encode()) <= 5_500
+
+
+def test_report_distinguishes_three_independent_results():
+    from mira.core.ci_snapshot import CIStatus
+
+    body = _render(
+        payload={
+            "files": [
+                {"path": "a", "status": "reviewed"},
+                {"path": "b", "status": "ignored", "reason": "generated"},
+            ]
+        },
+        ci_status=CIStatus("failed", 4123),
+    )
+    cover = _visible_comment(body)
+    assert "**Tests & CI** | [Failed](https://github.com/acme/api/actions/runs/4123)" in cover
+    assert "**Diff coverage** | 1 of 1 eligible files reviewed · 1 ignored" in cover
+    assert "**Finding verification** | No open findings" in cover
+    assert "Approval confidence 5/5" in cover
+    assert "CI failed" in cover and HEAD[:12] in cover
+    assert "Passed" not in _visible_comment(_render())
+
+
+def _check(name, conclusion="success", run=4123, pr=9, base=BASE):
+    return {
+        "name": name,
+        "head_sha": HEAD,
+        "app": {"slug": "github-actions"},
+        "status": "completed" if conclusion else "in_progress",
+        "conclusion": conclusion,
+        "details_url": f"https://github.com/acme/api/actions/runs/{run}/job/33",
+        "pull_requests": [{"number": pr, "head": {"sha": HEAD}, "base": {"sha": base}}],
+    }
+
+
+def test_ci_snapshot_only_counts_the_current_pull_revision():
+    from mira.core.ci_snapshot import classify_ci
+
+    gate = "Monorepo quality gate"
+    jobs = [
+        _check(gate, run=4100),
+        _check("PR source policy"),
+        _check(gate, run=4140, pr=7),
+        _check(gate, run=4141, base=CONSUMER),
+        _check(gate) | {"app": {"slug": "other"}},
+        _check(gate) | {"head_sha": CONSUMER},
+        _check("railway-web / MIRA / Reserve Railway", "failure"),
+    ]
+    result = classify_ci(PR, jobs)
+    assert result.state == "failed" and result.run_id == 4123
+    assert classify_ci(PR, jobs[:6]).state == "pending"
+    assert classify_ci(PR, [_check(gate)]).state == "passed"
+
+
+def test_ci_snapshot_never_calls_missing_or_skipped_jobs_a_pass():
+    from mira.core.ci_snapshot import classify_ci
+
+    assert classify_ci(PR, []).state == "unknown"
+    assert classify_ci(PR, [_check("Quality / web")]).state == "pending"
+    assert classify_ci(PR, [_check("Monorepo quality gate", "skipped")]).state == "incomplete"
+    assert classify_ci(PR, [_check("Monorepo quality gate", "cancelled")]).state == "incomplete"
+    assert (
+        classify_ci(PR, [_check("Monorepo quality gate"), _check("Quality / web", None)]).state
+        == "pending"
+    )
+
+
+def test_waiting_report_points_to_tests_for_this_sha():
+    body = ReviewEngine._progress_markdown(PR, "<!-- marker -->", "### Audit progress\nWaiting")
+    assert body.startswith(f"<!-- marker -->\n## Mira Audit · `{HEAD[:12]}`\n")
+    assert f"https://github.com/acme/api/pull/9/checks?sha={HEAD}" in body
+    assert "### Audit progress" in body
+
+
+@pytest.mark.asyncio
+async def test_ci_snapshot_paginates_a_large_pr_without_losing_the_gate(monkeypatch):
+    import httpx
+
+    from mira.core.ci_snapshot import read_ci
+    from mira.providers.github import GitHubProvider
+
+    client = httpx.AsyncClient
+
+    def request(req):
+        assert req.url.path.endswith(f"/commits/{HEAD}/check-runs")
+        if req.url.params.get("page", "1") == "1":
+            rows = [_check("Quality / web")] * 100
+        else:
+            rows = [_check("Monorepo quality gate")]
+        return httpx.Response(200, json={"total_count": 101, "check_runs": rows})
+
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(request), **kw)
+    )
+    result = await read_ci(GitHubProvider("test"), PR)
+    assert result.state == "passed"
+
+
+@pytest.mark.asyncio
+async def test_ci_snapshot_has_no_authority_over_a_missing_or_stale_gate():
+    from mira.core.ci_snapshot import classify_ci, read_ci
+
+    provider = AsyncMock()
+    provider.audit_ci_checks.side_effect = TimeoutError()
+    assert (await read_ci(provider, PR)).state == "unknown"
+    gate = _check("Monorepo quality gate")
+    next_job = _check("Quality / web", None)
+    next_job["details_url"] = next_job["details_url"].replace("/job/33", "/job/38")
+    assert classify_ci(PR, [gate, next_job]).state == "pending"
+    cancelled = next_job | {"status": "completed", "conclusion": "cancelled"}
+    assert classify_ci(PR, [gate | {"conclusion": "failure"}, cancelled]).state == "incomplete"
+    assert classify_ci(PR, [gate, _check("Quality / web", "cancelled")]).state == "incomplete"

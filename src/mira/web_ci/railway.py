@@ -2,6 +2,7 @@
 
 import os
 import time
+from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
 
@@ -162,18 +163,30 @@ class Railway:
         )
         return str(data["sandboxCreate"]["id"])
 
-    async def destroy(self, vm: str) -> None:
+    async def destroy(self, vm: str) -> datetime | None:
         if vm not in await self.live():
-            return
-        await self.graphql(
+            return None
+        result = await self.graphql(
             """
-            mutation($id:String!,$env:String!){sandboxDestroy(id:$id,environmentId:$env){id status}}
+            mutation($id:String!,$env:String!){
+                sandboxDestroy(id:$id,environmentId:$env){id status createdAt}
+            }
         """,
             id=vm,
             env=self.environment,
         )
         if vm in await self.live():
             raise RuntimeError("Sandbox removal unconfirmed")
+        # Railway does not expose a destroyedAt value. Use its creation time
+        # only when it belongs to the VM whose removal we just confirmed.
+        guest = result.get("sandboxDestroy") or {}
+        if guest.get("id") != vm:
+            return None
+        try:
+            created = datetime.fromisoformat(guest.get("createdAt") or "")
+        except (TypeError, ValueError):
+            return None
+        return created if created.tzinfo else None
 
     async def shell(self, vm: str, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         if not self.session or self.session[0] != vm or self.session[3] <= time.monotonic():

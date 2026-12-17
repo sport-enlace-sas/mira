@@ -7,7 +7,7 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from fastapi import FastAPI
@@ -22,6 +22,12 @@ if TYPE_CHECKING:
     from mira.dashboard.db import AppDatabase
     from mira.platforms.github.auth import GitHubAppAuth
 
+_WEB_JOBS = {
+    "MIRA / Web tests",
+    "railway-web / MIRA / Web tests",
+    "railway-shadow / MIRA / Web tests",
+}
+
 
 @dataclass
 class Current:
@@ -34,6 +40,39 @@ class Current:
         if not repo or not repo.installation_id:
             raise RuntimeError("Missing GitHub App installation for the Web repository")
         return await self.auth.get_installation_token(repo.installation_id)
+
+    async def jobs(self, run: Run, headers: dict[str, str]) -> list[dict[str, Any]]:
+        response = await self.client.get(
+            f"https://api.github.com/repos/{REPO}/actions/runs/{run.run_id}"
+            f"/attempts/{run.attempt}/jobs?per_page=100",
+            headers=headers,
+        )
+        return response.raise_for_status().json()["jobs"]
+
+    async def conclusion(self, run: Run, runner: int) -> str | None:
+        token = await self.installation_token()
+        headers = {"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"}
+        matches = [
+            job
+            for job in await self.jobs(run, headers)
+            if job.get("name") in _WEB_JOBS
+            and job.get("run_id") == run.run_id
+            and job.get("run_attempt") == run.attempt
+            and job.get("head_sha") == run.source
+            and job.get("status") == "completed"
+            and job.get("runner_id") == runner
+            and run.label in (job.get("labels") or [])
+        ]
+        if len(matches) != 1:
+            return None
+        job = matches[0]
+        if job.get("conclusion") == "success" and any(
+            step.get("name") == "Transfer Web tests to GitHub"
+            and step.get("conclusion") == "success"
+            for step in job.get("steps") or []
+        ):
+            return "fallback"
+        return job.get("conclusion")
 
     async def __call__(self, run: Run) -> bool:
         token = await self.installation_token()
@@ -53,11 +92,7 @@ class Current:
             or workflow.get("path") != ".github/workflows/pr-quality-gate.yml"
         ):
             return False
-        response = await self.client.get(
-            f"{url}/actions/runs/{run.run_id}/attempts/{run.attempt}/jobs?per_page=100",
-            headers=headers,
-        )
-        jobs = response.raise_for_status().json()["jobs"]
+        jobs = await self.jobs(run, headers)
         for name in ("PR source policy", "Select quality suites"):
             if [job.get("conclusion") for job in jobs if job["name"] == name] != ["success"]:
                 return False
@@ -75,6 +110,18 @@ class Current:
             }
         ]
         if reservations not in ([("in_progress", None)], [("completed", "success")]):
+            return False
+        # The reserve response can be lost after admission. Hosted recovery
+        # skips the JIT job even when the reservation step succeeded.
+        if any(
+            job.get("name") in _WEB_JOBS
+            and job.get("run_id") == run.run_id
+            and job.get("run_attempt") == run.attempt
+            and job.get("head_sha") == run.source
+            and job.get("status") == "completed"
+            and job.get("conclusion") in {"skipped", "cancelled"}
+            for job in jobs
+        ):
             return False
         response = await self.client.get(f"{url}/pulls/{run.pr}", headers=headers)
         return matches(run, response.raise_for_status().json())
@@ -114,4 +161,4 @@ def configure(app: FastAPI, auth: GitHubAppAuth | None, db: AppDatabase) -> Pilo
     if railway.configured:
         mount(app, queue, current)
     runners = Runners(client, registrar or current.installation_token)
-    return Pilot(Worker(queue, railway, runners, current), client)
+    return Pilot(Worker(queue, railway, runners, current, current.conclusion), client)

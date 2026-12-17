@@ -5051,6 +5051,16 @@ async def test_v4_applies_frozen_policy_only_to_local_contract_files_before_the_
     )
 
 
+async def test_review_grant_handoff_is_not_a_failed_chunk(mock_llm):
+    from mira.exceptions import ReviewBatchHandoff
+
+    config = MiraConfig()
+    config.review.security_pass = config.review.walkthrough = config.review.agentic_tools = False
+    mock_llm.review.side_effect = ReviewBatchHandoff("Saved pending batch")
+    with pytest.raises(ReviewBatchHandoff):
+        await ReviewEngine(config, mock_llm).review_diff(_V4_PATCH)
+
+
 @pytest.mark.parametrize("single_batch", [False, True])
 @pytest.mark.asyncio
 async def test_historical_handoff_resumes_review_and_security_without_repeating_a_batch(

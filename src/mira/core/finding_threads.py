@@ -316,6 +316,7 @@ def finding_review_summary(
     previous_threads=(),
     manifest_id: str = "",
     manifest_url: str | None = None,
+    verification_in_progress: bool = False,
 ) -> str:
     """Summarize the decisions accompanying this review; only confirmed issues enter its table."""
     issues = []
@@ -342,11 +343,18 @@ def finding_review_summary(
             where = f" (`{path}:{line}`)" if location else ""
             possible.append(f"- **{title}**{where} · {question}")
     confirmed, unresolved = len(issues) + len(unlocated), len(possible)
-    parts = [
-        "**Mira Review Summary**",
-        f"{confirmed} confirmed finding{'s' if confirmed != 1 else ''} and "
-        f"{unresolved} possible finding{'s' if unresolved != 1 else ''}.",
-    ]
+    confirmed_text = f"{confirmed} confirmed finding{'s' if confirmed != 1 else ''}"
+    if verification_in_progress:
+        overview = (
+            f"**Verification in progress** · {confirmed_text} in this batch. "
+            "See the audit report for the final result."
+        )
+    else:
+        overview = (
+            f"This batch contains {confirmed_text} and "
+            f"{unresolved} possible finding{'s' if unresolved != 1 else ''}."
+        )
+    parts = ["**Mira Review Summary**", overview]
     origin = _dashboard_origin()
     if (
         origin
@@ -561,6 +569,7 @@ async def _process_finding_delivery(store, app_auth, claim, *, grouped):
                             previous_threads=previous,
                             manifest_id=manifest["id"],
                             manifest_url=manifest.get("url"),
+                            verification_in_progress=claim.get("verification_in_progress", False),
                         ),
                     )
                 else:

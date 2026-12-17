@@ -814,6 +814,26 @@ class GitHubProvider(BaseProvider):
             "Accept": "application/vnd.github+json",
         }
 
+    async def audit_ci_checks(self, pr: PRInfo) -> list[dict]:
+        """Get current check runs for the exact commit without exposing logs in review text."""
+        headers = self._check_run_headers(await self._resolve_token())
+        url = f"{_GITHUB_API_URL}/repos/{pr.owner}/{pr.repo}/commits/{pr.head_sha}/check-runs"
+        async with httpx.AsyncClient(timeout=3) as client:
+            rows = []
+            for number in range(1, 4):
+                response = await client.get(
+                    url,
+                    headers=headers,
+                    params={"per_page": 100, "filter": "latest", "page": number},
+                )
+                response.raise_for_status()
+                page = response.json()
+                rows.extend(page["check_runs"])
+                if page["total_count"] == len(rows):
+                    return rows
+            # An incomplete snapshot cannot establish a passing quality gate.
+            return []
+
     async def write_audit_placeholder(
         self,
         pr_info: PRInfo,

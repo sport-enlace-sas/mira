@@ -132,7 +132,8 @@ def test_completed_inventory_cannot_clear_confirmed_possible_or_prior_findings()
     )
     assert record["counts"] == {"new": 1, "prior": 36, "pending": 39, "discarded": 0}
     visible = _report(projected, verdict).partition("<details>")[0]
-    assert "MIRA approval: BLOCKED" in visible and "0 pending" in visible
+    assert "MIRA approval: BLOCKED" in visible
+    assert "7 of 7 checked · 0 queued · 0 in progress" in visible
     assert "1 confirmed" in visible and "36 prior" in visible
     assert "39 items" in visible and "6 possible" in visible
     assert visible.count("**Actions before approval**") == 1

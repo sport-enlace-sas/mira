@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -33,7 +33,8 @@ from mira.ai.models import SCENARIOS, FlowInput, FlowNode
 from mira.ai.review_turns import ReviewTurns
 from mira.ai.store import AIStore, ConflictError, CredentialNotFound, new_id
 from mira.config import LLMConfig, load_config
-from mira.exceptions import CoverageStage, LLMError
+from mira.core.batch_checkpoints import mark_inference_started, waiting_batch
+from mira.exceptions import CoverageStage, LLMError, ReviewBatchHandoff
 from mira.llm.utils import OUTPUT_LANGUAGE
 
 _runtime: AIRuntime | None = None
@@ -51,6 +52,24 @@ class FlowExhaustedError(LLMError):
 
 class _SessionTimeoutError(TimeoutError):
     """The node exhausted its budget while acquiring its exclusive session."""
+
+
+class _RequeueTurn(Exception):
+    """Priority changed while queued. Release every reservation before retrying."""
+
+
+async def _revalidate_turn(
+    historical: Callable[[], bool] | None, archived: bool | None = None
+) -> bool:
+    if historical is None:
+        return False
+    latest = bool(await asyncio.to_thread(historical))
+    batch = waiting_batch()
+    if (archived is not None and archived != latest) or (
+        latest and batch and await asyncio.to_thread(batch.turn_should_yield)
+    ):
+        raise _RequeueTurn
+    return latest
 
 
 class _RouteUnavailable(Exception):
@@ -675,8 +694,14 @@ class FlowProvider:
         # Keep the reservation on auth retry, but retry with the exclusive broker.
         capacity = self.runtime.inference_capacity(connection)
         pr_key = self.shared.get("pr_key")
+        historical = None
+        archived = False
         slot = None
         async with AsyncExitStack() as reservation:
+            if route.account_key and route.reason != "pinned_credential":
+                reservation.enter_context(
+                    self.runtime.account_router.track_demand(route.capacity_key)
+                )
             if (
                 route.adaptive
                 and not route.wait_for_slot
@@ -710,6 +735,7 @@ class FlowProvider:
                         # not a failed OAuth acquisition or an inference attempt.
                         wait_started = time.monotonic()
                         if renewal == 0:
+                            wait_started -= step.get("turn_wait_ms", 0) / 1000
                             deferred = self.scenario in {
                                 "learning",
                                 "walkthrough",
@@ -727,13 +753,17 @@ class FlowProvider:
                                     active_id, ReviewTurns(capacity=capacity)
                                 )
                                 historical = self.shared.get("is_historical")
-                                archived = bool(historical and await asyncio.to_thread(historical))
-                                if self.scenario == "learning":
-                                    run["budget_lane"] = "learning"
-                                elif archived:
-                                    run["budget_lane"] = "history"
+                                archived = await _revalidate_turn(historical)
+                                # A saved finding may outlive multiple pushes. Its
+                                # claim-time priority is only a fallback without a
+                                # live lookup. Reports still have their own priority.
+                                live_finding = historical is not None and self.shared.get(
+                                    "finding_verification"
+                                )
                                 background = bool(
-                                    self.shared.get("background") or archived or deferred
+                                    archived
+                                    or deferred
+                                    or (self.shared.get("background") and not live_finding)
                                 )
                                 rank = 2 if self.scenario == "learning" else int(deferred)
                                 step["turn_rank"] = rank
@@ -758,6 +788,7 @@ class FlowProvider:
                                         and session_turns.owned_only_by(pr)
                                     )
                                     raise
+                                await _revalidate_turn(historical, archived)
                                 step["session_slot"] = slot
                                 step["session_capacity"] = capacity
                                 step["turn_wait_ms"] = int((time.monotonic() - wait_started) * 1000)
@@ -842,6 +873,14 @@ class FlowProvider:
                                 step.get("turn_wait_ms", 0) + step["credential_wait_ms"]
                             )
 
+                        if not renewal:
+                            # The account or credential can have its own cross-process wait.
+                            await _revalidate_turn(historical, archived)
+                            if self.scenario == "learning":
+                                run["budget_lane"] = "learning"
+                            elif archived:
+                                run["budget_lane"] = "history"
+                            mark_inference_started()
                         step["session_acquired_at"] = time.time()
                         step["phase"] = "requesting"
                         if route.adaptive:
@@ -873,7 +912,7 @@ class FlowProvider:
                     if shared_revision is not None:
                         self.runtime.broker.touch_shared(active_id, shared_revision)
                     return result
-                except (CredentialNotFound, _RouteUnavailable):
+                except (CredentialNotFound, _RouteUnavailable, _RequeueTurn):
                     raise
                 except Exception as error:
                     if renewal == 0 and metadata.get("renewable") and classify(error)[0] == "auth":
@@ -1175,20 +1214,27 @@ class FlowProvider:
                                 )
                             result = '{"ok":true}'
                         else:
-                            result = await self._execute_node(
-                                connection,
-                                node,
-                                method,
-                                messages,
-                                kwargs,
-                                active_id,
-                                metadata,
-                                step,
-                                run,
-                                worker=worker,
-                                route=route,
-                                preferred=preferred,
-                            )
+                            while True:
+                                try:
+                                    result = await self._execute_node(
+                                        connection,
+                                        node,
+                                        method,
+                                        messages,
+                                        kwargs,
+                                        active_id,
+                                        metadata,
+                                        step,
+                                        run,
+                                        worker=worker,
+                                        route=route,
+                                        preferred=preferred,
+                                    )
+                                    break
+                                except _RequeueTurn:
+                                    step["turn_wait_ms"] = int((time.monotonic() - started) * 1000)
+                                    if batch := waiting_batch():
+                                        await batch.yield_turn()
                             if step.get("session_mode") != "shared":
                                 await self.runtime.broker.health(active_id, "ready")
                             self._record_access(active_id, node, "verified")
@@ -1201,6 +1247,10 @@ class FlowProvider:
                         self.shared["last_success_model"] = node.model
                         run["status"] = "success"
                         return result
+                    except ReviewBatchHandoff:
+                        step.update(result="skipped", phase="finished", cause="history_handoff")
+                        run["status"] = "cancelled"
+                        raise
                     except asyncio.CancelledError:
                         step.update(result="cancelled", phase="finished", cause="cancelled")
                         raise

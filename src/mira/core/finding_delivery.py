@@ -9,6 +9,7 @@ from collections import Counter
 from contextlib import AsyncExitStack
 from functools import partial
 
+from mira.core.ci_snapshot import read_ci
 from mira.core.review_reports import (
     TechnicalVerdict,
     assess_technical_review,
@@ -434,6 +435,7 @@ async def publish_finding_verification(
                 raise ValueError("audit_app_identity_unavailable")
             errors = []
             if comment_id:
+                projected = {**projected, "_ci_status": await read_ci(provider, pr)}
 
                 def rewrite(body):
                     if not allowed():

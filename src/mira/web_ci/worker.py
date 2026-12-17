@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 from mira.web_ci.github import Runners
 from mira.web_ci.queue import Queue, Run
@@ -20,19 +21,37 @@ class Worker:
     railway: Railway
     runners: Runners
     current: Callable[[Run], Awaitable[bool]]
+    conclusion: Callable[[Run, int], Awaitable[str | None]] | None = None
 
     async def cleanup(self, run: Run, vm: str | None, runner: int | None, state: str) -> None:
         # Keep the slot occupied if either provider cannot confirm removal.
         if vm is not None:
-            await self.railway.destroy(vm)
-            if runner is None:
+            created = await self.railway.destroy(vm)
+            removed = datetime.now(UTC)
+        try:
+            if vm is not None and runner is None:
                 runner = await self.runners.lookup(run)
-        if runner is not None:
-            await self.runners.remove(runner)
+            if runner is not None:
+                await self.runners.remove(runner)
+        finally:
+            # A runner removal can time out after confirmed VM destruction.
+            # A later recovery can no longer recover the original duration.
+            if vm is not None:
+                await asyncio.to_thread(self.queue.destroyed, run, vm, created, removed)
         if state == "recovering":
             await asyncio.to_thread(self.queue.release_recovered, run)
         else:
             await asyncio.to_thread(self.queue.finish, run, state)
+        result = None
+        if runner is not None and self.conclusion:
+            try:
+                async with asyncio.timeout(5):
+                    result = await self.conclusion(run, runner)
+            except Exception as error:
+                log.warning(
+                    "Web job result unavailable for %s (%s)", run.label, type(error).__name__
+                )
+        await asyncio.to_thread(self.queue.report, run, result)
 
     async def recover(self) -> None:
         active = await asyncio.to_thread(self.queue.takeover)
