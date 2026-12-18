@@ -116,6 +116,23 @@ async def test_health_returns_503_when_postgres_unreachable(
     assert resp.json()["detail"] == "database unavailable"
 
 
+def test_github_review_server_does_not_accept_runner_reservations(
+    app_auth: GitHubAppAuth, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Old deployment variables can outlive the runner integration.
+    monkeypatch.setenv("DATABASE_URL", ":memory:")
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT_ID", "test")
+    monkeypatch.setenv("MIRA_WEB_RAILWAY_TOKEN", "unused")
+    monkeypatch.setenv("MIRA_WEB_RUNNER_APP", "1")
+    monkeypatch.delenv("MIRA_WEB_RUNNER_TOKEN", raising=False)
+    monkeypatch.setenv("MIRA_WEB_CHECKPOINT_REVISION", "test@2026-12-16T00:00:00Z")
+    app = create_app(app_auth=app_auth, webhook_secret=WEBHOOK_SECRET, bot_name=BOT_NAME)
+    paths = {getattr(route, "path", None) for route in app.routes}
+    assert "/github/webhook" in paths
+    assert "/health" in paths
+    assert "/github/ci/web" not in paths
+
+
 async def test_health_reports_a_failed_review_supervisor(app_auth: GitHubAppAuth) -> None:
     app = create_app(app_auth=app_auth, webhook_secret=WEBHOOK_SECRET, bot_name=BOT_NAME)
     app.state.review_worker_unavailable.set()

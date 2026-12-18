@@ -732,7 +732,7 @@ export function ReviewJobsPage() {
         </Button>
       </header>
 
-      {isAdmin && <ReviewContingency refresh={refresh} onChange={refreshJobs} />}
+      {isAdmin && <ReviewContingency onChange={refreshJobs} />}
       {isAdmin && <details className="rounded-xl border bg-card p-3.5 sm:p-4" onToggle={(event) => setTrialOpen(event.currentTarget.open)}>
         <summary className="cursor-pointer font-medium">Pilot comparison · time, tokens, and accuracy</summary>
         {trialOpen && <LiveTrialResults />}

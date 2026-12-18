@@ -100,8 +100,6 @@ EXPECTED_ROUTES = {
     ("/api/setup/status", "GET"),
     ("/api/stats", "GET"),
     ("/api/stats/timeseries", "GET"),
-    ("/api/test-runs", "GET"),
-    ("/api/test-runs", "POST"),
     ("/api/uninstalls/pending", "GET"),
     ("/api/uninstalls/{installation_id}/delete", "POST"),
     ("/api/uninstalls/{installation_id}/keep", "POST"),
