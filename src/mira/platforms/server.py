@@ -730,8 +730,8 @@ def create_app(
                 "Live review trial %s enrollment timestamps %.0f to %.0f UTC", trial.id, start, end
             )
         policy = load_config().review
-        deliver_adaptive = app_auth is not None and (
-            policy.adaptive_audit or policy.retains_review_versions() or trial is not None
+        deliver_adaptive = app_auth is not None and policy.uses_feedback_queue(
+            trial_active=trial is not None
         )
 
         # Backfill is a GitHub-installation concept; skip it on GitLab-only.

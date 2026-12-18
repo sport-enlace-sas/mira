@@ -643,8 +643,7 @@ async def dispatch_github_event(
 
             if has_mention(rc_body, names):
                 background_tasks.add_task(handle_thread_reject, payload, app_auth, bot_name)
-            # Match the supervisor's activation, including pre-pilot PRs.
-            if cfg.review.adaptive_audit or trial is not None:
+            if cfg.review.uses_feedback_queue(trial_active=trial is not None):
                 enqueue_github_thread_feedback(payload, _get_app_db())
             else:
                 background_tasks.add_task(

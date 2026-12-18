@@ -406,6 +406,10 @@ class ReviewConfig(BaseModel):
         )
         return self.exact_push_history or (self.exact_coverage and adaptive)
 
+    def uses_feedback_queue(self, *, trial_active: bool) -> bool:
+        """GitHub reply admission and its background worker must use the same policy."""
+        return self.adaptive_audit or self.retains_review_versions() or trial_active
+
     @field_validator("web_base_urls")
     @classmethod
     def _validate_web_base_urls(cls, value: dict[str, str]) -> dict[str, str]:
