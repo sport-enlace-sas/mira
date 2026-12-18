@@ -255,12 +255,10 @@ def test_current_pair_admission_fences_a_running_old_worker_even_on_redelivery(
         assert pending is None
 
 
-async def test_corporate_thread_reply_keeps_the_existing_learning_mode(
-    monkeypatch, corporate_policy
-):
+async def test_unversioned_thread_reply_keeps_the_existing_learning_mode(monkeypatch):
     from mira.analysis import thread_learning
 
-    monkeypatch.setattr(webhook, "load_config", lambda: corporate_policy)
+    monkeypatch.setattr(webhook, "load_config", MiraConfig)
     monkeypatch.delenv("MIRA_LIVE_TRIAL_ID", raising=False)
     auth = SimpleNamespace(get_bot_identity=AsyncMock(return_value="mira"))
     learning = AsyncMock()
@@ -278,6 +276,50 @@ async def test_corporate_thread_reply_keeps_the_existing_learning_mode(
     )
     await tasks()
     learning.assert_awaited_once()
+
+
+async def test_corporate_thread_reply_waits_for_the_next_learning_day(
+    tmp_path, monkeypatch, corporate_policy
+):
+    from mira.ai.store import AIStore
+
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setenv("MIRA_LEARNING_DAILY_TOKENS", "50")
+    monkeypatch.setattr(webhook, "load_config", lambda: corporate_policy)
+    monkeypatch.setattr(webhook, "configured_trial", lambda: None)
+    db = AppDatabase(str(tmp_path / "feedback.db"), admin_password="test-password")
+    monkeypatch.setattr(webhook, "_get_app_db", lambda: db)
+    AIStore(db, tmp_path / "ai").save_run(
+        {
+            "id": "learning",
+            "created_at": now,
+            "budget_lane": "learning",
+            "steps": [{"usage": {"total_tokens": 50}}],
+        }
+    )
+    auth = SimpleNamespace(get_bot_identity=AsyncMock(return_value="mira"))
+    payload = {
+        "action": "created",
+        "repository": {"owner": {"login": PR.owner}, "name": PR.repo},
+        "pull_request": {"number": PR.number},
+        "installation": {"id": 20},
+        "comment": {"id": 12, "in_reply_to_id": 11, "body": "Fixed", "user": {"login": "dev"}},
+    }
+    tasks = BackgroundTasks()
+    for _ in range(2):
+        await webhook.dispatch_github_event(
+            "pull_request_review_comment", payload, auth, "mira", tasks
+        )
+    assert not tasks.tasks
+    [row] = db.list_thread_feedback()
+    assert (row["status"], row["attempts"]) == ("pending", 0)
+    assert db.claim_next_thread_feedback() is None
+    now += 86400
+    job = db.claim_next_thread_feedback()
+    assert job and (job.finding_comment_id, job.reply_comment_id, job.attempts) == (11, 12, 1)
+    assert db.claim_next_thread_feedback() is None
+    db.close()
 
 
 @pytest.mark.parametrize("command,full", [("review", True), ("review-rest", False)])

@@ -1,22 +1,10 @@
-import { FlaskConical, GitPullRequest, LoaderCircle, RotateCcw } from "lucide-react"
-import { useRef, useState } from "react"
+import { GitPullRequest, LoaderCircle, RotateCcw } from "lucide-react"
+import { useState } from "react"
 import { toast } from "sonner"
 
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { api } from "@/lib/api"
-import { useAsync } from "@/lib/hooks"
-
-import { formatDuration } from "./advisory-format"
-
-const TEST_STATUS: Record<string, string> = {
-  IN_PROGRESS: "Running",
-  SUCCEEDED: "Succeeded",
-  FAILED: "Failed",
-  FAULT: "Runner error",
-  TIMED_OUT: "Timed out",
-  STOPPED: "Stopped",
-}
 
 function errorDetail(error: unknown) {
   if (error instanceof Error) {
@@ -33,27 +21,16 @@ function errorDetail(error: unknown) {
   return "Couldn't complete the request. Try again."
 }
 
-export function ReviewContingency({ refresh, onChange }: { refresh: number; onChange: () => void }) {
+export function ReviewContingency({ onChange }: { onChange: () => void }) {
   const [link, setLink] = useState("")
-  const [suite, setSuite] = useState("")
-  const [testsOpen, setTestsOpen] = useState(false)
-  const [busy, setBusy] = useState<"audit" | "reaudit" | "tests" | null>(null)
-  const requestId = useRef("")
-  const { data, error } = useAsync(async () => testsOpen ? api.listTestRuns() : undefined, [refresh, testsOpen])
+  const [busy, setBusy] = useState<"audit" | "reaudit" | null>(null)
 
   async function submit(action: NonNullable<typeof busy>) {
     if (busy || !link.trim()) return
     setBusy(action)
     try {
-      if (action === "tests") {
-        requestId.current ||= crypto.randomUUID()
-        await api.startTestRun(link.trim(), requestId.current, suite.trim())
-        requestId.current = ""
-        toast.success("Tests sent to the internal runner")
-      } else {
-        const result = await api.queueManualReview(link.trim(), action === "reaudit")
-        toast.success("Review queued · " + result.head_sha.slice(0, 12))
-      }
+      const result = await api.queueManualReview(link.trim(), action === "reaudit")
+      toast.success("Review queued · " + result.head_sha.slice(0, 12))
       onChange()
     } catch (failure) {
       toast.error(errorDetail(failure))
@@ -70,7 +47,7 @@ export function ReviewContingency({ refresh, onChange }: { refresh: number; onCh
         <Input
           id="manual-pr-link" type="url" required value={link} maxLength={1000} spellCheck={false}
           placeholder="https://github.com/owner/repository/pull/123"
-          onChange={(event) => { setLink(event.target.value); requestId.current = "" }}
+          onChange={(event) => setLink(event.target.value)}
         />
         <div className="flex flex-wrap gap-2">
           <Button type="submit" disabled={!!busy || !link.trim()}>
@@ -84,57 +61,6 @@ export function ReviewContingency({ refresh, onChange }: { refresh: number; onCh
           </Button>
         </div>
       </form>
-      <details className="rounded-lg border px-3 py-2" onToggle={(event) => setTestsOpen(event.currentTarget.open)}>
-        <summary className="cursor-pointer text-sm font-semibold">Gannar internal tests</summary>
-        <div className="mt-3 space-y-3">
-          {error && <p role="alert" className="text-sm text-destructive">Couldn't reach the test runner.</p>}
-          {!error && data && !data.enabled && (
-            <p className="text-sm text-muted-foreground">The internal test runner has not been configured.</p>
-          )}
-          {data?.enabled && (
-            <>
-              <div className="flex flex-wrap items-end gap-2">
-                <div className="min-w-48 flex-1">
-                  <label htmlFor="mira-ci-suite" className="text-sm font-medium">Test suite (optional)</label>
-                  <Input id="mira-ci-suite" value={suite} spellCheck={false} maxLength={80}
-                    placeholder="All PR test suites"
-                    onChange={(event) => { setSuite(event.target.value); requestId.current = "" }} />
-                </div>
-                <Button type="button" variant="outline" disabled={!!busy || !link.trim()}
-                  onClick={() => void submit("tests")}>
-                  {busy === "tests" ? <LoaderCircle className="animate-spin" /> : <FlaskConical />}
-                  {busy === "tests" ? "Preparing code…" : "Run tests"}
-                </Button>
-              </div>
-              {data.runs.length > 0 && (
-                <ul className="divide-y rounded-lg border">
-                  {data.runs.map((run) => (
-                    <li key={run.id} className="flex flex-wrap items-center justify-between gap-2 p-2.5 text-sm">
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="font-medium">PR #{run.number} · {run.suite || "All test suites"}</div>
-                        <div className="break-all font-mono text-xs text-muted-foreground">
-                          {run.head_sha.slice(0, 12)} · Base {run.base_sha.slice(0, 12)}
-                          {run.tested_revision && " · Tested " + run.tested_revision.slice(0, 12)}
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span>{TEST_STATUS[run.status] || run.status}</span>
-                        {run.status === "IN_PROGRESS" && <span className="text-muted-foreground">{run.phase}</span>}
-                        {run.duration_seconds != null && (
-                          <span className="text-muted-foreground">{formatDuration(run.duration_seconds * 1000)}</span>
-                        )}
-                        {run.logs_url && (
-                          <a href={run.logs_url} className="underline" target="_blank" rel="noreferrer">View logs</a>
-                        )}
-                      </div>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </>
-          )}
-        </div>
-      </details>
     </section>
   )
 }

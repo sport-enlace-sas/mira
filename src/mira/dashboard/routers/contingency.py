@@ -1,4 +1,4 @@
-"""Explicit review and test requests from the dashboard."""
+"""Explicit review requests from the dashboard."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict
 from typing import Any
-from uuid import UUID
 
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field
@@ -27,7 +26,6 @@ from mira.platforms.github.pr_target import (
 )
 from mira.platforms.handlers import PAUSE_LABEL
 from mira.platforms.mentions import author_is_filtered, mention_names
-from mira.test_runner import TestRunner, TestRunnerError
 
 
 class ReviewRequest(BaseModel):
@@ -38,12 +36,6 @@ class ReviewRequest(BaseModel):
 class ReleaseConfirmation(BaseModel, extra="forbid"):
     base_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
     head_sha: str = Field(pattern=r"^[0-9a-f]{40}$")
-
-
-class TestRequest(BaseModel):
-    url: str = Field(max_length=1000)
-    request_id: UUID
-    suite: str = Field(default="", pattern=r"^(?:[a-z0-9-]{1,80})?$")
 
 
 async def _resolve(link: str) -> PullTarget:
@@ -291,44 +283,3 @@ def enqueue_resolved_review(
             "A review already exists for this SHA or the PR changed. Refresh the list or choose Re-audit.",
         )
     return {"url": target.url, "head_sha": target.head}
-
-
-@router.get("/api/test-runs")
-def list_test_runs(request: Request) -> dict:
-    dashboard._require_admin(request)
-    try:
-        runner = TestRunner.configured()
-        if runner is None:
-            return {"enabled": False, "runs": []}
-        return {"enabled": True, "runs": runner.recent()}
-    except TestRunnerError as exc:
-        raise HTTPException(502, str(exc)) from exc
-
-
-@router.post("/api/test-runs", status_code=202)
-async def start_test_run(body: TestRequest, request: Request) -> dict:
-    dashboard._require_admin(request)
-    try:
-        runner = TestRunner.configured()
-    except TestRunnerError as exc:
-        raise HTTPException(exc.status_code, str(exc)) from exc
-    if runner is None:
-        raise HTTPException(503, "The test runner has not been configured")
-    target = await _resolve(body.url)
-    try:
-        token = await dashboard._build_app_auth().get_installation_token(target.installation)
-    except Exception as exc:
-        raise HTTPException(
-            502, "MIRA could not read the PR source using its GitHub connection"
-        ) from exc
-    try:
-        return await asyncio.to_thread(
-            runner.start,
-            target,
-            str(body.request_id),
-            body.suite,
-            f"mira:{request.state.user.id}",
-            token,
-        )
-    except TestRunnerError as exc:
-        raise HTTPException(exc.status_code, str(exc)) from exc

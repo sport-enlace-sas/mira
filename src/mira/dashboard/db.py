@@ -2590,6 +2590,17 @@ class AppDatabase:
         retry_at: float = 0,
     ) -> bool:
         now = time.time()
+        if error == "daily_learning_budget":
+            # A concurrent inference can close the daily gate between claim and
+            # dispatch. Undo this claim only. The budget predicate gates re-entry.
+            return bool(
+                self._update_review_jobs(
+                    "UPDATE mira_thread_feedback_jobs SET status='pending', attempts=attempts-1, "
+                    "lease_until=0, lease_token='', updated_at=? "
+                    "WHERE owner=? AND repo=? AND reply_comment_id=? AND status='running' AND lease_token=?",
+                    (now, job.owner, job.repo, job.reply_comment_id, job.lease_token),
+                )
+            )
         if error and retry and job.attempts < THREAD_FEEDBACK_MAX_ATTEMPTS:
             status, next_attempt_at = "pending", max(now + 15 * 2 ** (job.attempts - 1), retry_at)
         else:

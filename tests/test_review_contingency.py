@@ -1,4 +1,4 @@
-"""Focused regressions for explicit review and test admission."""
+"""Focused regressions for explicit review admission."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from mira.dashboard import api
 from mira.dashboard.db import AppDatabase
 from mira.dashboard.routers import contingency
 from mira.platforms.github.pr_target import PullTarget
-from mira.test_runner import TestRunner
 
 TARGET = PullTarget(
     "sport-enlace-sas",
@@ -84,32 +83,13 @@ def test_manual_rejects_other_hosts_before_resolving(monkeypatch):
     resolve.assert_not_called()
 
 
-def test_test_runner_submits_pinned_snapshot_without_secrets(monkeypatch):
-    client = MagicMock()
-    s3 = MagicMock()
-    key = "gannar-ci/base/head.zip"
-    snapshot = MagicMock(return_value=key)
-    monkeypatch.setattr("mira.test_runner.prepare_snapshot", snapshot)
-    client.start_build.return_value = {"build": {"id": "test:1", "buildStatus": "IN_PROGRESS"}}
-    runner = TestRunner(client, "gannar-tests", s3, "snapshots")
+def test_supported_commands_allow_review_but_not_test_execution():
+    from mira.config import CommandsConfig
+    from mira.platforms.command_policy import COMMANDS
 
-    result = runner.start(TARGET, "request-id", "workspace-gannar-bo", "mira:1", "secret-token")
-
-    assert result["id"] == "test:1"
-    snapshot.assert_called_once_with(s3, "snapshots", TARGET, "secret-token")
-    kwargs = client.start_build.call_args.kwargs
-    assert kwargs["sourceLocationOverride"] == f"snapshots/{key}"
-    assert kwargs["idempotencyToken"] == "request-id"
-    assert all("secret-token" not in arg["value"] for arg in kwargs["environmentVariablesOverride"])
-    assert {arg["name"]: arg["value"] for arg in kwargs["environmentVariablesOverride"]}[
-        "MIRA_CI_HEAD"
-    ] == TARGET.head
-
-
-def test_unconfigured_tests_do_not_invoke_runner(monkeypatch):
-    monkeypatch.delenv("MIRA_CI_CODEBUILD_PROJECT", raising=False)
-    monkeypatch.delenv("MIRA_CI_SOURCE_BUCKET", raising=False)
-    assert TestRunner.configured() is None
+    assert {"review", "review_rest"} <= COMMANDS
+    assert "tests" not in COMMANDS
+    assert "tests" not in CommandsConfig.model_fields
 
 
 def test_forked_review_never_admitted_from_github_metadata():
@@ -127,22 +107,6 @@ def test_forked_review_never_admitted_from_github_metadata():
         asyncio.run(
             resolve_pull(auth, TARGET.owner, TARGET.repo, TARGET.number, TARGET.installation)
         )
-
-
-def test_draft_tests_do_not_prepare_source(monkeypatch):
-    import pytest
-
-    from mira.test_runner import TestRunnerError
-
-    snapshot = MagicMock()
-    monkeypatch.setattr("mira.test_runner.prepare_snapshot", snapshot)
-    with pytest.raises(TestRunnerError) as error:
-        TestRunner(MagicMock(), "gannar-tests", MagicMock(), "snapshots").start(
-            replace(TARGET, draft=True), "request", "", "mira:1", "token"
-        )
-    assert error.value.status_code == 409
-    assert "ready for review" in str(error.value)
-    snapshot.assert_not_called()
 
 
 def test_finished_reaudit_stays_at_top_of_advisory_jobs(tmp_path, monkeypatch):

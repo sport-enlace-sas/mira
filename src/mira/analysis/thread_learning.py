@@ -24,7 +24,7 @@ from mira.config import load_config
 from mira.core.finding_context import finding_context
 from mira.dashboard.db import THREAD_FEEDBACK_TIMEOUT_SECONDS, AppDatabase, ThreadFeedbackJob
 from mira.dashboard.models_config import llm_config_for
-from mira.exceptions import NonRetriableLLMError
+from mira.exceptions import LLMError, NonRetriableLLMError
 from mira.index.store import IndexStore
 from mira.llm import create_llm
 from mira.llm.utils import strip_code_fences, strip_think_blocks
@@ -181,6 +181,8 @@ def _technical_failure(error: Exception, operation: str) -> ThreadAssessmentErro
             retry=bool(retry_at) or status in {0, 408, 429} or status >= 500,
             retry_at=retry_at,
         )
+    if isinstance(error, LLMError) and error.code == "daily_learning_budget":
+        return ThreadAssessmentError(error.code)
     if isinstance(error, FlowExhaustedError):
         causes = {item["cause"] for item in error.causes}
         retry = bool(causes & _TEMPORARY_AI_ERRORS)

@@ -891,6 +891,26 @@ def test_postgres_thread_feedback_queue_claim_is_atomic_and_idempotent():
     assert not db.finish_thread_feedback(job)
 
 
+def test_budget_exhaustion_after_claim_preserves_retry_and_fences_late_worker(index, monkeypatch):
+    from mira.exceptions import LLMError
+
+    db = api._app_db
+    monkeypatch.setenv("MIRA_LEARNING_DAILY_TOKENS", "50")
+    assert db.enqueue_thread_feedback("acme", "gannar", 8, 10, 51, 52)
+    job = db.claim_next_thread_feedback()
+    monkeypatch.setenv("MIRA_LEARNING_DAILY_TOKENS", "0")
+    error = thread_learning._technical_failure(LLMError("daily_learning_budget"), "ai")
+    assert db.finish_thread_feedback(job, error=error.code, retry=error.retry)
+    [row] = db.list_thread_feedback()
+    assert (row["status"], row["attempts"], row["last_error"]) == ("pending", 0, "")
+    assert db.claim_next_thread_feedback() is None
+    monkeypatch.setenv("MIRA_LEARNING_DAILY_TOKENS", "50")
+    resumed = db.claim_next_thread_feedback()
+    assert resumed and resumed.attempts == 1
+    assert not db.finish_thread_feedback(job, error=error.code, retry=error.retry)
+    assert db.finish_thread_feedback(resumed)
+
+
 def test_feedback_rendezvous_delays_first_claim_and_fences_siblings(tmp_path, monkeypatch):
     now = [100.0]
     monkeypatch.setattr("mira.dashboard.db.time.time", lambda: now[0])

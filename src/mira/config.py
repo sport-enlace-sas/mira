@@ -198,7 +198,6 @@ class CommandsConfig(BaseModel):
     blocked_users: list[str] = Field(default_factory=list)
     review: CommandOverrideConfig | None = None
     review_rest: CommandOverrideConfig | None = None
-    tests: CommandOverrideConfig | None = None
     help: CommandOverrideConfig | None = None
     pause: CommandOverrideConfig | None = None
     resume: CommandOverrideConfig | None = None
@@ -406,6 +405,10 @@ class ReviewConfig(BaseModel):
             else self.adaptive_audit or self.exact_review_strategy == "v4"
         )
         return self.exact_push_history or (self.exact_coverage and adaptive)
+
+    def uses_feedback_queue(self, *, trial_active: bool) -> bool:
+        """GitHub reply admission and its background worker must use the same policy."""
+        return self.adaptive_audit or self.retains_review_versions() or trial_active
 
     @field_validator("web_base_urls")
     @classmethod
