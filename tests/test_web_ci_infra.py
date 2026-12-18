@@ -24,7 +24,9 @@ async def test_sandbox_history_follows_pages_before_deciding_capacity(monkeypatc
         assert "after:$after" in body["query"].replace(" ", "")
         assert "endCursor" in body["query"]
         assert body["variables"]["env"] == "review"
-        cursor = body["variables"]["after"]
+        cursor = body["variables"].get("after")
+        if not cursor:
+            assert body["variables"] == {"env": "review"}
         cursors.append(cursor)
         last = cursor == "cursor-100"
         nodes = (

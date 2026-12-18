@@ -151,7 +151,7 @@ class Railway:
                   }
                 }""",
                 env=self.environment,
-                after=after,
+                **({"after": after} if after else {}),
             )
             page = response["sandboxes"]
             for edge in page["edges"]:
