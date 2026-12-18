@@ -137,21 +137,34 @@ class Railway:
         return body["data"]
 
     async def live(self) -> dict[str, str]:
-        response = await self.graphql(
-            """
-            query($env:String!) {sandboxes(environmentId:$env,first:100) {
-              edges {node {id status}} pageInfo {hasNextPage}
-            }}""",
-            env=self.environment,
-        )
-        page = response["sandboxes"]
-        if page["pageInfo"]["hasNextPage"]:
-            raise RuntimeError("Cannot confirm sole sandbox")
-        return {
-            e["node"]["id"]: e["node"]["status"]
-            for e in page["edges"]
-            if e["node"]["status"] != "DESTROYED"
-        }
+        # Railway includes destroyed sandboxes in the cursor connection.
+        # https://github.com/railwayapp/railway-ts-sdk/blob/main/src/graphql/operations/sandbox.graphql
+        live: dict[str, str] = {}
+        seen: set[str] = set()
+        after = None
+        while True:
+            response = await self.graphql(
+                """
+                query($env:String!, $after:String) {
+                  sandboxes(environmentId:$env, first:100, after:$after) {
+                    edges {node {id status}} pageInfo {hasNextPage endCursor}
+                  }
+                }""",
+                env=self.environment,
+                **({"after": after} if after else {}),
+            )
+            page = response["sandboxes"]
+            for edge in page["edges"]:
+                node = edge["node"]
+                if node["status"] != "DESTROYED":
+                    live[node["id"]] = node["status"]
+            info = page["pageInfo"]
+            if info["hasNextPage"] is False:
+                return live
+            after = info.get("endCursor")
+            if not isinstance(after, str) or not after or after in seen:
+                raise RuntimeError("Cannot confirm sole sandbox")
+            seen.add(after)
 
     async def empty(self) -> bool:
         return not await self.live()

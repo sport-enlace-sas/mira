@@ -12,6 +12,59 @@ from mira.web_ci.queue import Run
 RUN = Run(100, 3, 28, "a" * 40, "b" * 40, "c" * 40)
 
 
+@pytest.mark.parametrize("tail", ["RUNNING", "CREATING", "DESTROYED"])
+async def test_sandbox_history_follows_pages_before_deciding_capacity(monkeypatch, tail):
+    from mira.web_ci.railway import Railway
+
+    monkeypatch.setenv("RAILWAY_ENVIRONMENT_ID", "review")
+    cursors = []
+
+    def respond(request):
+        body = json.loads(request.content)
+        assert "after:$after" in body["query"].replace(" ", "")
+        assert "endCursor" in body["query"]
+        assert body["variables"]["env"] == "review"
+        cursor = body["variables"].get("after")
+        if not cursor:
+            assert body["variables"] == {"env": "review"}
+        cursors.append(cursor)
+        last = cursor == "cursor-100"
+        nodes = (
+            [{"id": "vm", "status": tail}]
+            if last
+            else [{"id": str(i), "status": "DESTROYED"} for i in range(100)]
+        )
+        page = {
+            "edges": [{"node": node} for node in nodes],
+            "pageInfo": {"hasNextPage": not last, "endCursor": "cursor-100"},
+        }
+        return httpx.Response(200, json={"data": {"sandboxes": page}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        railway = Railway(client, "project")
+        assert await railway.live() == ({} if tail == "DESTROYED" else {"vm": tail})
+        assert await railway.empty() is (tail == "DESTROYED")
+        assert cursors == [None, "cursor-100"] * 2
+
+
+@pytest.mark.parametrize("cursor", [None, "", "repeated"])
+async def test_sandbox_history_never_accepts_partial_inventory(cursor):
+    from mira.web_ci.railway import Railway
+
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        assert len(requests) <= 2
+        page = {"edges": [], "pageInfo": {"hasNextPage": True, "endCursor": cursor}}
+        return httpx.Response(200, json={"data": {"sandboxes": page}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        with pytest.raises(RuntimeError, match="Cannot confirm sole sandbox"):
+            await Railway(client, "project").empty()
+        assert len(requests) == (2 if cursor else 1)
+
+
 async def test_destroy_reports_provider_start_only_for_the_confirmed_sandbox(monkeypatch):
     from mira.web_ci.railway import Railway
 
