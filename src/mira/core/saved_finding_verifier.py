@@ -10,6 +10,7 @@ import re
 from collections import defaultdict
 from dataclasses import asdict, replace
 
+from mira.core.behavior_evidence import TEST_PATH, BehaviorEvidence, unchanged_heads
 from mira.core.citation_recovery import CitationRecovery, relocate_quote
 from mira.core.evidence_sources import (
     _NON_CODE,
@@ -40,7 +41,7 @@ from mira.models import PRInfo, ReviewComment
 
 _SOURCE_BUDGET = 18_000
 _OPERATION_TIMEOUT = 18 * 60
-_EVIDENCE_POLICY = "complete-units-v2"
+_EVIDENCE_POLICY = "behavior-units-v3"
 _MAX_LOOKUP_QUESTIONS = 4
 _TEST_QUESTION = re.compile(r"\b(?:tests?|pruebas?|specs?|casos?)\b", re.I)
 _HISTORICAL_CLAIM = re.compile(
@@ -81,9 +82,7 @@ _CLASS_MEMBER = re.compile(r"\b([A-Z][\w$]*)['’]s\s+([a-z][\w$]*)-(?:mode|meth
 _GUARD = re.compile(
     r"\b(?:if|unless|assert\w*|expect|raise|throw|guard|validate\w*|reject\w*|ensure\w*)\b", re.I
 )
-_TEST_PATH = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|spec|fixtures?)/|(?:^|/)test_|[._-](?:test|spec)\.", re.I
-)
+_TEST_PATH = TEST_PATH
 _UI_FILE = re.compile(r"\.(?:[cm]?[jt]sx?|svelte|vue|html?)$", re.I)
 _UI_SPEC = re.compile(r"[._-](?:test|spec|e2e)\.", re.I)
 _UI_TEST_ID = re.compile(
@@ -483,7 +482,15 @@ def _ui_ids(line: str) -> list[str]:
 
 
 def _inspect(
-    trees, finding, request, history=(), *, anchor=None, whole_anchor=(), changed_paths=()
+    trees,
+    finding,
+    request,
+    history=(),
+    *,
+    anchor=None,
+    whole_anchor=(),
+    changed_paths=(),
+    behavior=None,
 ):
     _, own_tree, _ = trees[0]
     if anchor is None:
@@ -541,7 +548,12 @@ def _inspect(
         groups: dict[str, list[tuple[tuple, RelatedContext]]] = defaultdict(list)
         hits = focused[tree.repository] = {}
         search = [*terms, *sorted(selectors)] if own and selectors else terms
+        if behavior:
+            search = list(dict.fromkeys([*search, *behavior.names]))
+            explicit.update(behavior.paths(tree.repository))
         for path, source in tree.matches(search, linked | explicit):
+            if behavior:
+                behavior.observe(tree, path, source)
             if source is None:
                 limited = True
                 continue
@@ -703,7 +715,7 @@ def _inspect(
     return refs, limited
 
 
-def _initial_evidence(trees, finding, request, history, changed_paths=()):
+def _initial_evidence(trees, finding, request, history, changed_paths=None, discussions=None):
     tree = trees[0][1]
     anchor = tree.read(finding.path) or ""
     units = select_units(tree, finding.path, anchor, [finding.line], "", set(), target=True)
@@ -714,6 +726,11 @@ def _initial_evidence(trees, finding, request, history, changed_paths=()):
         first = next(pages)
         if not first.fragment and next(pages, None) is None:
             whole = first.refs
+    behavior = None
+    if changed_paths is not None and anchor:
+        behavior = BehaviorEvidence.build(
+            trees, finding, request, discussions, unit, changed_paths, _requested_files
+        )
     refs, limited = _inspect(
         trees,
         finding,
@@ -721,9 +738,18 @@ def _initial_evidence(trees, finding, request, history, changed_paths=()):
         history,
         anchor=anchor,
         whole_anchor=whole,
-        changed_paths=changed_paths,
+        changed_paths=changed_paths or {},
+        behavior=behavior,
     )
-    return refs, limited, unit
+    if behavior:
+        behavior.finish(trees)
+        first_page = next(unit_pages(behavior.ordered()), None)
+        if first_page and not first_page.fragment:
+            # Anchor metadata must survive merging of source ranges in the same file.
+            anchor_refs = [r for r in refs if r.kind == "anchor"]
+            refs = bounded_sources([*anchor_refs, *first_page.refs, *refs], _SOURCE_BUDGET)
+            behavior.pages = 1
+    return refs, limited, unit, behavior
 
 
 def _contextual_proof(finding, basis, cites, refs):
@@ -1025,6 +1051,7 @@ async def _follow_up(
     anchor,
     discussions=None,
     recovery=None,
+    behavior=None,
 ):
     original = list(inspected)
     lookups = {}
@@ -1034,6 +1061,41 @@ async def _follow_up(
     offsets = {}
     carry = row["carry"]
     limited = False
+    guidance = behavior.guidance(trees[0][1].repository) if behavior else ""
+    if behavior:
+        units.update(behavior.units)
+        # An early local answer cannot close the claim while directly related
+        # callers and tests are still waiting for a page. Retain earlier proof.
+        decisions = set()
+        if row["disposition"] != "pending":
+            decisions.add(row["disposition"])
+        for page in unit_pages(behavior.ordered()):
+            dossier = bounded_sources([*page.refs, *carry, *original], _SOURCE_BUDGET)
+            if not page.record(dossier, covered, offsets):
+                continue
+            behavior.pages += 1
+            row = await _grade(
+                llm,
+                indexing_llm,
+                finding,
+                dossier,
+                request,
+                history,
+                guidance
+                + "Continue checking the same claim. Contrast these additional units with earlier cited lines. "
+                + page.description(),
+                discussions,
+                recovery=recovery,
+            )
+            inspected.extend(dossier)
+            carry = bounded_sources([*row["carry"], *carry], 3000)
+            if row["disposition"] != "pending":
+                decisions.add(row["disposition"])
+        if len(decisions) > 1:
+            row.update(
+                disposition="pending",
+                reason="Which caller or test resolves the conflicting evidence for this behavior?",
+            )
     while row["disposition"] == "pending":
         question = row["reason"]
         repeated = question in lookups
@@ -1089,7 +1151,7 @@ async def _follow_up(
                 dossier,
                 question,
                 history,
-                note + page.description(),
+                guidance + note + page.description(),
                 discussions,
                 recovery=recovery,
             )
@@ -1165,12 +1227,23 @@ def _result(
         if reason.endswith("?"):
             question = re.split(r"(?<=[.!])\s+", reason)[-1]
         else:
-            gap = reason[:1].lower() + reason[1:].rstrip(".!?")
-            question = f"Given that {gap}, which source, test or example can verify {finding.path}:{finding.line}?"
+            gap = reason.rstrip(".!?")
+            question = f"Which source, test or example resolves this evidence gap at {finding.path}:{finding.line} ({gap})?"
     return {
         "disposition": disposition,
         "reason": reason,
         "question": question,
+        **(
+            {"delivery_scope": "summary"}
+            if disposition == "inconclusive"
+            and not re.search(
+                r"\b(?:business rule|intended|intention|expected behavior|product requirement|external|"
+                r"vendor|production (?:config|setting|value)|policy decision|should|by design)\b",
+                question,
+                re.I,
+            )
+            else {}
+        ),
         "sources": sources,
         "basis": basis,
         "evidence_policy": _EVIDENCE_POLICY,
@@ -1216,8 +1289,14 @@ async def verify_saved_finding(
                 _historical_anchor, pr, token, scope, trees[0][1], finding, request
             )
         finding = replace(finding, path=path)
-        refs, limited, unit = await asyncio.to_thread(
-            _initial_evidence, trees, finding, request, history, scope.get("changed_paths") or {}
+        refs, limited, unit, behavior = await asyncio.to_thread(
+            _initial_evidence,
+            trees,
+            finding,
+            request,
+            history,
+            scope.get("changed_paths"),
+            thread_history,
         )
         own = f"{pr.owner}/{pr.repo}"
         anchored = any(ref.kind == "anchor" for ref in refs)
@@ -1274,6 +1353,8 @@ async def verify_saved_finding(
             )
             from mira.ai.runtime import FlowProvider
 
+            if behavior:
+                note += behavior.guidance(own)
             if any(ref.kind == "ui_peer" for ref in refs):
                 note += (
                     "Changed sources using the same test ID may connect UI code with its test. "
@@ -1331,6 +1412,7 @@ async def verify_saved_finding(
             unit,
             thread_history,
             recovery=recovery,
+            behavior=behavior,
         )
         limited |= followup_limited
         if (
@@ -1361,6 +1443,29 @@ async def verify_saved_finding(
         raise FindingVerificationUnavailable(
             f"Pinned source or the verifier could not be read ({type(exc).__name__})."
         ) from None
+    if behavior and row["disposition"] == "accepted":
+        # A single-test citation proves only what that one test checks. A missing
+        # suite or missing artifact requires independent evidence at this exact pin.
+        cited = {
+            s["path"] for s in row["sources"] if s["sha"] == pr.head_sha and s["repository"] == own
+        }
+        tests = {p for p in cited if _TEST_PATH.search(p)}
+        if behavior.gap and (
+            not tests or not cited - tests or not behavior.summary(own, receipts)["complete"]
+        ):
+            row.update(
+                disposition="pending",
+                reason="Which executable case and implementation demonstrate the specific uncovered behavior?",
+            )
+        elif (
+            behavior.presence_claim
+            and (behavior.artifacts or behavior.paths(own))
+            and (behavior.artifacts or not cited - tests)
+        ):
+            row.update(
+                disposition="pending",
+                reason="Which inventory rule fails despite the file being tracked at this revision?",
+            )
     disposition = {"accepted": "confirmed", "discarded": "rejected", "pending": "inconclusive"}
     result = _result(
         disposition[row["disposition"]],
@@ -1375,6 +1480,10 @@ async def verify_saved_finding(
         side=side,
         unit_receipts=receipts,
     )
+    if behavior:
+        result["behavior_context"] = behavior.summary(own, receipts)
+        if behavior.artifacts:
+            result["artifact_evidence"] = behavior.artifacts
     if recovery and any(recovery.metrics.values()):
         result["citation_recovery"] = recovery.metrics
     if row.get("reused_from_sha"):
@@ -1382,5 +1491,20 @@ async def verify_saved_finding(
     if thread_history:
         from mira.core.thread_history import assess_history
 
-        return assess_history(thread_history, {**result, "comparison": row.get("comparison")})
+        outcome = {**result, "comparison": row.get("comparison")}
+        matches = set()
+        if (
+            behavior
+            and behavior.summary(own, receipts)["complete"]
+            and not history
+            and len(trees) == 1
+            and row["disposition"] != "discarded"
+            and not scope.get("missing_consumer_evidence")
+            and side == "RIGHT"
+        ):
+            inputs = {finding.path, *behavior.paths(own), *(ref.path for ref in inspected)}
+            matches = await asyncio.to_thread(
+                unchanged_heads, pr, trees[0][1], thread_history, outcome, inputs, token
+            )
+        return assess_history(thread_history, outcome, unchanged_heads=matches)
     return result

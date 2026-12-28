@@ -689,6 +689,8 @@ class BotThreadRecord:
     reply: str = ""
     root_comment_id: int = 0
     original_head: str = ""
+    # Set only for a complete, authenticated GitHub resolution. Never store actor names.
+    discussion_digest: str = ""
 
 
 @dataclass

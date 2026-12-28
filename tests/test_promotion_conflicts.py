@@ -45,10 +45,12 @@ def test_conflicting_change_requires_a_person_without_suppressing_verification()
             "disposition": "confirmed",
             "reason": "Current implementation allows this form.",
             "sources": [],
+            "thread_history": {"reuse": True, "comparison": "repeat"},
         },
     )
     assert verdict["disposition"] == "inconclusive"
     assert verdict["code_verdict"] == "confirmed"
+    assert not verdict["thread_history"]["reuse"]
     text = finding_thread_body(PR, item, verdict, external_context=False)
     assert "human" in text.lower() and "1326" in text
     assert "suggestion\n" not in text

@@ -106,27 +106,31 @@ def test_native_body_does_not_repeat_a_legacy_title_only_verdict():
     assert finding.body not in visible
 
 
-def test_possible_finding_keeps_the_reported_impact_and_asks_the_open_question_at_the_code():
+def test_review_question_keeps_the_pinned_code_without_claiming_a_bug_or_severity():
     draft = replace(DRAFT, body="A rounded refund could leave a one-cent balance.")
     rendered = body(
         draft, verdict={**QUESTION, "highlights": VERIFIED["highlights"]}, allow_suggestion=True
     )
-    assert "Possible finding" in rendered and draft.title in rendered and draft.body in rendered
+    assert "Review question" in rendered
+    assert not any(
+        text in rendered
+        for text in (draft.title, draft.body, "**Bug**", "severity", "Warning", "Possible impact")
+    )
     assert rendered.count("Which contract sets the scale?") == 1
-    assert "The caller is missing." in rendered
+    assert "The caller is missing." not in rendered
     assert "return rounded" in rendered and f"/blob/{HEAD}/src/orders.py#L7" in rendered
     assert "Confirmed finding" not in rendered and DRAFT.agent_prompt not in rendered
     assert "```suggestion" not in rendered and "return total" not in rendered
     assert "@review-agent reject" in rendered
     generic = replace(draft, title="Finding")
-    assert draft.body in finding_threads.finding_review_summary(PR, [entry(generic, QUESTION)])
+    assert draft.body not in finding_threads.finding_review_summary(PR, [entry(generic, QUESTION)])
     restricted = {
         **QUESTION,
         "highlights": VERIFIED["highlights"],
         "sources": [{**LOCAL, "repository": "private/consumer"}],
     }
     protected = body(draft, verdict=restricted)
-    assert "Possible finding" in protected and "return rounded" in protected
+    assert "Review question" in protected and "return rounded" in protected
     for value in (
         protected,
         finding_threads.finding_review_summary(PR, [entry(draft, restricted)]),
@@ -136,6 +140,23 @@ def test_possible_finding_keeps_the_reported_impact_and_asks_the_open_question_a
             and draft.title not in value
             and QUESTION["question"] not in value
         )
+
+
+def test_legacy_inconclusive_question_discards_the_speculative_preamble_and_severity():
+    draft = replace(DRAFT, severity=Severity.BLOCKER, category="security")
+    verdict = {
+        **QUESTION,
+        "reason": "The caller loses money.",
+        "question": "Given that the caller loses money, which source, test or example can verify src/orders.py:7?",
+    }
+    for value in (
+        body(draft, verdict),
+        finding_threads.finding_review_summary(PR, [entry(draft, verdict)]),
+    ):
+        assert (
+            "loses money" not in value and "Security issue" not in value and "Blocker" not in value
+        )
+        assert "?" in value and "src/orders.py" in value
 
 
 def test_legacy_body_includes_grounded_agent_guidance_with_no_invented_patch():
@@ -201,11 +222,11 @@ def test_review_summary_places_verified_severity_and_location_in_key_issues_and_
         PR, [entry(DRAFT, VERIFIED), entry(unresolved, QUESTION)]
     )
     assert summary.startswith("**Mira Review Summary**") and "1 confirmed finding" in summary
-    key_issues, questions = summary.split("### Possible Findings")
+    key_issues, questions = summary.split("### Review questions")
     assert "### Key Issues" in key_issues and "Warning" in key_issues
     assert "Preserve the order total" in key_issues and "`src/orders.py:7`" in key_issues
-    assert "1 possible finding" in summary
-    assert unresolved.title in questions and "`src/tax.py:8`" in questions
+    assert "1 review question" in summary
+    assert unresolved.title not in questions and "`src/tax.py:8`" in questions
     assert (
         "Which contract sets the scale?" not in key_issues
         and "Which contract sets the scale?" in questions
@@ -222,7 +243,7 @@ def test_summary_is_bounded_without_omitting_its_counts_or_open_question_section
     ]
     summary = finding_threads.finding_review_summary(PR, [*entries, entry(DRAFT, QUESTION)])
     assert len(summary.encode()) <= 60000
-    assert "500 confirmed findings" in summary and "### Possible Findings" in summary
+    assert "500 confirmed findings" in summary and "### Review questions" in summary
 
 
 def test_previous_threads_link_once_to_this_pull_request_only():

@@ -146,7 +146,7 @@ async def test_github_keeps_the_resolvers_reason_and_later_objections(monkeypatc
     root = {
         "id": "root",
         "fullDatabaseId": "4938274819",
-        "author": {"login": "mira[bot]"},
+        "author": {"login": "mira[bot]", "__typename": "Bot"},
         "body": "Original",
         "path": "f",
         "line": 3,
@@ -177,6 +177,11 @@ async def test_github_keeps_the_resolvers_reason_and_later_objections(monkeypatc
     monkeypatch.setattr(provider, "_graphql_request", query)
     (thread,) = await provider.get_all_bot_threads(PR, "mira", discussion=True)
     assert "resolvedBy" in query.await_args.args[0] and "fullDatabaseId" in query.await_args.args[0]
+    assert (
+        "__typename" in query.await_args.args[0] and "authorAssociation" in query.await_args.args[0]
+    )
+    assert "hasPreviousPage" in query.await_args.args[0]
+    assert not thread.discussion_digest
     assert thread.original_head == PR.head_sha and thread.root_comment_id == 4938274819
     assert "Fixed in #7" in thread.reply and "Still broken" in thread.reply
     assert "bot text" not in thread.reply

@@ -84,7 +84,8 @@ def _js_grammar(suffix):
     query = Query(
         language,
         """
-        [ (function_declaration) (generator_function_declaration) (method_definition)
+        [ (pair key: (property_identifier) value: (call_expression))
+          (function_declaration) (generator_function_declaration) (method_definition)
           (variable_declarator value: [(arrow_function) (function_expression) (generator_function)])
           (call_expression arguments: (arguments . [(string) (template_string)]
               [(arrow_function) (function_expression)])) ] @unit
@@ -100,7 +101,15 @@ def _js_spans(source, suffix):
         if node.has_error:
             continue
         name = node.child_by_field_name("name")
-        if node.type == "call_expression":
+        if node.type == "pair":
+            # tRPC procedures are object properties. Bound the whole input,
+            # permission check and resolver without pulling in sibling routes.
+            value = node.child_by_field_name("value").text
+            if not re.match(rb"[a-zA-Z_$][\w$]*Procedure\b", value):
+                continue
+            label = node.child_by_field_name("key").text.decode()
+            kind = "function"
+        elif node.type == "call_expression":
             function = node.child_by_field_name("function")
             # For test.each(cases)('title', fn), the inner call identifies the framework.
             if function.type == "call_expression":

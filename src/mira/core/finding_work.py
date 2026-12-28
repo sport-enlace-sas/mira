@@ -325,6 +325,7 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
                     *keys,
                     {
                         "disposition": "inconclusive",
+                        "delivery_scope": "summary",
                         "basis": "missing_context",
                         "reason": f"{reason} Automated verification stopped after {attempt} attempts.",
                         "question": "Which source line or test at the reviewed commit settles this finding?",

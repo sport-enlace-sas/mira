@@ -6,6 +6,7 @@ import io
 import re
 from collections.abc import Iterator
 
+from mira.core.artifact_inventory import generated_artifact
 from mira.core.file_filter import _matches_any_pattern
 from mira.core.review_snapshot import ReviewSnapshot, parse_exclusions
 from mira.core.symbol_consumers import pinned_git
@@ -49,7 +50,7 @@ def redact_evidence(text: str) -> str:
     return text
 
 
-def readable_path(path: str, patterns, policy: ReviewSnapshot) -> bool:
+def _allowed_path(path: str, patterns) -> bool:
     parts = path.split("/")
     if (
         not path.isprintable()
@@ -60,10 +61,13 @@ def readable_path(path: str, patterns, policy: ReviewSnapshot) -> bool:
         or _SENSITIVE_FILE.search(parts[-1])
         or redact_evidence(path) != path
         or _matches_any_pattern(path, patterns)
-        or policy.ignored_reason(path)
     ):
         return False
     return not path.endswith((".min.js", ".min.css"))
+
+
+def readable_path(path: str, patterns, policy: ReviewSnapshot) -> bool:
+    return _allowed_path(path, patterns) and not policy.ignored_reason(path)
 
 
 class PinnedFindingTree:
@@ -73,30 +77,36 @@ class PinnedFindingTree:
         self.git = pinned_git(owner, repo, sha, token)
         self.sha = sha
         self.repository = f"{owner}/{repo}"
-        self.blobs: dict[str, tuple[bytes, int]] = {}
+        regular: dict[str, tuple[bytes, int]] = {}
         for entry in self.git("ls-tree", "-r", "-l", "-z", sha).split(b"\0"):
             if not entry:
                 continue
             metadata, raw_path = entry.split(b"\t", 1)
             mode, kind, oid, size = metadata.split()
             if kind == b"blob" and mode in {b"100644", b"100755"}:
-                self.blobs[raw_path.decode("utf-8", errors="surrogateescape")] = (oid, int(size))
+                regular[raw_path.decode("utf-8", errors="surrogateescape")] = (oid, int(size))
 
         # A related repository's own pinned coverage policy applies to its evidence.
         if read_repository_policy:
             for path in (".mira.yaml", ".mira.yml"):
-                if path in self.blobs:
-                    oid, size = self.blobs[path]
+                if path in regular:
+                    oid, size = regular[path]
                     if size > 64_000:
                         raise ValueError("Related repository review policy exceeds its limit")
                     exclusions = parse_exclusions(self.git("cat-file", "blob", oid)) or exclusions
                     break
         policy = ReviewSnapshot("", (), tuple(exclusions), "")
-        self.blobs = {
-            path: obj
-            for path, obj in self.blobs.items()
-            if readable_path(path, exclude_patterns, policy)
-        }
+        self.blobs: dict[str, tuple[bytes, int]] = {}
+        self.artifacts: dict[str, tuple[bytes, int]] = {}
+        for path, obj in regular.items():
+            if not _allowed_path(path, exclude_patterns):
+                continue
+            reason = policy.ignored_reason(path)
+            if not reason:
+                self.blobs[path] = obj
+            elif generated_artifact(path, reason):
+                # Metadata from ls-tree only. Never add these paths to read() or grep.
+                self.artifacts[path] = obj
 
     def read(self, path: str) -> str | None:
         obj = self.blobs.get(path)

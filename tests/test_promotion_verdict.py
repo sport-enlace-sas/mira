@@ -301,7 +301,7 @@ def test_candidate_matching_an_open_thread_does_not_hide_unrelated_missing_evide
     assert len(verdict.groups["prior"]) == 1 and len(verdict.groups["pending"]) == 1
     assert "missing_evidence" in verdict.approval_reasons
     cover = _report(projected, verdict).partition("<details>")[0]
-    assert "1 possible finding" in cover and "1 item, including" not in cover
+    assert "1 review question" in cover and "1 item, including" not in cover
 
 
 def test_missing_queue_counters_cannot_hide_a_persisted_pending_candidate():

@@ -69,17 +69,14 @@ _LOCAL_QUESTION = "Which local guard, test or allowed input verifies the behavio
 
 def _question_text(verdict, restricted):
     if restricted:
-        return _RESTRICTED_REASON, _LOCAL_QUESTION
-    reason = " ".join(str(verdict.get("reason") or "").split())
-    question = " ".join(str(verdict.get("question") or "").split())
-    if not question and reason.endswith("?"):
-        question = re.split(r"(?<=[.!?])\s+", reason)[-1]
-    if question and question in reason:
-        reason = reason.replace(question, "").strip()
-    elif reason and reason.rstrip(".!?").casefold() in question.casefold():
-        # The verifier may embed the entire evidence gap in its generated question.
-        reason = ""
-    return _prose(reason, 1600), _prose(question or _LOCAL_QUESTION, 1200)
+        return _LOCAL_QUESTION
+    raw = verdict.get("question") or verdict.get("reason") or ""
+    sentences = re.split(r"(?<=[.!?])\s+", " ".join(str(raw).split()))
+    question = next((part for part in reversed(sentences) if part.endswith("?")), "")
+    # Pre-upgrade verifiers embedded the unverified claim as a premise.
+    if not question or question.casefold().startswith("given that "):
+        return _LOCAL_QUESTION
+    return _prose(question, 1200)
 
 
 def _finding_title(candidate, verdict, restricted):
@@ -87,11 +84,7 @@ def _finding_title(candidate, verdict, restricted):
         return "Review the restricted finding"
     title = candidate.title.strip()
     if not title or title.casefold() in {"bug", "issue", "finding", "incomplete test coverage"}:
-        detail = (
-            candidate.body
-            if verdict.get("disposition") == "inconclusive"
-            else verdict.get("reason")
-        )
+        detail = verdict.get("reason")
         title = (
             re.split(r"(?<=[.!?])\s+", str(detail or "").strip())[0] or "Inspect the cited behavior"
         )
@@ -228,17 +221,10 @@ def finding_thread_body(
             body = " ".join(rest)
         body = f"**Confirmed finding** — {body}" if body else "**Confirmed finding**"
     else:
-        concern = _finding_title(candidate, verdict, restricted)
-        title = "Possible finding" if restricted else f"Possible finding · {concern}"
-        reason, question = _question_text(verdict, restricted)
-        impact = "" if restricted else _prose(candidate.body, 1600)
-        parts = []
-        if impact and impact not in (reason, question, concern):
-            parts.append(f"**Possible impact** — {impact}")
-        parts.extend(filter(None, [reason, question]))
-        body = "\n\n".join(parts)
-        prompt = "Inspect the cited code and reply with the source, test or contract a human reviewer can use to confirm or rule out the reported risk."
-    body += "\n\n" + _audit_evidence(pr, candidate, verdict, restricted)
+        title = f"Review question · {_question_text(verdict, restricted)}"
+        body = _RESTRICTED_REASON if restricted else ""
+        prompt = "Inspect the cited code and reply with the source, test or contract a human reviewer can use to answer this question."
+    body = "\n\n".join(filter(None, (body, _audit_evidence(pr, candidate, verdict, restricted))))
     comment = replace(
         candidate,
         title=title,
@@ -249,10 +235,8 @@ def finding_thread_body(
     )
     rendered = format_comment_body(comment, bot_name=bot)
     if not confirmed:
-        # A provisional severity describes the original report, not a verified merge blocker.
-        heading, _, main = rendered.partition("\n\n")
-        category = heading.splitlines()[0]
-        rendered = f"{category}\nReported severity: {candidate.severity.name.title()}\n\n{main}"
+        # A question has no verified category, severity, impact or correction.
+        rendered = rendered.partition("\n\n")[2]
         rendered = rendered.removesuffix("dismiss this suggestion.") + "dismiss this question."
     return rendered
 
@@ -287,7 +271,7 @@ def _previous_thread_links(pr, threads):
         if "#pullrequestreview-" in url.casefold():
             label = "Review summary"
         else:
-            label = {"confirmed": "Confirmed finding", "inconclusive": "Possible finding"}.get(
+            label = {"confirmed": "Confirmed finding", "inconclusive": "Review question"}.get(
                 thread.get("status"), "Discussion"
             )
         links.append(f"- [{label}]({url})")
@@ -321,7 +305,7 @@ def finding_review_summary(
     """Summarize the decisions accompanying this review; only confirmed issues enter its table."""
     issues = []
     unlocated = []
-    possible = []
+    questions = []
     for entry in entries:
         candidate, verdict = entry["candidate"], entry["verdict"]
         restricted = _restricted(pr, verdict, entry.get("external_context", True))
@@ -338,11 +322,9 @@ def finding_review_summary(
             else:
                 unlocated.append(f"- {issue}")
         elif entry["status"] == "inconclusive":
-            title = _finding_title(candidate, verdict, restricted)
-            _, question = _question_text(verdict, restricted)
-            where = f" (`{path}:{line}`)" if location else ""
-            possible.append(f"- **{title}**{where} · {question}")
-    confirmed, unresolved = len(issues) + len(unlocated), len(possible)
+            where = f"`{path}:{line}` · " if location else ""
+            questions.append(f"- {where}{_question_text(verdict, restricted)}")
+    confirmed, unresolved = len(issues) + len(unlocated), len(questions)
     confirmed_text = f"{confirmed} confirmed finding{'s' if confirmed != 1 else ''}"
     if verification_in_progress:
         overview = (
@@ -352,7 +334,7 @@ def finding_review_summary(
     else:
         overview = (
             f"This batch contains {confirmed_text} and "
-            f"{unresolved} possible finding{'s' if unresolved != 1 else ''}."
+            f"{unresolved} review question{'s' if unresolved != 1 else ''}."
         )
     parts = ["**Mira Review Summary**", overview]
     origin = _dashboard_origin()
@@ -370,8 +352,8 @@ def finding_review_summary(
         if not issues:
             parts.append("### Key Issues")
         parts.append(_bounded_rows(unlocated, 2000))
-    if possible:
-        parts += ["### Possible Findings", _bounded_rows(possible, 24000)]
+    if questions:
+        parts += ["### Review questions", _bounded_rows(questions, 24000)]
     previous = _previous_thread_links(pr, previous_threads)
     if previous:
         parts += ["### Previously Published Discussions", _bounded_rows(previous, 8000)]

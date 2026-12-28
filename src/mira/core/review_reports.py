@@ -1683,10 +1683,17 @@ def _approval_actions(verdict: TechnicalVerdict, manifest: dict) -> list[str]:
     if pending:
         task = f"provide evidence for {pending} item{'s' if pending != 1 else ''}"
         if possible and possible == overlapping and possible <= pending:
-            task += f", including {possible} possible finding{'s' if possible != 1 else ''}"
-        human.append(task + (" in the review conversations" if possible else ""))
+            task += f", including {possible} review question{'s' if possible != 1 else ''}"
+        if possible:
+            rows = (manifest.get("finding_verification") or {}).get("verdicts") or []
+            task += (
+                " in the review summary"
+                if any(row.get("delivery_scope") == "summary" for row in rows)
+                else " in the review conversations"
+            )
+        human.append(task)
     if possible > pending or possible > overlapping:
-        human.append(f"review {possible} possible finding{'s' if possible != 1 else ''}")
+        human.append(f"answer {possible} review question{'s' if possible != 1 else ''}")
     if conflicts := (manifest.get("promotion_review") or {}).get("conflicts"):
         count = len(conflicts)
         human.append(f"reconcile {count} conflict{'s' if count != 1 else ''} with earlier reviews")
@@ -1779,6 +1786,15 @@ def _promotion_lines(manifest: dict) -> list[str]:
     return lines
 
 
+def _public_question(row: dict, protected) -> str:
+    if protected:
+        return "Which evidence resolves the question recorded in the private coverage manifest?"
+    question = (row.get("question") or "").strip()
+    if question and not question.casefold().startswith("given that "):
+        return question
+    return "What evidence verifies the behavior at this location?"
+
+
 def _technical_cover(
     verdict: TechnicalVerdict,
     manifest: dict,
@@ -1826,7 +1842,7 @@ def _technical_cover(
     elif not scope_failed and (queue_counts.get("queued") or queue_counts.get("running")):
         state = "🔄 Verifying findings"
     elif not scope_failed and queue_counts.get("inconclusive"):
-        state = "🟠 Possible findings to review"
+        state = "🟠 Questions for review"
     elif incomplete:
         state = "🟠 Review incomplete"
     elif open_items or not verdict.approval_allowed:
@@ -1895,7 +1911,7 @@ def _technical_cover(
             lines.extend(["", _public_prose(primary.reason, 240)])
     candidates = verification.get("verdicts", [])
     preview = [row for row in candidates if row.get("queue_status") == "inconclusive"]
-    label = "Possible finding"
+    label = "Review question"
     if not preview and not open_items:
         preview = [row for row in candidates if row.get("queue_status") in {"queued", "running"}]
         label = "Under verification"
@@ -1911,8 +1927,10 @@ def _technical_cover(
         link = _github_source(
             manifest["repository"], anchor["sha"], anchor["path"], anchor["line"], label="View code"
         )
-        lines.extend(["", f"**{label}** · {_public_prose(protected or title, 160)}"])
-        observation = row.get("observation")
+        question = row.get("queue_status") == "inconclusive"
+        message = _public_question(row, protected) if question else (protected or title)
+        lines.extend(["", f"**{label}** · {_public_prose(message, 280 if question else 160)}"])
+        observation = None if question else row.get("observation")
         if observation and not protected:
             lines.append(_public_prose(observation, 280))
         if link:
@@ -1987,7 +2005,7 @@ def finding_check_lines(
         "running": "In progress",
         "confirmed": "Confirmed",
         "rejected": "Dismissed",
-        "inconclusive": "Possible finding",
+        "inconclusive": "Review question",
     }
     buckets: dict[str, list] = {}
     for group, decisions in verdict.groups.items():
@@ -2025,7 +2043,14 @@ def finding_check_lines(
             location["line"],
             label="View base code" if historical else "View code",
         )
-        compact = f"- **{label}** · {_public_prose(item.display_title or item.title, 160)}"
+        question = row.get("queue_status") == "inconclusive"
+        title = (
+            _public_question(row, item.display_title)
+            if question
+            else item.display_title or item.title
+        )
+        headline = f"- **{label}** · {_public_prose(title, 400 if question else 160)}"
+        compact = headline
         if row and link:
             compact += " · " + link
         elif item.sources:
@@ -2045,12 +2070,14 @@ def finding_check_lines(
         if thread_url:
             compact += note + f" · [Open review conversation]({thread_url})"
         reason = " — " + _public_prose(item.reason, 400) if item.reason else ""
-        line = item.markdown(label, min(byte_budget, 2200))
+        if question:
+            reason = ""
+        line = headline if question else item.markdown(label, min(byte_budget, 2200))
         if row:
             if (
                 row.get("observation")
                 and not item.display_title
-                and row["queue_status"] in {"queued", "running", "inconclusive"}
+                and row["queue_status"] in {"queued", "running"}
             ):
                 reason = "\n  **Reported risk** · " + _public_prose(row["observation"], 400)
                 line += reason
@@ -2075,15 +2102,6 @@ def finding_check_lines(
                     and link not in line
                 ):
                     line += " · Historical base evidence " + link
-            if row["queue_status"] == "inconclusive":
-                question = (
-                    "Which evidence resolves the question recorded in the private coverage manifest?"
-                    if item.display_title
-                    else row.get("question")
-                    or f"What evidence settles the finding “{item.title}” at this location?"
-                )
-                reason = "\n  **Question for review** · " + _public_prose(question, 400)
-                line += reason
             if not item.display_title:
                 for ref in row.get("highlights") or []:
                     if (
@@ -2166,7 +2184,7 @@ def replace_finding_verification(
         matches = list(
             re.finditer(
                 r"^(?:\*\*MIRA approval: (?:BLOCKED|ELIGIBLE)\*\* · )?"
-                r"\*\*(?:🛑 Changes needed before approval|🟠 Review incomplete|🔄 Verifying findings|🟠 Possible findings to review|⚠️ Changes to review|✅ Review complete)"
+                r"\*\*(?:🛑 Changes needed before approval|🟠 Review incomplete|🔄 Verifying findings|🟠 Possible findings to review|🟠 Questions for review|⚠️ Changes to review|✅ Review complete)"
                 r"\*\* · \*\*Approval confidence [1-5]/5\*\*$",
                 cover,
                 re.M,
@@ -2206,11 +2224,11 @@ def replace_finding_verification(
     possible = queue_counts.get("inconclusive", 0)
     coverage_findings = f"{counts['new']} new finding{'s' if counts['new'] != 1 else ''}"
     if possible:
-        coverage_findings += f" · {possible} possible finding{'s' if possible != 1 else ''}"
+        coverage_findings += f" · {possible} review question{'s' if possible != 1 else ''}"
     if counts["prior"]:
         coverage_findings += f" · {counts['prior']} prior unresolved"
     record = re.sub(
-        r"(### Coverage\n\n[^\n]*? · )\d+ new findings?\b(?: · \d+ possible findings?\b)?(?: · \d+ prior unresolved)?",
+        r"(### Coverage\n\n[^\n]*? · )\d+ new findings?\b(?: · \d+ (?:possible finding|review question)s?\b)?(?: · \d+ prior unresolved)?",
         lambda m: m[1] + coverage_findings,
         record,
         count=1,

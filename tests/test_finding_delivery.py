@@ -309,6 +309,9 @@ def test_compact_candidate_keeps_base_anchor_and_protects_private_evidence():
 
     manifest, detail, _ = sample(["inconclusive"] * 12, new_format=True)
     last = detail["items"][-1]
+    detail["items"][0]["verdict"]["question"] = (
+        "Given that the unconfirmed issue exists, what broke?"
+    )
     last["candidate"]["body"] = "Internal ledger detail"
     last["verdict"].update(
         reason="The private ledger requires settlement.",
@@ -321,6 +324,7 @@ def test_compact_candidate_keeps_base_anchor_and_protects_private_evidence():
     body = "\n".join(finding_check_lines(projected, verdict, byte_budget=3100))
     assert f"[View base code](https://github.com/acme/service/blob/{BASE}/guards.py#L12)" in body
     assert "additional decisions" not in body
+    assert "unconfirmed issue" not in body
     assert "private ledger" not in body.lower() and "acme/private-ledger" not in body
 
 
@@ -370,7 +374,7 @@ def test_clean_candidate_check_requires_completed_coverage_and_no_human_work():
     ("statuses", "checked", "heading", "conclusion"),
     [
         (["queued", "running", "inconclusive", "rejected"], "2 of 4", "Verifying findings", None),
-        (["inconclusive", "rejected"], "2 of 2", "Possible findings to review", "neutral"),
+        (["inconclusive", "rejected"], "2 of 2", "Questions for review", "neutral"),
     ],
 )
 def test_candidate_progress_distinguishes_automatic_work_from_human_questions(
@@ -416,6 +420,7 @@ def test_possible_finding_shows_observation_and_pinned_code_before_all_candidate
     manifest, detail, body = sample(["queued", "inconclusive", "inconclusive"], new_format=True)
     public, private = detail["items"][1:]
     public["candidate"]["body"] = "A retry may charge the reservation twice."
+    public["verdict"]["question"] = "How does the retry guard work?"
     private["candidate"]["body"] = "Private merchant integration details."
     private["verdict"]["inspected_sources"] = [
         {"repository": "private/merchant", "sha": HEAD, "path": "handler.py", "line": 1}
@@ -423,11 +428,12 @@ def test_possible_finding_shows_observation_and_pinned_code_before_all_candidate
     projected, verdict = project_finding_verification(manifest, detail)
     updated = replace_finding_verification(body, projected, verdict, base_sha=BASE, baseline={})
     cover = updated.partition("<summary>🔎 Findings and evidence</summary>")[0]
-    assert "**Possible finding**" in cover and public["candidate"]["body"] in cover
+    assert "**Review question**" in cover and public["verdict"]["question"] in cover
+    assert public["candidate"]["body"] not in updated
     assert f"[View code](https://github.com/acme/service/blob/{HEAD}/guards.py#L2)" in cover
-    assert public["candidate"]["body"] in finding_check(projected, verdict, {})["details"]
+    assert public["candidate"]["body"] not in finding_check(projected, verdict, {})["details"]
     assert private["candidate"]["body"] not in updated
-    assert "0 new findings · 2 possible findings" in updated
+    assert "0 new findings · 2 review questions" in updated
     assert (
         replace_finding_verification(updated, projected, verdict, base_sha=BASE, baseline={})
         == updated
@@ -737,7 +743,7 @@ def test_same_anchor_and_title_keep_distinct_candidate_receipts_and_outcomes():
         "discarded": 0,
     }
     public = finding_check(projected, verdict, {})["details"]
-    assert "**Confirmed**" in public and "**Possible finding**" in public
+    assert "**Confirmed**" in public and "**Review question**" in public
 
 
 @pytest.mark.asyncio
@@ -1419,3 +1425,16 @@ async def test_finding_progress_and_owned_check_follow_the_live_pull(
             assert not check["output"]["text"]
     finally:
         db.close()
+
+
+def test_summary_question_does_not_wait_for_a_thread():
+    from mira.core.finding_delivery import project_finding_verification
+
+    manifest, detail, _ = sample(["inconclusive"])
+    detail["items"][0]["verdict"].update(delivery_scope="summary")
+    projected, verdict = project_finding_verification(manifest, detail)
+    row = projected["finding_verification"]["verdicts"][0]
+    assert "thread_delivery" not in row
+    assert row["delivery_scope"] == "summary"
+    assert row["queue_status"] == "inconclusive"
+    assert verdict.score < 5
