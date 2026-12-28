@@ -936,22 +936,25 @@ async def test_feedback_batch_one_call_per_sha_pair_keeps_independent_votes_and_
 
     from mira.core.trial_metrics import attribute_feedback
 
-    batch = thread_learning.FeedbackBatch({52, 53, 54, 55})
+    batch = thread_learning.FeedbackBatch({52, 53, 54, 55, 56})
     batch.arrived(55)  # unauthorized reply
     provider = SimpleNamespace(
         get_file_content=AsyncMock(return_value="first\nreturn amount\nlast")
     )
 
+    groups = []
+
     async def respond(messages, **kwargs):
         data = json.loads(messages[1]["content"])
         vote = {"verdict": "correct", "lines": [2], "reason": "Importe preservado."}
         if isinstance(data, list):
-            assert [item["reply_id"] for item in data] == ["52", "53"]
+            groups.extend(data)
             return json.dumps(
                 {
                     "assessments": [
                         dict(vote, reply_id="53", verdict="incorrect"),
                         dict(vote, reply_id="52"),
+                        dict(vote, reply_id="56"),
                     ]
                 }
             )
@@ -971,19 +974,35 @@ async def test_feedback_batch_one_call_per_sha_pair_keeps_independent_votes_and_
                         provider, PR, a, store, llm, compare_fix=True, batch=batch
                     )
                     for a in [
-                        anchor(),
-                        replace(anchor(53), comment_id=83),
+                        replace(anchor(), reply="The guard is missing."),
+                        replace(anchor(53), comment_id=83, reply="The guard exists."),
                         replace(anchor(54), comment_id=84, reply_sha="3" * 40),
+                        replace(anchor(56), comment_id=86, path="another.ts"),
                     ]
                 ),
             ),
             timeout=3,
         )
         records = store.list_learned_rules()
+    # Two nearby claims share the original file excerpt. The third
+    # file happens to have identical code and remains independent.
+    common, other = groups
+    assert common["shared_evidence"]["source_at_original_commit"]["2"] == "return amount"
+    assert common["shared_evidence"]["file"] == PATH
+    assert [item["reply_id"] for item in common["items"]] == ["52", "53"]
+    assert all("source_at_original_commit" not in item["evidence"] for item in common["items"])
+    assert [item["evidence"]["human_reply"] for item in common["items"]] == [
+        "The guard is missing.",
+        "The guard exists.",
+    ]
+    assert other["items"][0]["reply_id"] == "56"
+    assert other["items"][0]["evidence"]["file"] == "another.ts"
     assert llm.complete.await_count == 2
-    assert len(records) == 3 and all(t.status == "pending" for t in records)
+    assert len(records) == 4 and all(t.status == "pending" for t in records)
     by_reply = {t.evidence["reply_comment_id"]: t.evidence for t in records}
     assert by_reply[52]["verdict"] == "correct" and by_reply[53]["verdict"] == "incorrect"
+    assert by_reply[52]["batch_reply_ids"] == [52, 53, 56]
+    assert by_reply[53]["finding_comment_id"] == 83 and by_reply[56]["path"] == "another.ts"
     assert "batch_run_id" not in by_reply[54]
     versions = [{"repository": "acme/gannar", "pr": 8, "head": SHA, "received_at": 1}]
     rows = [
@@ -999,7 +1018,7 @@ async def test_feedback_batch_one_call_per_sha_pair_keeps_independent_votes_and_
     ]
     attribute_feedback(versions, rows)
     assert versions[0]["feedback_tokens_observed"] == 90
-    assert len(versions[0]["feedback"]) == 3
+    assert len(versions[0]["feedback"]) == 4
 
 
 async def test_ambiguous_batch_answer_is_retried_without_reassigning_other_votes():

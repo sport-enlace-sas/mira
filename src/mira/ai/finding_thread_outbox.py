@@ -48,12 +48,27 @@ _THREAD_READY = (
 _REVIEW_MEMBERS = " LEFT JOIN ai_finding_review_members b ON b.manifest_id=t.manifest_id AND b.candidate_key=t.candidate_key "
 
 
+def finding_thread_reference(repo: str, number: int, head: str, key: str) -> str:
+    identity = json.dumps((repo.casefold(), number, head, key), separators=(",", ":"))
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
 def _review_marker(repo: str, number: int, head: str, manifest: str, keys=()) -> str:
     identity = json.dumps((repo.casefold(), number, head, manifest, *keys), separators=(",", ":"))
     return f"<!-- mira-finding-review:{hashlib.sha256(identity.encode()).hexdigest()} -->"
 
 
 class FindingThreadOutbox(FindingVerificationQueue):
+    def _thread_scope(self):
+        # Regenerating the outbox after a restart or a new target must not
+        # turn an unanswered source lookup into a public GitHub thread.
+        scope = (
+            "json_extract(c.verdict,'$.delivery_scope')"
+            if self.db._backend == "sqlite"
+            else "CAST(c.verdict AS jsonb)->>'delivery_scope'"
+        )
+        return f" AND (c.status='confirmed' OR COALESCE({scope},'')<>'summary') "
+
     def _enqueue_finding_threads(self, cur: Any, manifest_id: str, key: str | None = None) -> None:
         scope = " AND c.candidate_key=?" if key is not None else ""
         if review_limits.latest_only():
@@ -79,6 +94,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
                 "SELECT LOWER(g.repository),g.pr_number,g.head_sha,c.candidate_key,g.manifest_id,g.created_at "
                 "FROM ai_finding_groups g JOIN ai_finding_candidates c ON c.manifest_id=g.manifest_id "
                 "WHERE g.manifest_id=? AND g.attached=1 AND c.status IN ('confirmed','inconclusive')"
+                + self._thread_scope()
                 + scope
                 + " ON CONFLICT(repository,pr_number,head_sha,candidate_key) DO UPDATE SET "
                 "manifest_id=excluded.manifest_id,source_created_at=excluded.source_created_at,status='queued',"
@@ -116,6 +132,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
                 "JOIN ai_finding_groups owner ON owner.manifest_id=t.manifest_id "
                 f"WHERE o.platform='github' AND o.eligible=1 AND {current} "
                 "AND c.status IN ('confirmed','inconclusive') "
+                f"{self._thread_scope()}"
                 "AND (t.status IN ('queued','superseded') OR (t.status='running' AND t.lease_until<=?)) "
                 f"AND ({changed} OR (t.status='superseded' AND t.started_at<o.checked_at))) "
                 "UPDATE ai_finding_threads AS t SET manifest_id=r.manifest_id,source_created_at=r.created_at,"
@@ -156,12 +173,7 @@ class FindingThreadOutbox(FindingVerificationQueue):
         self, cur, repo: str, number: int, head: str, keys
     ) -> dict[str, str]:
         scope = repo.casefold(), number, head
-        references = {
-            key: hashlib.sha256(
-                json.dumps((*scope, key), separators=(",", ":")).encode()
-            ).hexdigest()
-            for key in keys
-        }
+        references = {key: finding_thread_reference(*scope, key) for key in keys}
         cur.executemany(
             self.sql(
                 "INSERT INTO ai_finding_thread_refs(reference,repository,pr_number,head_sha,candidate_key) "

@@ -84,8 +84,11 @@ def _js_grammar(suffix):
     query = Query(
         language,
         """
-        [ (function_declaration) (generator_function_declaration) (method_definition)
+        [ (pair key: (property_identifier) value: (call_expression))
+          (function_declaration) (generator_function_declaration) (method_definition)
+          (variable_declarator value: (call_expression))
           (variable_declarator value: [(arrow_function) (function_expression) (generator_function)])
+          (call_expression function: (identifier) arguments: (arguments . [(arrow_function) (function_expression)]))
           (call_expression arguments: (arguments . [(string) (template_string)]
               [(arrow_function) (function_expression)])) ] @unit
     """,
@@ -100,19 +103,49 @@ def _js_spans(source, suffix):
         if node.has_error:
             continue
         name = node.child_by_field_name("name")
-        if node.type == "call_expression":
+        if (
+            node.type == "variable_declarator"
+            and node.child_by_field_name("value").type == "call_expression"
+        ):
+            if not name or not re.match(
+                rb"z\.(?:object|strictObject|discriminatedUnion|union)\b",
+                node.child_by_field_name("value").text,
+            ):
+                continue
+            label = name.text.decode()
+            kind = "schema"
+        elif node.type == "pair":
+            # tRPC procedures are object properties. Bound the whole input,
+            # permission check and resolver without pulling in sibling routes.
+            value = node.child_by_field_name("value").text
+            if not re.match(rb"[a-zA-Z_$][\w$]*Procedure\b", value):
+                continue
+            label = node.child_by_field_name("key").text.decode()
+            kind = "function"
+        elif node.type == "call_expression":
             function = node.child_by_field_name("function")
             # For test.each(cases)('title', fn), the inner call identifies the framework.
             if function.type == "call_expression":
                 function = function.child_by_field_name("function")
-            if not _TEST_CALL.fullmatch(function.text.decode()):
-                continue
             arguments = node.child_by_field_name("arguments")
-            title = next(
-                n for n in arguments.named_children if n.type in {"string", "template_string"}
-            )
-            label = title.text.decode()[1:-1]
-            kind = "test"
+            fn = function.text.decode()
+            if fn in {"beforeEach", "beforeAll", "afterEach", "afterAll"}:
+                label, kind = fn, "hook"
+            elif _TEST_CALL.fullmatch(fn):
+                title = next(
+                    (
+                        n
+                        for n in arguments.named_children
+                        if n.type in {"string", "template_string"}
+                    ),
+                    None,
+                )
+                if not title:
+                    continue
+                label = title.text.decode()[1:-1]
+                kind = "test"
+            else:
+                continue
         elif name:
             label = name.text.decode()
             kind = "function"

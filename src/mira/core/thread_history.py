@@ -40,7 +40,17 @@ _COMMON = {
     "make",
     "ensure",
     "while",
+    "question",
+    "review",
+    "which",
 }
+_DISMISSAL = re.compile(
+    r"^(?:(?:repetid[oa]|duplicate|repeated)[* :;,.-]+)?"
+    r"(?:(?:this is (?:a )?|es (?:un )?)?(?:false positive|falso positivo)|"
+    r"by design|por diseño|intentional|intencional|dismissed|descartad[oa])"
+    r"(?=[*.,:;! —-]|$)",
+    re.I,
+)
 
 
 def _terms(text: str) -> set[str]:
@@ -53,6 +63,8 @@ def _closure(thread: BotThreadRecord) -> str:
     text = thread.reply.split("\nLater reply:")[0].strip().casefold()
     if not text:
         return "unexplained"
+    if re.match(r"^\**(?:dismissed|descartad[oa])\b", text):
+        return "dismissed"
     for label, pattern in (
         (
             "intentional",
@@ -70,6 +82,7 @@ def closure_label(closure: str | None) -> str:
     return {
         "open": "open at review time",
         "intentional": "closed as intentional",
+        "dismissed": "dismissed after discussion",
         "fixed": "reported as fixed",
         "false_positive": "reported as a false positive",
         "unexplained": "closed without a recorded explanation",
@@ -93,7 +106,7 @@ def prior_evidence(pr: PRInfo, verdict: dict) -> list[str]:
     return links
 
 
-def _digest(t: BotThreadRecord) -> str:
+def _digest(t: BotThreadRecord, *, dismissal: bool = False) -> str:
     return hashlib.sha256(
         json.dumps(
             [
@@ -106,13 +119,36 @@ def _digest(t: BotThreadRecord) -> str:
                 t.reply,
                 t.is_outdated,
                 t.is_resolved,
+                *([t.root_comment_node_id, t.discussion_digest] if dismissal else []),
             ]
         ).encode()
     ).hexdigest()
 
 
-def shortlist(pr: PRInfo, item: dict, threads: list[tuple[int, BotThreadRecord]]) -> list[dict]:
+def _dismissed(thread: BotThreadRecord) -> bool:
+    # A mention of a false positive in a question or objection is not a dismissal.
+    reply = thread.reply.strip().lstrip("* ")
+    return bool(
+        thread.is_resolved
+        and not thread.is_outdated
+        and thread.root_comment_node_id
+        and re.fullmatch(r"[0-9a-f]{64}", thread.discussion_digest)
+        and _DISMISSAL.match(reply)
+        and not re.search(
+            r"[?¿]|\b(?:but|however|regression|regressed|fixed|pero|sin embargo|regresión|corregid[oa])\b",
+            reply,
+            re.I,
+        )
+        and "\nLater reply:" not in reply
+    )
+
+
+def shortlist(
+    pr: PRInfo, item: dict, threads: list[tuple[int, BotThreadRecord]], *, candidate_key: str = ""
+) -> list[dict]:
     """Lexical overlap is retrieval only. Never discard or settle a finding here."""
+    from mira.ai.finding_thread_outbox import finding_thread_reference
+
     title = _terms(item["title"])
     draft = title | _terms(item["body"][:800])
     ranked = []
@@ -121,7 +157,12 @@ def shortlist(pr: PRInfo, item: dict, threads: list[tuple[int, BotThreadRecord]]
             continue
         old = claim_title(thread.body)
         old_title = _terms(old)
-        near = item["line"] and thread.line and abs(item["line"] - thread.line) <= 15
+        near = (
+            type(item["line"]) is int
+            and type(thread.line) is int
+            and min(item["line"], thread.line) > 0
+            and abs(item["line"] - thread.line) <= 15
+        )
         if not near and (not title or title != old_title):
             continue
         # Ignore boilerplate, model prompts, suggested patches and tracking markers.
@@ -129,12 +170,24 @@ def shortlist(pr: PRInfo, item: dict, threads: list[tuple[int, BotThreadRecord]]
         impact = re.split(r"\n\s*\n|<details>|<!--", description, maxsplit=1)[0][:540]
         overlap = len(title & old_title)
         shared = len(draft & (old_title | _terms(impact)))
-        if not old or not (overlap >= 2 or shared >= 4 or (title and title == old_title)):
+        # A neutral question deliberately omits the draft. Its existing marker can
+        # identify an exact candidate without adding speculative prose to GitHub.
+        exact = False
+        if (
+            candidate_key
+            and number == pr.number
+            and thread.body.startswith("<!-- mira-finding-thread:")
+        ):
+            ref = finding_thread_reference(
+                f"{pr.owner}/{pr.repo}", number, thread.original_head, candidate_key
+            )
+            exact = thread.body.partition("\n")[0] == f"<!-- mira-finding-thread:{ref} -->"
+        if not old or not (exact or overlap >= 2 or shared >= 4 or (title and title == old_title)):
             continue
         same = bool(pr.head_sha and number == pr.number and thread.original_head == pr.head_sha)
-        strong = shared >= 4 and overlap >= 2
-        reusable = bool(
-            same
+        strong = exact or (shared >= 4 and overlap >= 2)
+        local = bool(
+            number == pr.number
             and strong
             and near
             and not thread.is_outdated
@@ -142,11 +195,21 @@ def shortlist(pr: PRInfo, item: dict, threads: list[tuple[int, BotThreadRecord]]
             and type(thread.root_comment_id) is int
             and thread.root_comment_id > 0
         )
+        reusable = same and local
+        dismissal = bool(
+            local
+            and not same
+            and pr.platform == "github"
+            and re.fullmatch(r"[0-9a-f]{40}", pr.head_sha)
+            and re.fullmatch(r"[0-9a-f]{40}", thread.original_head)
+            and _dismissed(thread)
+        )
         ranked.append(
             (
                 (
                     reusable,
                     same,
+                    number == pr.number,
                     not thread.is_outdated,
                     overlap * 2 + shared,
                     not thread.is_resolved,
@@ -157,11 +220,15 @@ def shortlist(pr: PRInfo, item: dict, threads: list[tuple[int, BotThreadRecord]]
                     "thread_id": thread.thread_id,
                     "comment_id": thread.root_comment_id,
                     "original_head": thread.original_head,
-                    "digest": _digest(thread),
+                    "digest": _digest(thread, dismissal=dismissal),
                     "closure": _closure(thread),
                     "outdated": thread.is_outdated,
                     "eligible": reusable,
                     "same_revision": same,
+                    "dismissal_candidate": dismissal,
+                    "repository": f"{pr.owner}/{pr.repo}",
+                    "head_sha": pr.head_sha,
+                    "base_sha": pr.base_sha,
                     "claim": redact_evidence(old)[:200],
                     "impact": redact_evidence(impact)[:400],
                     "reply": redact_evidence(thread.reply)[:640],
@@ -205,7 +272,22 @@ def history_prompt(history: list[dict]) -> str:
     )
 
 
-def assess_history(history: list[dict], verdict: dict) -> dict:
+def _prior_dismissal(history, outcomes, unchanged_heads):
+    """Never route around newer, changed, or ambiguous evidence to find an older match."""
+    if not unchanged_heads or any(
+        o["comparison"] in {"new_evidence", "uncertain"} for o in outcomes
+    ):
+        return None
+    repeated = [i for i, o in enumerate(outcomes) if o["comparison"] == "repeat"]
+    if not repeated or not all(history[i].get("dismissal_candidate") for i in repeated):
+        return None
+    latest = max(repeated, key=lambda i: history[i]["comment_id"])
+    return latest if history[latest]["original_head"] in unchanged_heads else None
+
+
+def assess_history(
+    history: list[dict], verdict: dict, *, unchanged_heads: set[str] | None = None
+) -> dict:
     """Bind the model's index to our own immutable records. Never accept a model-supplied URL."""
     if not history:
         return verdict
@@ -229,6 +311,8 @@ def assess_history(history: list[dict], verdict: dict) -> dict:
         ),
         None,
     )
+    if selected is None and result["disposition"] in {"confirmed", "inconclusive"}:
+        selected = _prior_dismissal(history, outcomes, unchanged_heads)
     index = selected if selected is not None else 0
     chosen = history[index]
     comparison = outcomes[index]["comparison"]
@@ -242,26 +326,51 @@ def assess_history(history: list[dict], verdict: dict) -> dict:
         },
         "reuse": selected is not None and result["disposition"] != "rejected",
     }
+    if selected is not None and chosen.get("dismissal_candidate"):
+        result["thread_history"].update(
+            verified_head=chosen["head_sha"],
+            verified_base=chosen["base_sha"],
+            repository=chosen["repository"],
+        )
     return result
 
 
+def verified_discussion_revision(match: dict, repository: str, base: str, head: str) -> bool:
+    """The original comment may predate this verification, but its decision must not."""
+    if "verified_head" not in match:
+        return match.get("original_head") == head
+    return (
+        match["verified_head"] == head
+        and match.get("verified_base") == base
+        and match.get("repository") == repository
+        and match.get("original_head") != head
+        and match.get("comparison") == "repeat"
+    )
+
+
 def reuse_receipts(pr: PRInfo, entries: list[dict], live: list[BotThreadRecord]) -> dict:
-    """Link only an unchanged bot-owned thread on this exact PR, file and revision."""
+    """Recheck the exact bot-owned discussion under the current delivery lease."""
     by_id = {t.thread_id: t for t in live}
     receipts = {}
     for entry in entries:
         match = entry["verdict"].get("thread_history") or {}
         t = by_id.get(match.get("thread_id"))
+        dismissal = "verified_head" in match
         if not (
             match.get("reuse")
             and match.get("comparison") == "repeat"
             and match.get("pr_number") == pr.number
             and t
             and not t.is_outdated
-            and t.original_head == pr.head_sha
+            and verified_discussion_revision(
+                match, f"{pr.owner}/{pr.repo}", pr.base_sha, pr.head_sha
+            )
+            and t.original_head == match.get("original_head")
+            and (not dismissal or _dismissed(t))
             and t.path == entry["candidate"].path
+            and t.root_comment_id == match.get("comment_id")
             and t.root_comment_id > 0
-            and _digest(t) == match.get("digest")
+            and _digest(t, dismissal=dismissal) == match.get("digest")
         ):
             continue
         receipts[entry["key"]] = {

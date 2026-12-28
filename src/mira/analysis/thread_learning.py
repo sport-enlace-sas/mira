@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, Field, ValidationError
 
 from mira.ai.runtime import FlowExhaustedError, FlowProvider, classify, for_scenario
+from mira.analysis.feedback_scheduling import feedback_hints, seed_feedback_groups
 from mira.config import load_config
 from mira.core.finding_context import finding_context
 from mira.dashboard.db import THREAD_FEEDBACK_TIMEOUT_SECONDS, AppDatabase, ThreadFeedbackJob
@@ -219,6 +220,29 @@ def _reply_source(before: str, after: str, original_line: int) -> tuple[dict[int
     return excerpt, sorted(changed & excerpt.keys())
 
 
+def _group_feedback_evidence(entries: list) -> list[dict]:
+    """Factor out identical fields only within the same file and pinned source window."""
+    groups: dict[tuple, list[dict]] = {}
+    for reply_id, _, data, _ in entries:
+        key = (data.get("file"), tuple(data.get("source_at_original_commit", {}).items()))
+        groups.setdefault(key, []).append({"reply_id": str(reply_id), "evidence": dict(data)})
+
+    result = []
+    for items in groups.values():
+        shared = {}
+        if len(items) > 1:
+            shared = {
+                name: value
+                for name, value in items[0]["evidence"].items()
+                if all((name, value) in item["evidence"].items() for item in items[1:])
+            }
+            for item in items:
+                for name in shared:
+                    del item["evidence"][name]
+        result.append({"shared_evidence": shared, "items": items})
+    return result
+
+
 class FeedbackBatch:
     """A small, bounded rendezvous after each reply passed independent authorization."""
 
@@ -259,11 +283,13 @@ class FeedbackBatch:
                 payload = entries[0][2]
             else:
                 prompt = _PROMPT + (
-                    " Evaluate each item independently using ONLY its own source, rule IDs and evidence. "
-                    "Return one JSON object with an assessments array. Each entry must contain the "
-                    "given reply_id string and the single-assessment fields above. Never mix citations."
+                    " The input is an array of groups. Evaluate every item in each group's items "
+                    "independently. Use ONLY its own evidence and that same group's shared_evidence, "
+                    "which contains fields identical for all its items. Never mix citations or rule IDs. "
+                    "Return one JSON object with a flat assessments array. Include exactly one entry "
+                    "per reply_id string, even for identical claims, with the fields above."
                 )
-                payload = [{"reply_id": str(key), "evidence": data} for key, _, data, _ in entries]
+                payload = _group_feedback_evidence(entries)
             raw = await llm.complete(
                 [
                     {"role": "system", "content": prompt},
@@ -634,11 +660,15 @@ def enqueue_github_thread_feedback(payload: dict, db: AppDatabase) -> bool:
     )
     if not all(fields):
         return False
-    return db.enqueue_thread_feedback(*fields)
+    hints = feedback_hints(
+        _visible_reply(comment.get("body") or ""),
+        comment.get("original_commit_id") or "",
+        comment.get("commit_id") or "",
+    )
+    return db.enqueue_thread_feedback(*fields, **hints)
 
 
-def _finding_reply_command(body: str, names) -> tuple[str, str] | None:
-    """Only an unquoted command from the author can select a durable finding receipt."""
+def _visible_reply(body: str) -> str:
     visible = []
     fence = ""
     for line in re.sub(r"<!--[\s\S]*?(?:-->|$)", "", body).splitlines():
@@ -652,10 +682,15 @@ def _finding_reply_command(body: str, names) -> tuple[str, str] | None:
             fence = opener[1]
             continue
         visible.append(line)
+    return "\n".join(visible).strip()
+
+
+def _finding_reply_command(body: str, names) -> tuple[str, str] | None:
+    """Only an unquoted command from the author can select a durable finding receipt."""
     aliases = "|".join(re.escape(name.removesuffix("[bot]")) for name in names if name)
     match = re.fullmatch(
         rf"@(?:{aliases})(?:\[bot\])?[ \t]+finding[ \t]+([0-9a-f]{{64}})[ \t]+(\S[\s\S]*)",
-        "\n".join(visible).strip(),
+        _visible_reply(body),
         re.IGNORECASE,
     )
     if not match or match[2].strip().casefold() in {
@@ -692,7 +727,16 @@ def enqueue_issue_finding_feedback(payload: dict, db: AppDatabase, names: list[s
         parent_id = receipt["comment_id"]
         if parent_id == reply_id:
             return False
-    db.enqueue_thread_feedback(owner, name, number, installation, parent_id, -reply_id)
+    source = receipt["base_sha"] if receipt.get("anchor_side") == "LEFT" else receipt["head_sha"]
+    db.enqueue_thread_feedback(
+        owner,
+        name,
+        number,
+        installation,
+        parent_id,
+        -reply_id,
+        **feedback_hints(command[1], source),
+    )
     return True
 
 
@@ -939,7 +983,13 @@ async def process_thread_feedback_job(
 
 
 def recover_legacy_thread_feedback(db: AppDatabase) -> None:
-    """Replay only the explicitly technical legacy failure, preserving its original row."""
+    """Group pending receipts and replay only explicit technical failures, preserving history."""
+    if store := getattr(db, "_ai_store", None):
+        try:
+            seed_feedback_groups(store)
+        except Exception as exc:
+            # Optional scheduling hints must not prevent the queue from draining.
+            logger.warning("Feedback receipt lookup unavailable (%s)", type(exc).__name__)
     if db._backend == "postgres":
         from mira.index.pg_store import list_learned_rules_org_wide
 
@@ -975,7 +1025,7 @@ async def supervise_thread_feedback(db: AppDatabase, app_auth: Any, bot_name: st
     while True:
         try:
             if not recovered:
-                recover_legacy_thread_feedback(db)
+                await asyncio.to_thread(recover_legacy_thread_feedback, db)
                 recovered = True
             job = db.claim_next_thread_feedback(collect_seconds=60)
             if job is not None:

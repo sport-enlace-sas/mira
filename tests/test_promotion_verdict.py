@@ -135,7 +135,7 @@ def test_completed_inventory_cannot_clear_confirmed_possible_or_prior_findings()
     assert "MIRA approval: BLOCKED" in visible
     assert "7 of 7 checked · 0 queued · 0 in progress" in visible
     assert "1 confirmed" in visible and "36 prior" in visible
-    assert "39 items" in visible and "6 possible" in visible
+    assert "39 items" in visible and "6 review questions" in visible
     assert visible.count("**Actions before approval**") == 1
     assert "**Human review**" in visible and "✅" not in visible
 
@@ -301,7 +301,7 @@ def test_candidate_matching_an_open_thread_does_not_hide_unrelated_missing_evide
     assert len(verdict.groups["prior"]) == 1 and len(verdict.groups["pending"]) == 1
     assert "missing_evidence" in verdict.approval_reasons
     cover = _report(projected, verdict).partition("<details>")[0]
-    assert "1 possible finding" in cover and "1 item, including" not in cover
+    assert "1 review question" in cover and "1 item, including" not in cover
 
 
 def test_missing_queue_counters_cannot_hide_a_persisted_pending_candidate():

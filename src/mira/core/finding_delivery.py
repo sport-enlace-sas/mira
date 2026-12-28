@@ -19,6 +19,7 @@ from mira.core.review_reports import (
     recover_finding_audit,
     replace_finding_verification,
 )
+from mira.core.thread_history import verified_discussion_revision
 from mira.models import PRInfo, ReviewComment, Severity, ThreadDecision, WalkthroughConfidenceScore
 from mira.providers.formatting import format_comment_body
 from mira.providers.github import GitHubProvider
@@ -112,11 +113,28 @@ def project_finding_verification(
             "evidence",
             "inspected_sources",
             "historical_sources",
+            "delivery_scope",
             "question",
             "highlights",
         ):
             if key in decision:
                 row[key] = decision[key]
+        if isinstance(context := decision.get("behavior_context"), dict):
+            row["behavior_context"] = {
+                k: context[k]
+                for k in ("policy", "units", "pages", "test_units", "present_paths", "complete")
+                if k in context
+            }
+        if "artifact_evidence" in decision:
+            metadata = ("path", "sha", "size", "oid")
+            row["artifact_evidence"] = [
+                {k: ref[k] for k in metadata}
+                for ref in decision["artifact_evidence"] or []
+                if isinstance(ref, dict)
+                and ref.get("sha") == manifest["head_sha"]
+                and ref.get("repository", manifest["repository"]) == manifest["repository"]
+                and all(k in ref for k in metadata)
+            ]
         # A removed/renamed line may exist only in the base tree. Prefer the
         # inspected head anchor when it exists; a historical source stays labelled.
         anchors_read = [
@@ -143,7 +161,7 @@ def project_finding_verification(
             row["anchor"] = {key: location[key] for key in ("repository", "sha", "path", "line")}
         if status == "inconclusive" and not row.get("question"):
             row["question"] = (
-                f"What evidence settles the finding “{candidate['title']}” at {candidate['path']}:{candidate['line']}?"
+                f"Which source, test or example verifies the behavior at {candidate['path']}:{candidate['line']}?"
             )
         for key in ("started_at", "finished_at", "next_attempt_at", "error"):
             if item.get(key):
@@ -179,7 +197,9 @@ def project_finding_verification(
                 }
                 for attempt in history
             ]
-        if status in {"confirmed", "inconclusive"}:
+        if status == "confirmed" or (
+            status == "inconclusive" and decision.get("delivery_scope") != "summary"
+        ):
             receipt = threads.get(item["candidate_key"]) or {"status": "queued"}
             thread = {
                 k: receipt[k]
@@ -201,7 +221,10 @@ def project_finding_verification(
                 match.get("reuse")
                 and receipt.get("status") in {"existing", "posted"}
                 and match.get("pr_number") == manifest["pr_number"]
-                and match.get("original_head") == manifest["head_sha"]
+                and verified_discussion_revision(
+                    match, manifest["repository"], manifest["base_sha"], manifest["head_sha"]
+                )
+                and ("verified_head" not in match or receipt.get("status") == "existing")
                 and receipt.get("thread_id") == match.get("thread_id")
                 and receipt.get("comment_id") == match.get("comment_id")
                 and thread.get("url")
@@ -347,7 +370,7 @@ def finding_check(manifest: dict, verdict: TechnicalVerdict, baseline: dict) -> 
     elif counts.get("queued") or counts.get("running"):
         conclusion, title = None, "Verifying findings"
     elif counts.get("inconclusive"):
-        conclusion, title = "neutral", "Possible findings to review"
+        conclusion, title = "neutral", "Questions for review"
     elif manifest["verification_pending"]:
         conclusion, title = "neutral", "Code Review Incomplete"
     elif any(verdict.groups[key] for key in ("new", "prior", "pending")):

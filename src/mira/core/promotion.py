@@ -355,7 +355,7 @@ def relate_findings(
     for key, item in records.items():
         by_path[item["path"]].append((pr.number, item["line"], item["title"], "", None, key))
     for key, item in records.items():
-        if history := shortlist(pr, item, discussions[item["path"]]):
+        if history := shortlist(pr, item, discussions[item["path"]], candidate_key=key):
             item["thread_history"] = history
         matches = []
         title = item["title"]
@@ -403,6 +403,8 @@ def hold_conflict(record: dict, verdict: dict) -> dict:
     conflict = record.get("conflict")
     if not conflict or verdict.get("disposition") == "rejected":
         return verdict
+    if history := verdict.get("thread_history"):
+        verdict = {**verdict, "thread_history": {**history, "reuse": False}}
     return {
         **verdict,
         "code_verdict": verdict["disposition"],

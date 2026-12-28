@@ -136,6 +136,37 @@ def _discussion_reply(node: dict, root: str, bot: str) -> str:
     return earlier[:440] + "\nLater reply: " + last[:190]
 
 
+def _discussion_digest(node: dict, root: dict) -> str:
+    """Bind an unambiguous human response to the full GitHub discussion, before clipping."""
+    replies = node.get("replies") or {}
+    comments = replies.get("nodes") or []
+    resolver = (node.get("resolvedBy") or {}).get("login")
+    if (
+        node.get("isResolved") is not True
+        or node.get("isOutdated") is not False
+        or not resolver
+        or (replies.get("pageInfo") or {}).get("hasPreviousPage") is not False
+        or len(comments) != 2
+        or comments[0].get("id") != root.get("id")
+    ):
+        return ""
+    # More than one reply may include an objection. Keep it as context only.
+    reply = comments[1]
+    author = reply.get("author") or {}
+    if (
+        not reply.get("id")
+        or reply["id"] == root.get("id")
+        or author.get("__typename") != "User"
+        or not author.get("login")
+        or (
+            author["login"].casefold() != resolver.casefold()
+            and reply.get("authorAssociation") not in {"OWNER", "MEMBER", "COLLABORATOR"}
+        )
+    ):
+        return ""
+    return hashlib.sha256(json.dumps(node, sort_keys=True).encode()).hexdigest()
+
+
 _REVIEW_THREADS_QUERY = """
 query($owner: String!, $repo: String!, $number: Int!, $cursor: String) {
   viewer { login }
@@ -1642,10 +1673,16 @@ class GitHubProvider(BaseProvider):
 
         query = _REVIEW_THREADS_QUERY
         if discussion:
-            query = query.replace(
-                "comments(first: 1)",
-                "resolvedBy { login } replies: comments(last: 12) { nodes { id author { login } body } } comments(first: 1)",
-            ).replace("originalLine", "originalLine fullDatabaseId originalCommit { oid }")
+            query = (
+                query.replace(
+                    "comments(first: 1)",
+                    "resolvedBy { login } replies: comments(last: 12) { pageInfo { hasPreviousPage } "
+                    "nodes { id author { login } authorAssociation body } } comments(first: 1)",
+                )
+                .replace("author { login }", "author { login __typename }")
+                .replace("reviewThreads(first:", "baseRefOid headRefOid reviewThreads(first:")
+                .replace("originalLine", "originalLine fullDatabaseId originalCommit { oid }")
+            )
         while True:
             variables: dict[str, Any] = {
                 "owner": pr_info.owner,
@@ -1664,7 +1701,12 @@ class GitHubProvider(BaseProvider):
                 viewer_login = data["viewer"]["login"]
 
             effective_login = bot_login or viewer_login
-            rt = data["repository"]["pullRequest"]["reviewThreads"]
+            pull = data["repository"]["pullRequest"]
+            rt = pull["reviewThreads"]
+            current = (
+                pull.get("headRefOid") == pr_info.head_sha
+                and pull.get("baseRefOid") == pr_info.base_sha
+            )
 
             for node in rt["nodes"]:
                 comments = node["comments"]["nodes"]
@@ -1672,7 +1714,11 @@ class GitHubProvider(BaseProvider):
                     continue
                 first = comments[0]
                 author = (first.get("author") or {}).get("login", "")
-                if _normalize_login(author) != _normalize_login(effective_login):
+                if (
+                    not author
+                    or _normalize_login(author) != _normalize_login(effective_login)
+                    or (discussion and first["author"].get("__typename") != "Bot")
+                ):
                     continue
                 threads.append(
                     BotThreadRecord(
@@ -1688,6 +1734,9 @@ class GitHubProvider(BaseProvider):
                         if re.fullmatch(r"[0-9]{1,20}", str(first.get("fullDatabaseId")))
                         else 0,
                         original_head=(first.get("originalCommit") or {}).get("oid") or "",
+                        discussion_digest=_discussion_digest(node, first)
+                        if discussion and bot_login and current
+                        else "",
                     )
                 )
 

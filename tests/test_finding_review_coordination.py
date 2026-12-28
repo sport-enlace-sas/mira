@@ -484,7 +484,8 @@ async def test_lost_native_response_preserves_its_batch_while_later_findings_pub
     root = remote.comments[1]
     assert (root["path"], root["line"], root["side"]) == ("src/main.py", 1, "LEFT")
     assert (
-        "Possible finding" in root["body"] and "Rollback may leave partial writes" in root["body"]
+        "Review question" in root["body"]
+        and "Rollback may leave partial writes" not in root["body"]
     )
     assert "rollback(tx)" in root["body"] and f"/blob/{remote.base}/src/main.py#L1" in root["body"]
     assert "Who owns the retry?" in root["body"]
@@ -846,3 +847,17 @@ async def test_reopened_member_of_retried_native_review_is_delivered_once(
     for entry in original["entries"]:
         assert sum(entry["marker"] in r["body"].splitlines() for r in remote.reviews) == 1
     assert len(remote.reviews) == (1 if acknowledgement == "whole-batch-lost" else 2)
+
+
+def test_source_questions_stay_pending_in_the_summary_without_inline_delivery(stores):
+    _, store, restarted = stores
+    manifest = "review-questions"
+    source, external, confirmed = admit(stores, manifest, ["Technical", "Business", "Risk"])
+    verify_next(store, "inconclusive", delivery_scope="summary")
+    verify_next(store, "inconclusive", question="What business rule applies?")
+    verify_next(store, "confirmed")
+    store.attach_finding_delivery(manifest, comment_id=7)
+    assert set(restarted.finding_thread_deliveries(manifest)) == {external, confirmed}
+    assert store.rows(
+        "SELECT status FROM ai_finding_candidates WHERE candidate_key=?", (source,)
+    ) == [("inconclusive",)]

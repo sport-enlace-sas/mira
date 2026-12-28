@@ -630,9 +630,20 @@ CREATE TABLE IF NOT EXISTS mira_thread_feedback_jobs (
 );
 CREATE INDEX IF NOT EXISTS mira_thread_feedback_ready
     ON mira_thread_feedback_jobs (status, next_attempt_at, lease_until);
+CREATE INDEX IF NOT EXISTS mira_thread_feedback_pr
+    ON mira_thread_feedback_jobs (owner, repo, pr_number, installation_id, status);
+CREATE TABLE IF NOT EXISTS mira_thread_feedback_turn (
+    id INTEGER PRIMARY KEY, turn INTEGER NOT NULL
+);
+INSERT INTO mira_thread_feedback_turn (id, turn) VALUES (1, 0) ON CONFLICT (id) DO NOTHING;
 """
 _SQLITE_SCHEMA += _THREAD_FEEDBACK_SCHEMA
 _PG_SCHEMA += _THREAD_FEEDBACK_SCHEMA
+_FEEDBACK_HINTS = (
+    ("reply_group", "TEXT"),
+    ("revision_group", "TEXT NOT NULL DEFAULT ''"),
+    ("evidenced_dismissal", "INTEGER NOT NULL DEFAULT 0"),
+)
 
 THREAD_FEEDBACK_MAX_ATTEMPTS = 4
 # Managed Codex can wait up to 900s for the credential and then spend up
@@ -651,6 +662,7 @@ class ThreadFeedbackJob:
     recovery_id: int
     attempts: int
     lease_token: str
+    reply_group: str = ""
 
 
 # Valid contribution kinds and the contribution_days column each one rolls up.
@@ -724,6 +736,17 @@ class AppDatabase:
         self._sqlite_conn.execute("PRAGMA foreign_keys=ON")
         self._sqlite_conn.executescript(_SQLITE_SCHEMA)
         self._migrate_trial_sqlite()
+        with self._sqlite_conn:
+            self._sqlite_conn.execute("BEGIN IMMEDIATE")
+            hints = {
+                r[1]
+                for r in self._sqlite_conn.execute("PRAGMA table_info(mira_thread_feedback_jobs)")
+            }
+            for column, definition in _FEEDBACK_HINTS:
+                if column not in hints:
+                    self._sqlite_conn.execute(
+                        f"ALTER TABLE mira_thread_feedback_jobs ADD COLUMN {column} {definition}"
+                    )
         # Lightweight migrations for columns added after the original schema.
         # SQLite has no "IF NOT EXISTS" on ALTER, so we probe pragma_table_info.
         user_cols = {r[1] for r in self._sqlite_conn.execute("PRAGMA table_info(users)").fetchall()}
@@ -906,6 +929,10 @@ class AppDatabase:
             self._pg_conn = conn
             with conn.cursor() as cur:
                 cur.execute(_PG_SCHEMA)
+                for column, definition in _FEEDBACK_HINTS:
+                    cur.execute(
+                        f"ALTER TABLE mira_thread_feedback_jobs ADD COLUMN IF NOT EXISTS {column} {definition}"
+                    )
                 cur.execute(
                     "ALTER TABLE mira_live_trials ADD COLUMN IF NOT EXISTS candidate TEXT NOT NULL DEFAULT 'v2'"
                 )
@@ -2500,13 +2527,17 @@ class AppDatabase:
         reply_comment_id: int,
         *,
         recovery_id: int = 0,
+        reply_group: str | None = None,
+        revision_group: str = "",
+        evidenced_dismissal: bool = False,
     ) -> bool:
         now = time.time()
         return bool(
             self._update_review_jobs(
                 "INSERT INTO mira_thread_feedback_jobs "
                 "(owner,repo,pr_number,installation_id,finding_comment_id,reply_comment_id,"
-                "recovery_id,next_attempt_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?) "
+                "recovery_id,reply_group,revision_group,evidenced_dismissal,next_attempt_at,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT (owner,repo,reply_comment_id) DO UPDATE SET recovery_id=excluded.recovery_id "
                 "WHERE excluded.recovery_id>0 AND mira_thread_feedback_jobs.recovery_id=0 "
                 "AND mira_thread_feedback_jobs.status='pending'",
@@ -2518,6 +2549,9 @@ class AppDatabase:
                     finding_comment_id,
                     reply_comment_id,
                     recovery_id,
+                    reply_group,
+                    revision_group,
+                    int(evidenced_dismissal),
                     now,
                     now,
                     now,
@@ -2525,59 +2559,127 @@ class AppDatabase:
             )
         )
 
+    @contextmanager
+    def _feedback_claim_transaction(self) -> Iterator[Any]:
+        if self._backend == "sqlite":
+            assert self._sqlite_conn is not None
+            with self._sqlite_conn:
+                self._sqlite_conn.execute("BEGIN IMMEDIATE")
+                yield self._sqlite_conn.cursor()
+        else:
+            # Keep the polling connection, but never replay part of a reservation.
+            with self._pg_cursor(retry_queries=False) as cur, cur.connection.transaction():
+                yield cur
+
     def claim_next_thread_feedback(
         self, *, sibling: ThreadFeedbackJob | None = None, collect_seconds: int = 0
     ) -> ThreadFeedbackJob | None:
-        now = time.time()
-        lease = secrets.token_hex(16)
-        self._update_review_jobs(
-            "UPDATE mira_thread_feedback_jobs SET status='failed', last_error='lease_expired', "
-            "updated_at=? WHERE status='running' AND lease_until<=? AND attempts>=?",
-            (now, now, THREAD_FEEDBACK_MAX_ATTEMPTS),
-        )
-        lock = " FOR UPDATE SKIP LOCKED" if self._backend == "postgres" else ""
-        # The oldest row waits briefly for sibling replies. On retries, process
-        # each item alone so a malformed answer cannot poison the next batch.
-        scope = ""
-        extra: tuple = ()
-        if sibling is not None:
-            scope = "AND owner=? AND repo=? AND pr_number=? AND installation_id=? AND attempts=0 AND recovery_id=0 "
-            extra = (sibling.owner, sibling.repo, sibling.pr_number, sibling.installation_id)
-        elif collect_seconds:
-            scope = "AND (attempts>0 OR recovery_id>0 OR created_at<=?) "
-            extra = (now - collect_seconds,)
-        sql = (
-            "WITH next_job AS (SELECT owner,repo,reply_comment_id FROM mira_thread_feedback_jobs "
-            "WHERE attempts<? AND ((status='pending' AND next_attempt_at<=?) "
-            "OR (status='running' AND lease_until<=?)) "
-            f"AND {review_limits.within_budget('learning')} "
-            f"{scope}ORDER BY next_attempt_at,created_at,reply_comment_id LIMIT 1{lock}) "
-            "UPDATE mira_thread_feedback_jobs SET status='running', attempts=attempts+1, "
-            "last_error=CASE WHEN status='running' THEN 'lease_expired' ELSE last_error END, "
-            "lease_until=?, lease_token=?, updated_at=? "
-            "WHERE (owner,repo,reply_comment_id) IN (SELECT owner,repo,reply_comment_id FROM next_job) "
-            "RETURNING owner,repo,pr_number,installation_id,finding_comment_id,reply_comment_id,"
-            "recovery_id,attempts,lease_token"
-        )
-        params = (
-            THREAD_FEEDBACK_MAX_ATTEMPTS,
-            now,
-            now,
-            *extra,
-            now + THREAD_FEEDBACK_TIMEOUT_SECONDS + 30,
-            lease,
-            now,
-        )
-        if self._backend == "sqlite":
-            assert self._sqlite_conn is not None
-            # Acquire the writer lock before the selection, including on other processes.
-            with self._sqlite_conn:
-                self._sqlite_conn.execute("BEGIN IMMEDIATE")
-                row = self._sqlite_conn.execute(sql, params).fetchone()
-        else:
-            with self._pg_cursor() as cur:
-                cur.execute(sql.replace("?", "%s"), params)
-                row = cur.fetchone()
+        # Serialize only the reservation and turn counter. No GitHub or model
+        # work runs under this lock. A live lease reserves the PR for its batch.
+        with self._feedback_claim_transaction() as cur:
+            now = time.time()
+            postgres = self._backend == "postgres"
+
+            def execute(sql: str, params: tuple = ()) -> None:
+                cur.execute(sql.replace("?", "%s") if postgres else sql, params)
+
+            same_pr = (
+                "p.owner=j.owner AND p.repo=j.repo AND p.pr_number=j.pr_number "
+                "AND p.installation_id=j.installation_id"
+            )
+            # The sign distinguishes native replies, issue replies and review summaries.
+            # The batcher still checks both canonical SHAs after authorization.
+            compatible = (
+                f"{same_pr} AND ((p.reply_comment_id>0)=(j.reply_comment_id>0)) "
+                "AND ((p.finding_comment_id>0)=(j.finding_comment_id>0)) "
+                "AND p.revision_group=j.revision_group"
+            )
+            repeated = (
+                f"EXISTS (SELECT 1 FROM mira_thread_feedback_jobs p WHERE {compatible} "
+                "AND p.status='pending' AND p.attempts=0 AND p.recovery_id=0 AND p.next_attempt_at<=? "
+                "AND p.evidenced_dismissal=j.evidenced_dismissal AND p.reply_comment_id<>j.reply_comment_id "
+                "AND ((j.reply_group<>'' AND p.reply_group=j.reply_group) OR "
+                "(j.finding_comment_id>0 AND p.finding_comment_id=j.finding_comment_id)))"
+            )
+            extra: tuple
+            order = ""
+            if sibling is None:
+                turn_lock = " FOR UPDATE" if postgres else ""
+                execute("SELECT turn FROM mira_thread_feedback_turn WHERE id=1" + turn_lock)
+                turn = cur.fetchone()[0]
+                execute(
+                    "UPDATE mira_thread_feedback_jobs SET status='failed', last_error='lease_expired', "
+                    "updated_at=? WHERE status='running' AND lease_until<=? AND attempts>=?",
+                    (now, now, THREAD_FEEDBACK_MAX_ATTEMPTS),
+                )
+                where = (
+                    "AND (j.attempts>0 OR j.recovery_id>0 OR j.created_at<=?) "
+                    f"AND NOT EXISTS (SELECT 1 FROM mira_thread_feedback_jobs p WHERE {same_pr} "
+                    "AND p.status='running' AND p.lease_until>?) "
+                )
+                extra = (now - collect_seconds, now)
+                # Every third batch goes to the oldest due row, including
+                # retries, recoveries and legacy work without a grouping hint.
+                if turn != 2:
+                    order = (
+                        "j.evidenced_dismissal DESC, "
+                        f"(j.attempts=0 AND j.recovery_id=0 AND {repeated}) DESC, "
+                    )
+                    extra += (now,)
+            else:
+                # Do not fill the last slot by splitting a different group.
+                rank = (
+                    "CASE WHEN j.reply_group<>'' AND j.reply_group=? THEN 0 "
+                    "WHEN j.finding_comment_id>0 AND j.finding_comment_id=? THEN 1 ELSE 2 END"
+                )
+                where = (
+                    "AND j.owner=? AND j.repo=? AND j.pr_number=? AND j.installation_id=? "
+                    "AND j.attempts=0 AND j.recovery_id=0 "
+                    f"AND EXISTS (SELECT 1 FROM mira_thread_feedback_jobs p WHERE {compatible} "
+                    "AND p.status='running' AND p.lease_token=? AND p.reply_comment_id=? "
+                    "AND p.attempts=1 AND p.recovery_id=0 AND p.lease_until>?) "
+                    f"AND ({rank}<2 OR NOT {repeated}) "
+                )
+                order = f"{rank}, j.evidenced_dismissal DESC, "
+                group = (sibling.reply_group, sibling.finding_comment_id)
+                extra = (
+                    sibling.owner,
+                    sibling.repo,
+                    sibling.pr_number,
+                    sibling.installation_id,
+                    sibling.lease_token,
+                    sibling.reply_comment_id,
+                    now,
+                    *group,
+                    now,
+                    *group,
+                )
+            lock = " FOR UPDATE SKIP LOCKED" if postgres else ""
+            execute(
+                "WITH next_job AS (SELECT owner,repo,reply_comment_id FROM mira_thread_feedback_jobs j "
+                "WHERE attempts<? AND ((status='pending' AND next_attempt_at<=?) "
+                "OR (status='running' AND lease_until<=?)) "
+                f"AND {review_limits.within_budget('learning')} {where}"
+                f"ORDER BY {order}next_attempt_at,created_at,reply_comment_id LIMIT 1{lock}) "
+                "UPDATE mira_thread_feedback_jobs SET status='running', attempts=attempts+1, "
+                "last_error=CASE WHEN status='running' THEN 'lease_expired' ELSE last_error END, "
+                "lease_until=?, lease_token=?, updated_at=? "
+                "WHERE (owner,repo,reply_comment_id) IN (SELECT owner,repo,reply_comment_id FROM next_job) "
+                "RETURNING owner,repo,pr_number,installation_id,finding_comment_id,reply_comment_id,"
+                "recovery_id,attempts,lease_token,COALESCE(reply_group,'')",
+                (
+                    THREAD_FEEDBACK_MAX_ATTEMPTS,
+                    now,
+                    now,
+                    *extra,
+                    now + THREAD_FEEDBACK_TIMEOUT_SECONDS + 30,
+                    secrets.token_hex(16),
+                    now,
+                ),
+            )
+            row = cur.fetchone()
+            if row and sibling is None:
+                execute("UPDATE mira_thread_feedback_turn SET turn=? WHERE id=1", ((turn + 1) % 3,))
         return ThreadFeedbackJob(*row) if row else None
 
     def finish_thread_feedback(
