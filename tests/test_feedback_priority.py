@@ -8,7 +8,9 @@ from threading import Barrier
 from mira.ai.api import get_store
 from mira.analysis import thread_learning
 from mira.dashboard.db import AppDatabase
-from tests.test_review_cancellation import persistent_queue as persistent_queue
+from tests import test_review_cancellation as queue_fixtures
+
+persistent_queue = queue_fixtures.persistent_queue
 
 
 def enqueue(db, number, reply, body, *, installation=10, revision="a", parent=None):
