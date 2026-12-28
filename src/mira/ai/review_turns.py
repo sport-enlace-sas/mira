@@ -40,6 +40,7 @@ class ReviewTurns:
         self.turn = 0
         self._last_pr: dict[tuple[bool, bool], str] = {}
         self._last_verification = False
+        self._verified_prs: OrderedDict[str, None] = OrderedDict()
         self._clock = clock
         self._queued: dict[asyncio.Future, float] = {}
         self._ranks: dict[asyncio.Future, int] = {}
@@ -112,6 +113,17 @@ class ReviewTurns:
                 # Round robin breaks ties. Age overrides the class of work.
                 ranks = self._queued if now - oldest >= _MAX_WAIT else self._ranks
                 pr = min(lane, key=lambda key: ranks[lane[key][0]])
+            elif verification:
+                # A PR running its technical review still needs its first
+                # verification. Once admitted, rotate by PR, aging old tickets.
+                oldest_pr = min(lane, key=lambda key: self._queued[lane[key][0]])
+                live_verifiers = {entry.pr for entry in self._active.values() if entry.verification}
+                pr = next(
+                    (key for key in lane if key not in self._verified_prs),
+                    next((key for key in lane if key not in live_verifiers), next(iter(lane))),
+                )
+                if now - self._queued[lane[oldest_pr][0]] >= _MAX_WAIT:
+                    pr = oldest_pr
             else:
                 active_prs = {entry.pr for entry in self._active.values()}
                 pr = next((key for key in lane if key not in active_prs), next(iter(lane)))
@@ -123,6 +135,11 @@ class ReviewTurns:
             self._ranks.pop(ticket, None)
             if ticket.cancelled():
                 continue
+            if verification:
+                self._verified_prs[pr] = None
+                self._verified_prs.move_to_end(pr)
+                if len(self._verified_prs) > 512:
+                    self._verified_prs.popitem(last=False)
             occupied = {entry.slot for entry in self._active.values()}
             slot = next(i for i in range(1, self.capacity + 1) if i not in occupied)
             self._active[ticket] = _Grant(slot, now, background, pr, verification)

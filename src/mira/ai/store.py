@@ -704,6 +704,50 @@ class AIStore(FindingThreadOutbox):
     def save_run(self, run: dict) -> None:
         self.save_runs([run])
 
+    async def recover_interrupted_runs(self, owner_id: str) -> int:
+        """Close stale telemetry only. Claim leases control actual work."""
+        rows = await asyncio.to_thread(
+            self.rows,
+            "SELECT id,created_at,data FROM ai_runs WHERE job_id<>'' AND data LIKE ?",
+            ('%"status": "running"%',),
+        )
+        now = time.time()
+        recovered = 0
+        pending = {}
+        for ident, created, raw in rows:
+            run = json.loads(raw)
+            owner = run.get("owner_id", "")
+            if owner == owner_id or run.get("status") != "running" or run.get("mode") != "real":
+                continue
+            # Pre-upgrade runs did not have an owner. Give rolling deployments
+            # a full grace interval before reconciling these legacy records.
+            if not owner and now - created < 1800:
+                continue
+            pending.setdefault(owner, []).append((ident, raw, run))
+        for owner, entries in pending.items():
+            try:
+                async with self.session_lock("runtime:" + owner, wait=False):
+                    for ident, raw, run in entries:
+                        run.update(
+                            status="interrupted",
+                            finished_at=now,
+                            interrupted_at=now,
+                            interruption_reason="worker_restarted",
+                        )
+                        for step in run.get("steps", []):
+                            if step.get("result") == "running":
+                                step.update(
+                                    result="cancelled", phase="finished", cause="worker_restarted"
+                                )
+                        recovered += await asyncio.to_thread(
+                            self.execute,
+                            "UPDATE ai_runs SET data=? WHERE id=? AND data=?",
+                            (json.dumps(run), ident, raw),
+                        )
+            except ConflictError:
+                continue
+        return recovered
+
     def save_runs(self, runs: list[dict]) -> None:
         query = self.sql(
             "INSERT INTO ai_runs VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data",

@@ -135,3 +135,27 @@ async def test_four_slots_fill_the_underrepresented_live_lane(first):
             tasks.create_task(request(verification))
         await asyncio.sleep(0)
     assert order == [first, not first]
+
+
+async def test_first_verification_even_if_pr_is_still_reviewing():
+    turns = ReviewTurns(capacity=4)
+    order = []
+
+    async def request(pr):
+        async with turns.acquire(pr, background=False, verification=True):
+            order.append(pr)
+
+    async with turns.acquire("earlier", background=False, verification=True):
+        pass
+    async with (
+        asyncio.timeout(3),
+        turns.acquire("new", background=False),
+        turns.acquire("older", background=False, verification=True),
+        turns.acquire("large", background=False, verification=True),
+        asyncio.TaskGroup() as tasks,
+        turns.acquire("large", background=False, verification=True),
+    ):
+        for pr in ("earlier", "new", "large"):
+            tasks.create_task(request(pr))
+        await asyncio.sleep(0)
+    assert order == ["new", "earlier", "large"]
