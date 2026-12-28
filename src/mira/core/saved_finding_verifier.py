@@ -720,6 +720,19 @@ def _initial_evidence(trees, finding, request, history, changed_paths=None, disc
     anchor = tree.read(finding.path) or ""
     units = select_units(tree, finding.path, anchor, [finding.line], "", set(), target=True)
     unit = units[0] if units else None
+    # Keep the exact anchor and add the adjacent declaration it documents.
+    if (
+        changed_paths is not None
+        and unit
+        and unit.span.kind == "file"
+        and 0 < finding.line < len(unit.lines)
+        and unit.lines[finding.line - 1].lstrip().startswith(("//", "#", "/*", "*"))
+    ):
+        adjacent = select_units(
+            tree, finding.path, anchor, [finding.line + 1], "", set(), target=False
+        )
+        if adjacent:
+            unit = adjacent[0]
     whole = []
     if unit and unit.span.kind != "file":
         pages = unit_pages([unit], budget=_SOURCE_BUDGET)

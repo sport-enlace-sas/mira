@@ -287,3 +287,65 @@ def test_common_wrapper_requires_a_matching_import_or_module(tmp_path, monkeypat
     draft = gap(anchor, 1, "Missing coverage for listMatching")
     _, _, _, context = _initial_evidence(trees, draft, "", (), {anchor: None})
     assert {u.path for u in context.ordered()} == {anchor, "test/history.test.ts"}
+
+
+def evidence_context(tmp_path, monkeypatch, path, line, message, sources):
+    from mira.core.saved_finding_verifier import _initial_evidence, _pinned_trees
+    from tests.test_saved_finding_verifier import pull
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    trees = _pinned_trees(pull(save_objects(tmp_path, OWN, sources)), "local", {})
+    return _initial_evidence(trees, gap(path, line, message), "", (), {path: None})[3]
+
+
+def test_schema_field_follows_route_and_contract_in_a_separate_suite(tmp_path, monkeypatch):
+    path = "schemas/users.ts"
+    sources = {
+        path: "export const getPlayerOutput = z.object({\n isNonAccountable: z.boolean().default(false),\n});\n"
+        + "// unrelated\n" * 1000,
+        "routes/users.ts": "const api = { getProfile: userProcedure.output(getPlayerOutput).query(() => data) };",
+        "routes/users.spec.ts": "it('reads profile', () => { expect(result.isNonAccountable).toBe(false); });",
+        "routes/other.ts": "const other = z.boolean();",
+    }
+    ctx = evidence_context(
+        tmp_path, monkeypatch, path, 2, "No tests for `isNonAccountable`.", sources
+    )
+    assert not ctx.incomplete
+    assert {u.path for u in ctx.ordered()} == set(sources) - {"routes/other.ts"}
+
+
+def test_claim_on_import_considers_named_sibling_implementation(tmp_path, monkeypatch):
+    path = "app/money.spec.ts"
+    sources = {
+        path: "import { moneyCsv } from './money';\nit('test', () => moneyCsv());",
+        "app/money.ts": "export function moneyCsv() {}\nexport function casinoCsv() { return rows; }",
+        "tests/money.test.ts": "it('csv', () => { expect(casinoCsv()).toBe(''); });",
+    }
+    ctx = evidence_context(tmp_path, monkeypatch, path, 1, "No tests cover `casinoCsv`.", sources)
+    assert set(sources) == {u.path for u in ctx.ordered()}
+
+
+def test_preceding_comment_selects_whole_assertion_in_a_long_test_file(tmp_path, monkeypatch):
+    path = "app/money.spec.ts"
+    sources = {
+        path: "// compare both views\nit('fees', () => { expect(totals).toBe(0); });\n"
+        + "// unrelated\n" * 1000
+    }
+    ctx = evidence_context(tmp_path, monkeypatch, path, 1, "Missing check for fees.", sources)
+    assert not ctx.incomplete
+    assert [(u.span.start, u.span.end) for u in ctx.ordered()] == [(2, 2)]
+
+
+def test_specific_gap_keeps_the_subject_without_traversing_unrelated_formatters(
+    tmp_path, monkeypatch
+):
+    path = "app/money.spec.ts"
+    sources = {
+        path: "it('fee', () => { expect(formatUnits(getPeriodTotals())).toBe(5); });",
+        "app/money.ts": "export function getPeriodTotals() { return 5; }",
+        "test/time.ts": "it('time', () => { formatUnits(time); });",
+    }
+    ctx = evidence_context(
+        tmp_path, monkeypatch, path, 1, "The `getPeriodTotals` test misses fees.", sources
+    )
+    assert {u.path for u in ctx.ordered()} == {path, "app/money.ts"}

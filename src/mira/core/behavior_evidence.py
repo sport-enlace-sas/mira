@@ -98,7 +98,7 @@ def _direct_terms(unit, anchor, finding):
     lines = git_source_lines(anchor)
     near = "\n".join(lines[max(0, finding.line - 5) : finding.line + 4])
     names = []
-    if unit and unit.span.kind == "function" and _specific(unit.span.name):
+    if unit and unit.span.kind in {"function", "schema"} and _specific(unit.span.name):
         names.append(unit.span.name)
     if unit and unit.span.kind == "test":
         near = "\n".join(lines[unit.span.start - 1 : unit.span.end])
@@ -114,6 +114,18 @@ def _direct_terms(unit, anchor, finding):
         names.extend(calls)
     else:
         names.extend(s for s in calls if s in finding.body or s in finding.title)
+    if unit and (unit.span.kind == "schema" or TEST_PATH.search(finding.path)):
+        # A named subject takes precedence over incidental calls to clocks,
+        # logging, currency formatting and other shared helpers in this test.
+        subjects = [
+            s
+            for s in re.findall(r"`([a-zA-Z_][\w]{3,70})`", finding.body)
+            if _specific(s) and ("_" in s or any(c.isupper() for c in s))
+        ]
+        if subjects and TEST_PATH.search(finding.path) and any(n in calls for n in subjects):
+            names = subjects
+        else:
+            names.extend(subjects)
     return list(dict.fromkeys(names))[:8]
 
 
@@ -216,8 +228,16 @@ class BehaviorEvidence:
                 continue
             body = "\n".join(lines[span.start - 1 : span.end])
             calls = set(_calls(body))
+            # Contract fields, JSX components and schema references are often
+            # passed as values rather than invoked directly.
+            used = bool(test or span.kind == "schema" or ".output(" in body) and any(
+                re.search(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])", _NON_CODE.sub(" ", body))
+                for name in hits
+                if any(c.isupper() for c in name)
+            )
             if not (
-                hits & calls
+                used
+                or hits & calls
                 or span.name in hits
                 or (named and not local and path != self.anchor and span.kind == "test")
             ):

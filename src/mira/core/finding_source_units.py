@@ -86,6 +86,7 @@ def _js_grammar(suffix):
         """
         [ (pair key: (property_identifier) value: (call_expression))
           (function_declaration) (generator_function_declaration) (method_definition)
+          (variable_declarator value: (call_expression))
           (variable_declarator value: [(arrow_function) (function_expression) (generator_function)])
           (call_expression arguments: (arguments . [(string) (template_string)]
               [(arrow_function) (function_expression)])) ] @unit
@@ -101,7 +102,18 @@ def _js_spans(source, suffix):
         if node.has_error:
             continue
         name = node.child_by_field_name("name")
-        if node.type == "pair":
+        if (
+            node.type == "variable_declarator"
+            and node.child_by_field_name("value").type == "call_expression"
+        ):
+            if not name or not re.match(
+                rb"z\.(?:object|strictObject|discriminatedUnion|union)\b",
+                node.child_by_field_name("value").text,
+            ):
+                continue
+            label = name.text.decode()
+            kind = "schema"
+        elif node.type == "pair":
             # tRPC procedures are object properties. Bound the whole input,
             # permission check and resolver without pulling in sibling routes.
             value = node.child_by_field_name("value").text
