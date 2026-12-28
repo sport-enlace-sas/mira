@@ -858,3 +858,37 @@ async def test_yield_requires_durable_progress_and_another_live_pr(stores):
         await state.rotate_if_needed()
     state.can_yield = False
     await state.rotate_if_needed()
+
+
+async def test_reconcile_terminal_job_trace_retains_last_known_time(stores):
+    store = stores[0]
+    completed_job(store, "done", job=84, head="c")
+    completed_job(store, "active", job=85, head="d")
+    store.execute("UPDATE mira_review_jobs SET status='running' WHERE id=85")
+    stamp = time.time() - 4000
+    store.save_runs(
+        [
+            {
+                "id": f"audit:{job}:1:test",
+                "job_id": str(job),
+                "attempt": 1,
+                "created_at": stamp,
+                "updated_at": stamp + 54,
+                "status": "running",
+                "stages": [
+                    {
+                        "status": "running",
+                        "duration_ms": 54000,
+                        "models": [{"active_attempts": 1, "input_tokens": 9}],
+                    }
+                ],
+            }
+            for job in (84, 85)
+        ]
+    )
+    assert await store.recover_interrupted_runs("next") == 1
+    rows = {ident: json.loads(raw) for ident, raw in store.rows("SELECT job_id,data FROM ai_runs")}
+    assert rows["85"]["status"] == "running"
+    done = rows["84"]
+    assert done["status"] == "interrupted" and done["finished_at"] == stamp + 54
+    assert done["stages"][0]["models"] == [{"active_attempts": 0, "input_tokens": 9}]

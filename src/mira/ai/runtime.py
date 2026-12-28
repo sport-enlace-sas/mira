@@ -542,6 +542,7 @@ class FlowProvider:
         return FlowProvider(self.runtime, self.config, scenario, self.snapshot, self.shared)
 
     def _publish_run(self, run: dict) -> None:
+        run["updated_at"] = time.time()
         trace = self.shared.get("audit_trace")
         if trace is not None:
             trace.observe(run)

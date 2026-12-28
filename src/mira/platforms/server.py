@@ -873,7 +873,7 @@ def create_app(
             try:
                 count = await runtime.store.recover_interrupted_runs(runtime.owner_id)
                 if count:
-                    logger.info("Reconciled %d interrupted inference runs", count)
+                    logger.info("Reconciled %d interrupted inference and audit records", count)
             except Exception:
                 logger.warning("Inference reconciliation failed. Will retry.")
             await asyncio.sleep(delay)

@@ -85,11 +85,14 @@ async def live_routes(
             remember_quota(choice)
 
     blocked_until: dict[str, float] = {}
+    # Preserve the visible queue clock across lost physical leases and
+    # account backoff. A real model attempt ends this waiting interval.
+    since = time.time()
     while waiting:
         started = time.monotonic()
         # Publish the wait as such even while no single credential owns it.
         run[f"{lane}_wait"] = {
-            "since": time.time(),
+            "since": since,
             "accounts": len({x[3].capacity_key for x in waiting}),
         }
         publish(
@@ -180,4 +183,6 @@ async def live_routes(
                 blocked_until[route.capacity_key] = time.monotonic() + 5.0
                 waiting.append(selected)
             else:
+                if run["steps"][-1].get("session_acquired_at"):
+                    since = time.time()
                 remember_quota(selected)

@@ -708,16 +708,27 @@ class AIStore(FindingThreadOutbox):
         """Close stale telemetry only. Claim leases control actual work."""
         rows = await asyncio.to_thread(
             self.rows,
-            "SELECT id,created_at,data FROM ai_runs WHERE job_id<>'' AND data LIKE ?",
+            "SELECT r.id,r.created_at,r.data,j.status FROM ai_runs r LEFT JOIN mira_review_jobs j "
+            "ON CAST(j.id AS TEXT)=r.job_id WHERE r.job_id<>'' AND r.data LIKE ?",
             ('%"status": "running"%',),
         )
         now = time.time()
         recovered = 0
         pending = {}
-        for ident, created, raw in rows:
+        for ident, created, raw, job_status in rows:
             run = json.loads(raw)
             owner = run.get("owner_id", "")
-            if owner == owner_id or run.get("status") != "running" or run.get("mode") != "real":
+            terminal_trace = ident.startswith("audit:") and job_status in {
+                "completed",
+                "failed",
+                "superseded",
+                "cancelled",
+            }
+            if (
+                owner == owner_id
+                or run.get("status") != "running"
+                or (not terminal_trace and run.get("mode") != "real")
+            ):
                 continue
             # Pre-upgrade runs did not have an owner. Give rolling deployments
             # a full grace interval before reconciling these legacy records.
@@ -728,10 +739,23 @@ class AIStore(FindingThreadOutbox):
             try:
                 async with self.session_lock("runtime:" + owner, wait=False):
                     for ident, raw, run in entries:
+                        # Detection time is not billable time. Use the last
+                        # observation instead of inventing hours of inference.
+                        last_seen = max(
+                            [
+                                run.get("updated_at") or run["created_at"],
+                                *(
+                                    step.get("inference_finished_at")
+                                    or step.get("session_acquired_at")
+                                    or 0
+                                    for step in run.get("steps", [])
+                                ),
+                            ]
+                        )
                         run.update(
                             status="interrupted",
-                            finished_at=now,
-                            interrupted_at=now,
+                            finished_at=last_seen,
+                            interruption_detected_at=now,
                             interruption_reason="worker_restarted",
                         )
                         for step in run.get("steps", []):
@@ -739,6 +763,11 @@ class AIStore(FindingThreadOutbox):
                                 step.update(
                                     result="cancelled", phase="finished", cause="worker_restarted"
                                 )
+                        for stage in run.get("stages", []):
+                            if stage.get("status") == "running":
+                                stage.update(status="interrupted", finished_at=last_seen, phases=[])
+                                for model in stage.get("models", []):
+                                    model["active_attempts"] = 0
                         recovered += await asyncio.to_thread(
                             self.execute,
                             "UPDATE ai_runs SET data=? WHERE id=? AND data=?",

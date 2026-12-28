@@ -159,3 +159,31 @@ async def test_first_verification_even_if_pr_is_still_reviewing():
             tasks.create_task(request(pr))
         await asyncio.sleep(0)
     assert order == ["new", "earlier", "large"]
+
+
+async def test_busy_reprobe_preserves_the_visible_wait(monkeypatch):
+    from types import SimpleNamespace
+
+    import mira.ai.live_routes as routes
+
+    async def granted(*args):
+        return 1
+
+    route = SimpleNamespace(wait_for_slot=True, capacity_key="shared", account_key="single")
+
+    async def probes():
+        yield (0, 0, None, route)
+
+    monkeypatch.setattr(routes, "_claim", granted)
+    stamp = [10.0]
+    monkeypatch.setattr(
+        routes, "time", SimpleNamespace(time=lambda: stamp[0], monotonic=lambda: stamp[0])
+    )
+    run = {"steps": [{"result": "skipped", "cause": "capacity_busy"}]}
+    updates = []
+    async for choice in routes.live_routes(
+        probes(), None, "pr", run, updates.append, phase="", parallel=True
+    ):
+        stamp[0] += 5
+        choice[3].busy = len(updates) == 1
+    assert [item["verification_wait"]["since"] for item in updates] == [10.0, 10.0]
