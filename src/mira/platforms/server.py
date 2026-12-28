@@ -866,11 +866,38 @@ def create_app(
         if not vuln_task.done():
             vuln_task.cancel()
 
+    async def reconcile_runs(runtime):
+        # Check again after the old container has drained on a rolling deploy.
+        delay = 60
+        while True:
+            try:
+                count = await runtime.store.recover_interrupted_runs(runtime.owner_id)
+                if count:
+                    logger.info("Reconciled %d interrupted inference and audit records", count)
+            except Exception:
+                logger.warning("Inference reconciliation failed. Will retry.")
+            await asyncio.sleep(delay)
+            delay = 1800
+
     @asynccontextmanager
     async def watched_lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with AsyncExitStack() as stack:
             if app_auth is not None:
                 await stack.enter_async_context(_review_loop_watchdog())
+                from mira.ai.runtime import current
+
+                runtime = current()
+                if runtime is not None:
+                    await stack.enter_async_context(
+                        runtime.store.session_lock("runtime:" + runtime.owner_id)
+                    )
+                    task = asyncio.create_task(reconcile_runs(runtime))
+
+                    async def stop_reconciliation():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
+
+                    stack.push_async_callback(stop_reconciliation)
             await stack.enter_async_context(lifespan(app))
             yield
 

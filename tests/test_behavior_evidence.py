@@ -413,3 +413,25 @@ async def test_coverage_verdict_compares_the_existing_guard_at_the_merge_base(
     assert result["disposition"] == "rejected"
     assert result["historical_sources"][0]["sha"] == before
     assert all(s["sha"] == head for s in result["sources"])
+
+
+def test_auth_subject_does_not_expand_framework_calls(tmp_path, monkeypatch):
+    path = "src/sign-in.ts"
+    test = "tests/auth-modal.spec.tsx"
+    sources = {
+        path: "export const signIn = (async () => {\n if (!(await getProviders())) throw new Error('offline');\n return nextAuthSignIn();\n}) as typeof nextAuthSignIn;",
+        "src/AuthModal.tsx": "export function AuthModal() { return signIn(); }",
+        test: "it('auth', async () => { render(<AuthModal />); await waitFor(() => getByRole('button')); });",
+        "src/other.ts": "function buyStock() { throw new Error('test'); }",
+        "tests/cart.spec.ts": "it('buys', () => waitFor(() => getByRole('button')));",
+    }
+    ctx = evidence_context(tmp_path, monkeypatch, path, 2, "Missing offline test", sources)
+    assert "signIn" in ctx.names and "Error" not in ctx.names
+    assert "src/AuthModal.tsx" in {u.path for u in ctx.ordered()}
+    assert "src/other.ts" not in {u.path for u in ctx.ordered()}
+    (tmp_path / "other").mkdir()
+    ctx = evidence_context(
+        tmp_path / "other", monkeypatch, test, 1, "Missing offline test", sources
+    )
+    assert "AuthModal" in ctx.names
+    assert "tests/cart.spec.ts" not in {u.path for u in ctx.ordered()}

@@ -202,7 +202,18 @@ async def test_first_pass_skips_database_reads_and_retry_survives_worker_restart
         with pytest.raises(FindingCitationMismatch):
             await run(pinned, first)
         assert not reads
-        assert len(first_store.rows("SELECT 1 FROM ai_review_checkpoints")) == 1
+        # The first verified page survives an unexpected shutdown even before
+        # the separate citation repair marker can be written.
+        checkpoints = dict(
+            first_store.rows("SELECT checkpoint_key,data FROM ai_review_checkpoints")
+        )
+        assert len(checkpoints) == 2
+        marker = next(key for key in checkpoints if "retry" in json.loads(checkpoints[key]))
+        saved = json.loads(checkpoints[marker])
+        assert len(saved["pages"]) == 1
+        for page, decision_record in saved["pages"].items():
+            assert json.loads(checkpoints[f"{marker}:{page}"]) == decision_record
+        assert f"{marker}:{saved['retry']}" not in checkpoints
         second = managed(AIStore(db, tmp_path / "private"), response(CONTRACT, 1, RULE))
         second.shared["verification_attempt"] = 2
         result = await run(pinned, second)

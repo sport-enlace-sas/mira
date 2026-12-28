@@ -731,3 +731,164 @@ def test_new_pr_verifier_lane_admits_one_candidate_while_other_lanes_are_busy(st
         )
     assert [claim["manifest_id"] for claim in first if claim] == ["arrived"]
     assert store.claim_finding_verification(lane="new_current") is None
+
+
+def test_rotate_resume_without_spending_failure_attempts(stores):
+    store = stores[0]
+    completed_job(store, "old", job=41, number=20, head="a", candidates=("a", "b"))
+    store.attach_finding_delivery("old", comment_id=50)
+    first = store.claim_finding_verification(lane="current")
+    assert not store.other_finding_waiting("old")
+    completed_job(store, "fresh", job=42, number=21, head="b", candidates=("x", "y"))
+    store.attach_finding_delivery("fresh", comment_id=51)
+    assert store.other_finding_waiting("old")
+    assert store.yield_finding_verification("old", "a", first["claim_token"], metrics={"pages": 2})
+    assert store.claim_finding_verification(lane="new_current")["manifest_id"] == "fresh"
+    assert store.claim_finding_verification(lane="new_current") is None
+    resumed = store.claim_finding_verification(lane="current")
+    assert (resumed["manifest_id"], resumed["candidate_key"], resumed["interruptions"]) == (
+        "old",
+        "a",
+        1,
+    )
+    assert not store.yield_finding_verification("old", "a", first["claim_token"], metrics={})
+    assert store.claim_finding_verification(lane="current")["manifest_id"] == "fresh"
+
+
+async def test_recover_only_dead_inference_owners(stores):
+    store = stores[0]
+    stamp = time.time()
+    store.save_runs(
+        [
+            {
+                "id": owner,
+                "owner_id": owner,
+                "status": "running",
+                "mode": "real",
+                "job_id": 41,
+                "created_at": stamp - 3600,
+                "steps": [{"result": "running", "usage": {"total_tokens": 321}}],
+            }
+            for owner in ("active", "lost", "")
+        ]
+    )
+    async with store.session_lock("runtime:active"):
+        assert await store.recover_interrupted_runs("new") == 2
+        assert await store.recover_interrupted_runs("new") == 0
+    runs = {i: json.loads(data) for i, data in store.rows("SELECT id,data FROM ai_runs")}
+    assert runs["active"]["status"] == "running"
+    for owner in ["", "lost"]:
+        assert runs[owner]["status"] == "interrupted"
+        assert runs[owner]["steps"][0]["usage"]["total_tokens"] == 321
+
+
+def test_cumulative_wait_excludes_previous_inference():
+    from mira.ai.runtime import record_acquisition
+
+    step = {"turn_wait_ms": 10, "credential_wait_ms": 30}
+    run = {
+        "created_at": 100,
+        "steps": [
+            {
+                "result": "failed",
+                "duration_ms": 6000,
+                "session_wait_ms": 1000,
+                "inference_ms": 5000,
+            },
+            {"result": "skipped", "cause": "capacity_busy", "duration_ms": 50},
+            step,
+        ],
+    }
+    record_acquisition(run, step, 112)
+    assert step["session_wait_ms"] == 6000
+    assert step["turn_wait_ms"] == 5970
+
+
+async def test_page_receipt_survives_rotation(stores):
+    from mira.core.citation_recovery import CitationRecovery
+
+    store = stores[0]
+    recovery = CitationRecovery(store, "bound", {})
+    recovery.begin_page([], "original")
+    recovery.remember(
+        {
+            "basis": "local",
+            "relation": "unknown",
+            "evidence": "unknown",
+            "reason": "Needs more evidence.",
+            "comparison": {"1": "distinct"},
+            "citations": [],
+        },
+        [],
+    )
+    await recovery.checkpoint()
+    resumed = await CitationRecovery.resume(store, "bound")
+    replay = resumed.begin_page([], "original")[0]
+    assert replay["reason"] == "Needs more evidence."
+    assert replay["comparison"] == {"1": "distinct"}
+    stale = await CitationRecovery.resume(store, "bound")
+    assert stale.begin_page([], "changed")[0] is None
+
+
+async def test_yield_requires_durable_progress_and_another_live_pr(stores):
+    from mira.core.citation_recovery import CitationRecovery, FindingTurnYield
+
+    store = stores[0]
+    completed_job(store, "first", job=81, number=15, head="a")
+    store.attach_finding_delivery("first", comment_id=82)
+    state = CitationRecovery(store, "verified", {})
+    state.manifest_id = "first"
+    for i in range(2):
+        state.begin_page([], str(i))
+        state.remember(
+            {
+                "basis": "local",
+                "evidence": "plausible",
+                "relation": "missing_context",
+                "reason": "More evidence needed.",
+                "citations": [],
+            },
+            [],
+        )
+        await state.checkpoint()
+    await state.rotate_if_needed()
+    completed_job(store, "next", job=83, number=16, head="b")
+    store.attach_finding_delivery("next", comment_id=84)
+    with pytest.raises(FindingTurnYield):
+        await state.rotate_if_needed()
+    state.can_yield = False
+    await state.rotate_if_needed()
+
+
+async def test_reconcile_terminal_job_trace_retains_last_known_time(stores):
+    store = stores[0]
+    completed_job(store, "done", job=84, head="c")
+    completed_job(store, "active", job=85, head="d")
+    store.execute("UPDATE mira_review_jobs SET status='running' WHERE id=85")
+    stamp = time.time() - 4000
+    store.save_runs(
+        [
+            {
+                "id": f"audit:{job}:1:test",
+                "job_id": str(job),
+                "attempt": 1,
+                "created_at": stamp,
+                "updated_at": stamp + 54,
+                "status": "running",
+                "stages": [
+                    {
+                        "status": "running",
+                        "duration_ms": 54000,
+                        "models": [{"active_attempts": 1, "input_tokens": 9}],
+                    }
+                ],
+            }
+            for job in (84, 85)
+        ]
+    )
+    assert await store.recover_interrupted_runs("next") == 1
+    rows = {ident: json.loads(raw) for ident, raw in store.rows("SELECT job_id,data FROM ai_runs")}
+    assert rows["85"]["status"] == "running"
+    done = rows["84"]
+    assert done["status"] == "interrupted" and done["finished_at"] == stamp + 54
+    assert done["stages"][0]["models"] == [{"active_attempts": 0, "input_tokens": 9}]

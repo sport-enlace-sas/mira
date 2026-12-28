@@ -79,6 +79,9 @@ _GENERIC = {
     "request",
     "validate",
     "mockresolvedvalue",
+    *"Error TypeError RangeError ReferenceError SyntaxError AggregateError".lower().split(),
+    *"mockReturnValue mockReturnValueOnce mockResolvedValueOnce mockRejectedValueOnce mockImplementation mockImplementationOnce mocked mock".lower().split(),
+    *"renderHook getByRole findByRole getByText queryByRole getByTestId waitFor click each press goto toBeVisible toBeHidden toHaveURL toHaveBeenCalledOnce pushState replaceState".lower().split(),
     *"Path read_text write_text assertNotIn assertIn assertEqual randomUUID assign boolean number drizzle".lower().split(),
     *"equal deepEqual strictEqual deepStrictEqual sort match readFileSync entries flatMap json slice readdir".lower().split(),
     *"readFile writeFileSync stringify split trim map find toHaveBeenCalledWith reduce some every require import".lower().split(),
@@ -109,8 +112,25 @@ def _direct_terms(unit, anchor, finding):
             for n in re.findall(r"^\s*([a-zA-Z_$][\w$]*)\s*:\s*\w+Procedure\b", near, re.M)
             if _specific(n)
         )
+    # A type assertion can hide an exported async arrow from the span parser.
+    # Keep the subject even when the only local call is a framework primitive.
+    if not names:
+        names.extend(
+            name
+            for name in re.findall(
+                r"^\s*export\s+const\s+(\w+)\s*=\s*\(?\s*(?:async\s*)?\(", near, re.M
+            )
+            if _specific(name)
+        )
+    if TEST_PATH.search(finding.path):
+        stem = PurePosixPath(finding.path).name.split(".")[0].replace("-", "").casefold()
+        names.extend(
+            name
+            for name in re.findall(r"<([A-Z]\w*)\b", anchor)
+            if name.casefold() == stem and _specific(name)
+        )
     calls = _calls(near)
-    if not names or TEST_PATH.search(finding.path):
+    if not names or TEST_PATH.search(finding.path) or (unit and unit.span.kind == "file"):
         names.extend(calls)
     else:
         names.extend(s for s in calls if s in finding.body or s in finding.title)

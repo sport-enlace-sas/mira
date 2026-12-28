@@ -40,6 +40,10 @@ def relocate_quote(citation, refs):
     return None
 
 
+class FindingTurnYield(Exception):
+    """A verified prefix is durable and another PR needs this lane."""
+
+
 class CitationRecovery:
     """Store no source excerpts. Reread authorized objects and revalidate every citation."""
 
@@ -47,6 +51,9 @@ class CitationRecovery:
         self.store = store
         self.key = self.page = key
         self.previous = previous
+        self.manifest_id = None
+        self.saved = 0
+        self.can_yield = True
         self.pages: dict[str, dict] = {}
         self.metrics = {"reused_pages": 0, "repair_pages": 0, "relocated_lines": 0}
 
@@ -86,14 +93,55 @@ class CitationRecovery:
             ]
         )
         store = llm.runtime.store
-        if shared.get("verification_attempt") == 1:
-            return cls(store, key, {})
+        state = (
+            cls(store, key, {})
+            if shared.get("verification_attempt") == 1
+            else await cls.resume(store, key)
+        )
+        if state:
+            state.manifest_id = shared["verification_manifest_id"]
+        return state
+
+    @classmethod
+    async def resume(cls, store, key):
         try:
             prior = await asyncio.to_thread(store.get_review_checkpoint, key)
+            prior = prior if isinstance(prior, dict) else {}
+            if hasattr(store, "load_review_checkpoints"):
+                prefix = key + ":"
+                receipts = await asyncio.to_thread(store.load_review_checkpoints, prefix)
+                pages = prior.setdefault("pages", {})
+                pages.update({k.removeprefix(prefix): v for k, v in receipts.items()})
+                if prior.get("retry") in pages:
+                    prior.pop("retry")
         except Exception:
             logger.warning("Citation recovery unavailable. Checking pinned pages directly.")
             return None
         return cls(store, key, prior if isinstance(prior, dict) else {})
+
+    async def checkpoint(self):
+        if self.page in self.previous.get("pages", {}):
+            return
+        if self.page not in self.pages:
+            self.can_yield = False
+            return
+        try:
+            await asyncio.to_thread(
+                self.store.save_review_checkpoint, self.key + ":" + self.page, self.pages[self.page]
+            )
+            self.saved += 1
+        except Exception:
+            self.can_yield = False
+            logger.warning("Could not save verified page. Continuing this turn.")
+
+    async def rotate_if_needed(self):
+        # Only preempt before a fresh inference. Fully cached claims can finish.
+        if not (self.can_yield and self.manifest_id and self.saved >= 2):
+            return
+        if hasattr(self.store, "other_finding_waiting") and await asyncio.to_thread(
+            self.store.other_finding_waiting, self.manifest_id
+        ):
+            raise FindingTurnYield
 
     def begin_page(self, refs, directions):
         # Bind each decision to the entire ordered prompt prefix, including history
@@ -137,6 +185,15 @@ class CitationRecovery:
             "evidence": grade["evidence"],
             "reason": _verdict_text(redact_evidence(grade["reason"])),
             "positions": positions,
+            **(
+                {"comparison": grade["comparison"]}
+                if isinstance(grade.get("comparison"), dict)
+                and all(
+                    str(k).isdigit() and v in ("distinct", "repeat", "new_evidence", "uncertain")
+                    for k, v in grade["comparison"].items()
+                )
+                else {}
+            ),
         }
 
     async def save_mismatch(self):

@@ -11,7 +11,7 @@ from collections import defaultdict
 from dataclasses import asdict, replace
 
 from mira.core.behavior_evidence import COVERAGE_GAP, TEST_PATH, BehaviorEvidence, unchanged_heads
-from mira.core.citation_recovery import CitationRecovery, relocate_quote
+from mira.core.citation_recovery import CitationRecovery, FindingTurnYield, relocate_quote
 from mira.core.evidence_sources import (
     _NON_CODE,
     CODE_EXTENSIONS,
@@ -898,6 +898,8 @@ async def _grade(
         # Revalidate each citation below and derive the current SHA from refs.
         grade["citations"] = [{**c, "sha": tree.sha} for c in grade["citations"]]
     elif not grade:
+        if recovery:
+            await recovery.rotate_if_needed()
         if repair:
             directions += (
                 "\nThe previous citation on this page did not match the pinned source. "
@@ -1002,6 +1004,7 @@ async def _grade(
             )
     if recovery:
         recovery.remember(grade, refs)
+        await recovery.checkpoint()
     row["carry"] = _cited_lines(cites, refs)
     return row
 
@@ -1100,6 +1103,13 @@ async def _follow_up(
     carry = row["carry"]
     limited = False
     guidance = behavior.guidance(trees[0][1].repository) if behavior else ""
+
+    def pages_for(source_units):
+        if recovery:
+            return unit_pages(source_units, budget=48_000)
+        return unit_pages(source_units)
+
+    dossier_budget = _SOURCE_BUDGET + (38_000 if recovery else 0)
     if behavior:
         units.update(behavior.units)
         # An early local answer cannot close the claim while directly related
@@ -1107,8 +1117,10 @@ async def _follow_up(
         decisions = set()
         if row["disposition"] != "pending":
             decisions.add(row["disposition"])
-        for page in unit_pages(behavior.ordered()):
-            dossier = bounded_sources([*page.refs, *carry, *original], _SOURCE_BUDGET)
+        # Managed verifiers can read several contiguous units in one request.
+        # Keep the same room for carried citations and the anchor as before.
+        for page in pages_for(behavior.ordered()):
+            dossier = bounded_sources([*page.refs, *carry, *original], dossier_budget)
             if not page.record(dossier, covered, offsets):
                 continue
             behavior.pages += 1
@@ -1178,8 +1190,8 @@ async def _follow_up(
                 "decisive lines as citations even if a later page is needed. Previously cited "
                 "lines or verbatim portions accompany later pages. Only supplied text is evidence. "
             )
-        for page in unit_pages(new_units) if new_units else [UnitPage([])]:
-            dossier = bounded_sources([*page.refs, *carry, *supplement], _SOURCE_BUDGET)
+        for page in pages_for(new_units) if new_units else [UnitPage([])]:
+            dossier = bounded_sources([*page.refs, *carry, *supplement], dossier_budget)
             if not page.record(dossier, covered, offsets, supplement):
                 continue
             row = await _grade(
@@ -1470,7 +1482,7 @@ async def verify_saved_finding(
                 disposition="pending",
                 reason=f"Which line of the current implementation in {finding.path} connects the cited proof to this finding?",
             )
-    except (FindingVerificationUnavailable, ReviewSnapshotChanged):
+    except (FindingTurnYield, FindingVerificationUnavailable, ReviewSnapshotChanged):
         raise
     except TimeoutError:
         raise FindingVerificationUnavailable(

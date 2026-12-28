@@ -208,9 +208,27 @@ class _WorkerSession:
                 self.owners.remove(worker)
 
 
+def record_acquisition(run: dict, step: dict, acquired_at: float) -> None:
+    """Charge route selection, failed probes and requeues once to the acquired step."""
+    step["session_acquired_at"] = acquired_at
+    elapsed = round((acquired_at - run["created_at"]) * 1000)
+    accounted = sum(
+        prior.get("session_wait_ms", 0) + prior.get("inference_ms", 0)
+        for prior in run["steps"]
+        if prior is not step and prior.get("result") != "skipped"
+    )
+    credential = step.get("credential_wait_ms", 0)
+    current = step.get("turn_wait_ms", 0)
+    step["turn_wait_ms"] = max(
+        current, elapsed - accounted - step.get("inference_ms", 0) - credential
+    )
+    step["session_wait_ms"] = step["turn_wait_ms"] + credential
+
+
 class AIRuntime:
     def __init__(self, store: AIStore, *, codex_parallel_requests: int = 1) -> None:
         self.store = store
+        self.owner_id = new_id()
         self.codex_parallel_requests = codex_parallel_requests
         self.account_router = AccountRouter(store, codex_parallel_requests)
         self.broker = CredentialBroker(store)
@@ -524,6 +542,7 @@ class FlowProvider:
         return FlowProvider(self.runtime, self.config, scenario, self.snapshot, self.shared)
 
     def _publish_run(self, run: dict) -> None:
+        run["updated_at"] = time.time()
         trace = self.shared.get("audit_trace")
         if trace is not None:
             trace.observe(run)
@@ -901,7 +920,7 @@ class FlowProvider:
                             elif archived:
                                 run["budget_lane"] = "history"
                             mark_inference_started()
-                        step["session_acquired_at"] = time.time()
+                        record_acquisition(run, step, time.time())
                         step["phase"] = "requesting"
                         if route.adaptive:
                             self._record_model_attempt(
@@ -967,6 +986,16 @@ class FlowProvider:
             raise LLMError("ai_scenario_unassigned", scenario=self.scenario)
         run = {
             "id": new_id(),
+            "owner_id": self.runtime.owner_id,
+            **{
+                k: self.shared[k]
+                for k in (
+                    "verification_manifest_id",
+                    "verification_candidate_key",
+                    "verification_attempt",
+                )
+                if self.shared.get(k)
+            },
             "created_at": time.time(),
             "job_id": self.shared["job_id"],
             "scenario": self.scenario,

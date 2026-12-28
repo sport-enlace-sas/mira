@@ -552,12 +552,33 @@ class FindingVerificationQueue:
             )
         )
 
+    def _other_waiting(self, cur, manifest_id, now):
+        cur.execute(
+            self.sql(
+                "SELECT 1 FROM ai_finding_groups g JOIN ai_finding_groups own ON own.manifest_id=? "
+                "WHERE (g.repository<>own.repository OR g.pr_number<>own.pr_number) "
+                "AND g.finished_count<g.candidate_count AND "
+                + _NOT_CANCELLED
+                + " AND "
+                + _current_group()
+                + " AND EXISTS (SELECT 1 FROM ai_finding_candidates c WHERE c.manifest_id=g.manifest_id AND "
+                + _FINDING_DUE
+                + ") LIMIT 1"
+            ),
+            (manifest_id, now, now),
+        )
+        return cur.fetchone() is not None
+
+    def other_finding_waiting(self, manifest_id):
+        with self.transaction() as cur:
+            return self._other_waiting(cur, manifest_id, time.time())
+
     def _claim_finding_turn(self, cur: Any, now: float, *, lane: str) -> tuple | None:
         current = _current_group()
         scope_filter = {
             "any": "",
             "current": " AND " + current,
-            "new_current": " AND " + current,
+            "new_current": " AND g.last_claimed_at=0 AND " + current,
             "history": " AND NOT (" + current + ")",
         }[lane]
         if lane in {"any", "history"}:
@@ -571,6 +592,7 @@ class FindingVerificationQueue:
             if lane == "new_current"
             else ""
         )
+        first_rank = "CASE WHEN g.last_claimed_at=0 THEN 0 ELSE 1 END," if lane == "current" else ""
         active_lease = (now,) if first_candidate else ()
         # A backlog of snapshots belongs to one PR. Old installations can have
         # groups without a turn row until their first claim after the upgrade.
@@ -585,7 +607,9 @@ class FindingVerificationQueue:
                 + first_candidate
                 + " AND EXISTS (SELECT 1 FROM ai_finding_candidates c WHERE c.manifest_id=g.manifest_id AND "
                 + _FINDING_DUE
-                + ") ORDER BY COALESCE(t.last_turn,0),g.created_at,g.manifest_id LIMIT 1"
+                + ") ORDER BY "
+                + first_rank
+                + "COALESCE(t.last_turn,0),g.created_at,g.manifest_id LIMIT 1"
             ),
             (*active_lease, now, now),
         )
@@ -628,7 +652,7 @@ class FindingVerificationQueue:
         # Recheck both the revision and the active lease before assigning it.
         cur.execute(
             self.sql(
-                "SELECT c.manifest_id,g.job_id,g.context_data,c.candidate_key,c.candidate_data,c.attempt,c.status "
+                "SELECT c.manifest_id,g.job_id,g.context_data,c.candidate_key,c.candidate_data,c.attempt,c.status,c.available_at,c.lease_until "
                 "FROM ai_finding_candidates c JOIN ai_finding_groups g ON g.manifest_id=c.manifest_id "
                 "WHERE g.repository=? AND g.pr_number=? AND g.finished_count<g.candidate_count AND "
                 + _FINDING_DUE
@@ -639,7 +663,7 @@ class FindingVerificationQueue:
                 + " ORDER BY CASE WHEN g.head_sha=? AND (g.base_sha=? OR ?='') THEN ? ELSE 0 END,"
                 "COALESCE(NULLIF(g.last_claimed_at,0),g.created_at),g.created_at,g.manifest_id,"
                 + priority
-                + "c.available_at,c.position "
+                + "CASE WHEN c.attempt>0 THEN 0 ELSE 1 END,c.available_at,c.position "
                 "LIMIT 1" + self._finding_lock(" OF c SKIP LOCKED")
             ),
             (repository, number, now, now, *active_lease, head, base, base, current_rank),
@@ -680,6 +704,7 @@ class FindingVerificationQueue:
                 and review_limits.verify_fast()
                 and lane in {"current", "new_current"}
                 and claim["attempt"] == 1
+                and not self._other_waiting(cur, claim["manifest_id"], now)
             ):
                 from mira.core.finding_batch import pairing_key
 
@@ -689,21 +714,21 @@ class FindingVerificationQueue:
                     # Only unstarted work can share this turn. Retry independently.
                     cur.execute(
                         self.sql(
-                            "SELECT candidate_key,candidate_data FROM ai_finding_candidates "
+                            "SELECT candidate_key,candidate_data,available_at FROM ai_finding_candidates "
                             "WHERE manifest_id=? AND status='queued' AND attempt=0 AND available_at<=? "
                             "ORDER BY position LIMIT 32" + self._finding_lock(" SKIP LOCKED")
                         ),
                         (claim["manifest_id"], now),
                     )
-                    for key, candidate in cur.fetchall():
+                    for key, candidate, available in cur.fetchall():
                         if pairing_key(json.loads(candidate)) == group:
-                            peer = (*row[:3], key, candidate, 0, "queued")
+                            peer = (*row[:3], key, candidate, 0, "queued", available, 0)
                             claim["companion"] = self._lease_candidate(cur, peer, now, duration)
                             break
             return claim
 
     def _lease_candidate(self, cur: Any, row: tuple, now: float, duration: float) -> dict:
-        manifest_id, job_id, context, key, candidate, attempt, status = row
+        manifest_id, job_id, context, key, candidate, attempt, status, available, lease_until = row
         if status == "running":
             cur.execute(
                 self.sql(
@@ -715,11 +740,11 @@ class FindingVerificationQueue:
         token = uuid4().hex
         attempt += 1
         interruptions = 0
-        if review_limits.latest_only() and attempt > 1:
+        if attempt > 1:
             cur.execute(
                 self.sql(
                     "SELECT COUNT(*) FROM ai_finding_attempts WHERE manifest_id=? "
-                    "AND candidate_key=? AND outcome='superseded'"
+                    "AND candidate_key=? AND outcome IN ('superseded','yielded','lease_expired')"
                 ),
                 (manifest_id, key),
             )
@@ -752,6 +777,9 @@ class FindingVerificationQueue:
             "candidate": json.loads(candidate),
             "attempt": attempt,
             "interruptions": interruptions,
+            "queue_wait_ms": max(
+                0, round(1000 * (now - (lease_until if status == "running" else available)))
+            ),
             "claim_token": token,
         }
 
@@ -805,6 +833,11 @@ class FindingVerificationQueue:
             metrics=metrics,
         )
 
+    def yield_finding_verification(self, manifest_id, candidate_key, claim_token, *, metrics):
+        return self._settle_finding(
+            manifest_id, candidate_key, claim_token, "queued", metrics=metrics, yielded=True
+        )
+
     def release_superseded_finding(
         self, manifest_id: str, candidate_key: str, claim_token: str, *, metrics: dict
     ) -> bool:
@@ -825,6 +858,7 @@ class FindingVerificationQueue:
         delay: float = 0,
         metrics: dict | None = None,
         superseded: bool = False,
+        yielded: bool = False,
     ) -> bool:
         done = verdict is not None
         # Releasing ownership is safe on an archived pair. The token still
@@ -860,7 +894,13 @@ class FindingVerificationQueue:
                     "WHERE manifest_id=? AND candidate_key=? AND outcome='running'"
                 ),
                 (
-                    "superseded" if superseded else status if done else "retry",
+                    "superseded"
+                    if superseded
+                    else "yielded"
+                    if yielded
+                    else status
+                    if done
+                    else "retry",
                     now,
                     error,
                     trace_id,

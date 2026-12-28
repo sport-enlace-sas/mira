@@ -13,6 +13,7 @@ from functools import partial
 
 from mira.config import load_config
 from mira.core import review_limits
+from mira.core.citation_recovery import FindingTurnYield
 from mira.core.passes import _verdict_text
 from mira.core.pinned_finding_tree import redact_evidence
 from mira.exceptions import ReviewSnapshotChanged
@@ -264,6 +265,7 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
             **({"grouped_verification": grouped} if grouped else {}),
             **(meter.summary() if meter else {}),
             "run_ids": list(meter.runs) if meter else [],
+            **({"queue_wait_ms": claim["queue_wait_ms"]} if "queue_wait_ms" in claim else {}),
             "duration_ms": round((time.monotonic() - start) * 1000),
         }
 
@@ -300,6 +302,9 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
             verdict = hold_conflict(claim.get("candidate") or {}, task.result())
             if verdict.get("disposition") not in {"confirmed", "rejected", "inconclusive"}:
                 raise ValueError("Unknown finding disposition")
+        except FindingTurnYield:
+            await asyncio.to_thread(store.yield_finding_verification, *keys, metrics=metrics())
+            return
         except Exception as exc:
             if latest and isinstance(exc, ReviewSnapshotChanged):
                 await release()
