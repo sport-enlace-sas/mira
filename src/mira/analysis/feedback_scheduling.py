@@ -7,6 +7,7 @@ import json
 import re
 
 from mira.core.evidence_sources import CODE_EXTENSIONS
+from mira.core.reply_intent import explicit_rejection
 
 _DISMISSAL = re.compile(
     r"\b(?:false[ -]positive|falso positivo|by design|por dise[ñn]o|intentional|intencional|"
@@ -26,7 +27,11 @@ def feedback_hints(text: str, original: str, reply: str = "") -> dict:
     """Favor claims citing code. Only digests and a flag enter the queue."""
     text = " ".join(text[:2500].casefold().split())
     citations = sorted(set(_CITATION.findall(text)))
-    dismissal = bool(citations and _DISMISSAL.search(text) and not _NEGATION.search(text))
+    dismissal = bool(
+        citations
+        and (_DISMISSAL.search(text) or explicit_rejection(text))
+        and not _NEGATION.search(text)
+    )
     # Different wording may cite the same guard. Generic acknowledgements are
     # too weak to link distinct findings, even when their text is identical.
     identity = citations if dismissal else (text if len(text) >= 24 else "")

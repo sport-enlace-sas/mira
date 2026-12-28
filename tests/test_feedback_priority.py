@@ -235,3 +235,13 @@ def test_issue_commands_group_evidence_across_references_and_exclude_negated_cla
     first = db.claim_next_thread_feedback()
     assert first.reply_comment_id == -63
     assert db.claim_next_thread_feedback(sibling=first).reply_comment_id == -64
+
+
+def test_prioritize_cited_scope_dismissals_in_both_languages():
+    from mira.analysis.feedback_scheduling import feedback_hints
+
+    for body in ("Rechazado, fuera del alcance.", "**Rejected** — out of scope."):
+        assert feedback_hints(body + " See guard.py:3", "a")["evidenced_dismissal"]
+        assert not feedback_hints(body, "a")["evidenced_dismissal"]
+    for body in ("Rechazado por el banco.", "Rejected requests.", "Rejected. Is this fixed?"):
+        assert not feedback_hints(body + " See guard.py:3", "a")["evidenced_dismissal"]

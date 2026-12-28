@@ -10,7 +10,7 @@ import re
 from collections import defaultdict
 from dataclasses import asdict, replace
 
-from mira.core.behavior_evidence import TEST_PATH, BehaviorEvidence, unchanged_heads
+from mira.core.behavior_evidence import COVERAGE_GAP, TEST_PATH, BehaviorEvidence, unchanged_heads
 from mira.core.citation_recovery import CitationRecovery, relocate_quote
 from mira.core.evidence_sources import (
     _NON_CODE,
@@ -41,7 +41,7 @@ from mira.models import PRInfo, ReviewComment
 
 _SOURCE_BUDGET = 18_000
 _OPERATION_TIMEOUT = 18 * 60
-_EVIDENCE_POLICY = "behavior-units-v3"
+_EVIDENCE_POLICY = "behavior-units-v4"
 _MAX_LOOKUP_QUESTIONS = 4
 _TEST_QUESTION = re.compile(r"\b(?:tests?|pruebas?|specs?|casos?)\b", re.I)
 _HISTORICAL_CLAIM = re.compile(
@@ -445,16 +445,31 @@ def _historical_anchor(pr, token, scope, own_tree, finding, request):
         path = next((current for current, previous in paths.items() if previous == path), path)
     previous = paths.get(path) or path
     claim = _FILE_HINT.sub(" ", _URL.sub(" ", f"{finding.title} {finding.body} {request}"))
-    if previous == path and not (
-        path in paths and path not in own_tree.blobs or _HISTORICAL_CLAIM.search(claim)
-    ):
-        return path, []
-    if not valid_pin(pr.owner, pr.repo, pr.base_sha):
+    # A new assertion request can describe a real gap in an unchanged branch.
+    # Compare the implementation to the actual fork point, not today's base tip.
+    merge_base = scope.get("merge_base_sha") or ""
+    comparison = bool(
+        path == previous
+        and path in paths
+        and path in own_tree.blobs
+        and not TEST_PATH.search(path)
+        and COVERAGE_GAP.search(f"{finding.title} {finding.body}")
+        and valid_pin(pr.owner, pr.repo, merge_base)
+    )
+    historical = (
+        previous != path
+        or (path in paths and path not in own_tree.blobs)
+        or bool(_HISTORICAL_CLAIM.search(claim))
+    )
+    if not historical and not comparison:
+        return path, [], False
+    pin = merge_base if comparison else pr.base_sha
+    if not valid_pin(pr.owner, pr.repo, pin):
         raise FindingVerificationUnavailable("The original comparison commit is unavailable.")
     base = PinnedFindingTree(
         pr.owner,
         pr.repo,
-        pr.base_sha,
+        pin,
         token,
         exclude_patterns=scope.get("exclude_patterns") or [],
         exclusions=scope.get("coverage_exclusions") or [],
@@ -462,17 +477,19 @@ def _historical_anchor(pr, token, scope, own_tree, finding, request):
     )
     previous_source = base.read(previous)
     if not previous_source:
-        return path, []
-    historical = snippet(
+        return path, [], False
+    lines = git_source_lines(previous_source)
+    number = min(finding.line, len(lines)) if comparison else finding.line
+    ref = snippet(
         pr,
-        pr.base_sha,
+        pin,
         previous,
-        git_source_lines(previous_source),
-        finding.line,
+        lines,
+        number,
         before=12,
         after=12,
     )
-    return path, [replace(historical, kind="historical")] if historical else []
+    return path, [replace(ref, kind="historical")] if ref else [], comparison and not historical
 
 
 def _ui_ids(line: str) -> list[str]:
@@ -847,6 +864,14 @@ async def _grade(
         from mira.core.thread_history import history_prompt
 
         directions += history_prompt(discussions)
+    if history and COVERAGE_GAP.search(f"{finding.title} {finding.body}"):
+        directions += (
+            "\nCompare the specific execution path at BASE and HEAD. A test that could be added "
+            "for a pre-existing condition is outside this change if the patch neither changes "
+            "that behavior nor makes it newly reachable. Reject such a request even when the "
+            "extra assertion would be useful. For a new gap explain how the patch exposes it. "
+            "Line numbers can shift. An absent line in a short excerpt proves nothing. "
+        )
     if history:
         directions += (
             "\nHistorical BASE comparison only. The following earlier implementation is not "
@@ -1298,7 +1323,7 @@ async def verify_saved_finding(
         async with asyncio.timeout(_OPERATION_TIMEOUT):
             trees = await asyncio.to_thread(_pinned_trees, pr, token, scope)
         async with asyncio.timeout(_OPERATION_TIMEOUT):
-            path, history = await asyncio.to_thread(
+            path, history, comparison_only = await asyncio.to_thread(
                 _historical_anchor, pr, token, scope, trees[0][1], finding, request
             )
         finding = replace(finding, path=path)
@@ -1509,7 +1534,9 @@ async def verify_saved_finding(
         if (
             behavior
             and behavior.summary(own, receipts)["complete"]
-            and not history
+            # Comparison-only context uses the very same implementation path.
+            # A fresh decision and equality of all current files are still required.
+            and (not history or comparison_only)
             and len(trees) == 1
             and row["disposition"] != "discarded"
             and not scope.get("missing_consumer_evidence")

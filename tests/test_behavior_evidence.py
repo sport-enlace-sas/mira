@@ -378,3 +378,38 @@ it('unrelated', () => { expect(other).toBe(true); });
         "beforeEach",
     } <= names
     assert "unrelated" not in names
+
+
+async def test_coverage_verdict_compares_the_existing_guard_at_the_merge_base(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    anchor = "scripts/worker/link"
+    test = "scripts/controller_test.py"
+    before = save_objects(
+        tmp_path,
+        OWN,
+        {anchor: '#!/bin/sh\n[ "$(old_read a)" != "$(old_read b)" ] || exit 1\nstart\n'},
+    )
+    head = save_objects(
+        tmp_path,
+        OWN,
+        {
+            anchor: '#!/bin/sh\na=$(read a) || exit 1\nb=$(read b) || exit 1\n[ "$a" != "$b" ] || exit 1\nstart\n',
+            test: "def test_lookup():\n    assert run_link(failure=True) == 1\n",
+        },
+    )
+    model = AsyncMock()
+    model.complete_with_tools.return_value = grade((anchor, 4, '[ "$a" != "$b" ] || exit 1'))
+    result = await verify(
+        head,
+        gap(anchor, 4, "Missing tests for equal identifiers. See scripts/controller_test.py:2."),
+        model,
+        {"changed_paths": {anchor: None, test: None}, "merge_base_sha": before},
+    )
+    prompt = "\n".join(prompts(model))
+    assert f"@{before} {anchor}" in prompt and "old_read a" in prompt
+    assert "outside this change" in prompt and "run_link(failure=True)" in prompt
+    assert result["disposition"] == "rejected"
+    assert result["historical_sources"][0]["sha"] == before
+    assert all(s["sha"] == head for s in result["sources"])

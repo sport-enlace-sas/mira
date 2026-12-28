@@ -294,3 +294,33 @@ async def test_current_receipt_links_the_closed_thread_without_clearing_human_re
             manifest, detail, threads={"0": {**receipt, **changed}}
         )
         assert not stale["finding_verification"]["verdicts"][0]["thread_delivery"].get("linked")
+
+
+async def test_rejected_scope_requires_an_explicit_uncontested_dismissal(monkeypatch):
+    for body in (
+        "Rechazado, fuera del alcance de este correctivo. See guard.py:3",
+        "**Rechazada** — fuera del alcance de este cambio.",
+        "Rejected. This guard already existed in the base commit.",
+    ):
+        (thread,) = await discussion(monkeypatch, reply={"body": body})
+        history = compare(thread)["thread_history"]
+        assert history[0]["closure"] == "dismissed"
+        assert history[0]["dismissal_candidate"]
+        for heads, expected in ((set(), False), ({PREVIOUS}, True)):
+            result = assess_history(
+                history,
+                {"disposition": "confirmed", "comparison": {"1": "repeat"}},
+                unchanged_heads=heads,
+            )
+            assert result["thread_history"]["reuse"] is expected
+            assert result["disposition"] == "confirmed"
+
+    for body in (
+        "Rechazado por el banco. See guard.py:3",
+        "Rejected requests never reach this point.",
+        "Rechazado, pero hay una regresión.",
+        "Rejected. Has this been fixed?",
+        "Rechazado?",
+    ):
+        (thread,) = await discussion(monkeypatch, reply={"body": body})
+        assert not compare(thread)["thread_history"][0]["dismissal_candidate"]

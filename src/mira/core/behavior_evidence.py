@@ -15,7 +15,7 @@ from mira.core.symbol_consumers import pinned_git
 TEST_PATH = re.compile(
     r"(?:^|/)(?:tests?|__tests__|specs?|e2e|fixtures?)/|(?:^|/)test_|[._-](?:test|spec|e2e)\.", re.I
 )
-_GAP = re.compile(
+COVERAGE_GAP = re.compile(
     r"\b(?:test coverage|coverage gap|untested|not (?:covered|tested)|(?:missing|no|add|lack(?:s|ing)?) "
     r"(?:\w+ ){0,3}(?:tests?|specs?|coverage)|(?:tests?|specs?) (?:do not|don't|never|only|miss|fail to)|"
     r"faltan? (?:pruebas|tests)|sin cobertura)\b",
@@ -196,7 +196,7 @@ class BehaviorEvidence:
         context = cls(
             finding.path,
             _direct_terms(unit, anchor, finding),
-            bool(_GAP.search(claim)),
+            bool(COVERAGE_GAP.search(claim)),
             bool(_MISSING.search(claim)),
             explicit,
             set(changed),
