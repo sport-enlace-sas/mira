@@ -88,6 +88,7 @@ def _js_grammar(suffix):
           (function_declaration) (generator_function_declaration) (method_definition)
           (variable_declarator value: (call_expression))
           (variable_declarator value: [(arrow_function) (function_expression) (generator_function)])
+          (call_expression function: (identifier) arguments: (arguments . [(arrow_function) (function_expression)]))
           (call_expression arguments: (arguments . [(string) (template_string)]
               [(arrow_function) (function_expression)])) ] @unit
     """,
@@ -126,14 +127,25 @@ def _js_spans(source, suffix):
             # For test.each(cases)('title', fn), the inner call identifies the framework.
             if function.type == "call_expression":
                 function = function.child_by_field_name("function")
-            if not _TEST_CALL.fullmatch(function.text.decode()):
-                continue
             arguments = node.child_by_field_name("arguments")
-            title = next(
-                n for n in arguments.named_children if n.type in {"string", "template_string"}
-            )
-            label = title.text.decode()[1:-1]
-            kind = "test"
+            fn = function.text.decode()
+            if fn in {"beforeEach", "beforeAll", "afterEach", "afterAll"}:
+                label, kind = fn, "hook"
+            elif _TEST_CALL.fullmatch(fn):
+                title = next(
+                    (
+                        n
+                        for n in arguments.named_children
+                        if n.type in {"string", "template_string"}
+                    ),
+                    None,
+                )
+                if not title:
+                    continue
+                label = title.text.decode()[1:-1]
+                kind = "test"
+            else:
+                continue
         elif name:
             label = name.text.decode()
             kind = "function"

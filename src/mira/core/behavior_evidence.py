@@ -129,6 +129,35 @@ def _direct_terms(unit, anchor, finding):
     return list(dict.fromkeys(names))[:8]
 
 
+def _test_support(spans, lines, hits):
+    """Reach tests through file-local helpers, then include their setup dependencies."""
+    helpers = {s.name for s in spans if s.kind == "function"}
+    if not helpers and not any(s.kind == "hook" for s in spans):
+        return set()
+    # Helpers like setup() are intentionally scoped to this file. Never search
+    # the repository for these names, or use shared fixtures to infer callers.
+    links = {}
+    for span in spans:
+        code = _NON_CODE.sub(" ", "\n".join(lines[span.start - 1 : span.end]))
+        links[span] = set(re.findall(r"(?<![\w$])([a-zA-Z_$][\w$]*)\b", code)) & (hits | helpers)
+    targets = set(hits)
+    while True:
+        callers = {s.name for s, uses in links.items() if s.kind == "function" and uses & targets}
+        if callers <= targets:
+            break
+        targets.update(callers)
+    chosen = {s for s, uses in links.items() if uses & targets}
+    if not chosen:
+        return set()
+    chosen.update(s for s in spans if s.kind == "hook")
+    while True:
+        used = set().union(*(links[s] for s in chosen))
+        more = {s for s in spans if s.kind == "function" and s.name in used}
+        if more <= chosen:
+            return chosen
+        chosen.update(more)
+
+
 @dataclass
 class BehaviorEvidence:
     anchor: str
@@ -223,20 +252,28 @@ class BehaviorEvidence:
         # but never supply its implementation or a grading instruction.
         local = {s.name for s in spans if named and s.name in self.hints}
         hits.update(local)
+        support = set()
+        if test:
+            support = _test_support(spans, lines, hits)
         for span in spans:
-            if span.kind != "test" and test and span.name not in hits:
-                continue
             body = "\n".join(lines[span.start - 1 : span.end])
             calls = set(_calls(body))
             # Contract fields, JSX components and schema references are often
             # passed as values rather than invoked directly.
-            used = bool(test or span.kind == "schema" or ".output(" in body) and any(
+            used = bool(
+                test
+                or span.kind == "schema"
+                or ".output(" in body
+                or "<" in body
+                and path.endswith(("tsx", "jsx"))
+            ) and any(
                 re.search(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])", _NON_CODE.sub(" ", body))
                 for name in hits
                 if any(c.isupper() for c in name)
             )
             if not (
-                used
+                span in support
+                or used
                 or hits & calls
                 or span.name in hits
                 or (named and not local and path != self.anchor and span.kind == "test")

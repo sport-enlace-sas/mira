@@ -349,3 +349,32 @@ def test_specific_gap_keeps_the_subject_without_traversing_unrelated_formatters(
         tmp_path, monkeypatch, path, 1, "The `getPeriodTotals` test misses fees.", sources
     )
     assert {u.path for u in ctx.ordered()} == {path, "app/money.ts"}
+
+
+def test_local_setup_and_jsx_harness_are_followed_in_both_directions(tmp_path, monkeypatch):
+    path = "app/Dialog.tsx"
+    sources = {
+        path: "export function ChangeDialog() { return <div />; }",
+        "app/detail.tsx": "export function DetailPage() { return <ChangeDialog />; }",
+        "test/dialog.spec.tsx": """
+function player() { return 1; }
+function renderDialog() { return render(<ChangeDialog value={player()} />); }
+function setup() { renderDialog(); }
+beforeEach(() => resetPlayer());
+it('accepted', () => { setup(); expect(saved).toBe(true); });
+it('dismissed', () => { renderDialog(); expect(saved).toBe(false); });
+it('unrelated', () => { expect(other).toBe(true); });
+""",
+    }
+    ctx = evidence_context(tmp_path, monkeypatch, path, 1, "Missing tests for the modal", sources)
+    names = {u.span.name for u in ctx.ordered()}
+    assert {
+        "player",
+        "setup",
+        "renderDialog",
+        "accepted",
+        "dismissed",
+        "DetailPage",
+        "beforeEach",
+    } <= names
+    assert "unrelated" not in names
