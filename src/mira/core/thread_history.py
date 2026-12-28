@@ -7,6 +7,7 @@ import json
 import re
 
 from mira.core.pinned_finding_tree import redact_evidence
+from mira.core.reply_intent import explicit_rejection, has_objection
 from mira.core.review_evidence import claim_title
 from mira.models import BotThreadRecord, PRInfo
 
@@ -63,7 +64,7 @@ def _closure(thread: BotThreadRecord) -> str:
     text = thread.reply.split("\nLater reply:")[0].strip().casefold()
     if not text:
         return "unexplained"
-    if re.match(r"^\**(?:dismissed|descartad[oa])\b", text):
+    if re.match(r"^\**(?:dismissed|descartad[oa])\b", text) or explicit_rejection(text):
         return "dismissed"
     for label, pattern in (
         (
@@ -133,12 +134,7 @@ def _dismissed(thread: BotThreadRecord) -> bool:
         and not thread.is_outdated
         and thread.root_comment_node_id
         and re.fullmatch(r"[0-9a-f]{64}", thread.discussion_digest)
-        and _DISMISSAL.match(reply)
-        and not re.search(
-            r"[?¿]|\b(?:but|however|regression|regressed|fixed|pero|sin embargo|regresión|corregid[oa])\b",
-            reply,
-            re.I,
-        )
+        and ((_DISMISSAL.match(reply) and not has_objection(reply)) or explicit_rejection(reply))
         and "\nLater reply:" not in reply
     )
 

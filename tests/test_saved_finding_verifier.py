@@ -1161,7 +1161,7 @@ async def test_evidence_policy_identifies_new_manifests_and_results_even_without
     from mira.core.saved_finding_verifier import build_finding_scope
 
     scope = build_finding_scope(MiraConfig(), pull(frozen), {}, ())
-    assert scope.get("evidence_policy") == "behavior-units-v3"
+    assert scope.get("evidence_policy") == "behavior-units-v4"
     legacy_scope = {"evidence_policy": "complete-units-v1"}
     row = await verify(frozen, candidate("missing.py"), AsyncMock(), scope=legacy_scope)
     assert row.get("evidence_policy") == scope["evidence_policy"]
