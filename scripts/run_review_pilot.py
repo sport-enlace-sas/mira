@@ -886,6 +886,10 @@ async def replay(args, cohort: dict, shared_database: str | None, work: Path) ->
         raise ValueError("Candidate source does not expose adaptive audit")
     runtime, shared_store = managed_runtime(args, shared_database)
     runtime.codex_parallel_requests = getattr(config.review, "codex_parallel_requests", 1)
+    # Older frozen baselines predate account routing. Newer versions also
+    # enforce an account-wide ceiling across all credential aliases.
+    if hasattr(runtime, "account_router"):
+        runtime.account_router.codex_slots = runtime.codex_parallel_requests
     snapshot = runtime.snapshot()
     required = {"review", "indexing", "security", "walkthrough"}
     if not required.issubset(snapshot):

@@ -6,10 +6,13 @@ import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from mira.ai.audit import ReviewTrace
 
 
-async def test_review_trace_counts_skips_separately_from_actual_model_usage():
+@pytest.mark.parametrize("slot", [2, 3, 4])
+async def test_review_trace_counts_skips_separately_from_actual_model_usage(slot):
     trace = ReviewTrace(SimpleNamespace(submit=MagicMock()), 42, 1, 1)
     now = time.time()
     quota = {
@@ -28,7 +31,7 @@ async def test_review_trace_counts_skips_separately_from_actual_model_usage():
         "session_wait_ms": 200,
         "inference_ms": 3000,
         "session_mode": "shared",
-        "session_slot": 2,
+        "session_slot": slot,
     }
     session_timeout = {
         **timeout,
@@ -55,7 +58,7 @@ async def test_review_trace_counts_skips_separately_from_actual_model_usage():
     assert [model["model"] for model in stage["models"]] == ["test-fallback"]
     assert stage["models"][0]["session_wait_ms"] == 1200
     assert stage["models"][0]["inference_ms"] == 3000
-    assert stage["models"][0]["session_slots"] == [2]
+    assert stage["models"][0]["session_slots"] == [slot]
     assert [(issue["cause"], issue["count"]) for issue in stage["issues"]] == [
         ("quota", 2),
         ("session_timeout", 1),

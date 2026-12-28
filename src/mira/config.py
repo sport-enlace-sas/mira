@@ -6,7 +6,7 @@ import ipaddress
 import logging
 import os
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from urllib.parse import urlparse
 
 import yaml
@@ -15,6 +15,10 @@ from pydantic import BaseModel, Field, field_validator
 from mira.exceptions import ConfigError
 
 logger = logging.getLogger(__name__)
+
+CodexConcurrency = Literal[1, 2, 4]
+CODEX_CAPACITIES = get_args(CodexConcurrency)
+CODEX_SLOT_NUMBERS = range(1, max(CODEX_CAPACITIES) + 1)
 
 # `.mira.yaml` is the canonical per-repo override filename. `.mira.yaml`
 # is accepted for backward compat with repos that committed it before the
@@ -376,7 +380,7 @@ class ReviewConfig(BaseModel):
     skip_draft_prs: bool = False
     synchronize_debounce_seconds: int = Field(default=0, ge=0, le=600)
     queue_workers: Literal[1, 2, 4] = 1
-    codex_parallel_requests: Literal[1, 2] = 1
+    codex_parallel_requests: CodexConcurrency = 1
 
     # When enabled, every new PR SHA is reviewed against the complete current
     # PR diff, even when earlier Mira threads exist.  The default incremental

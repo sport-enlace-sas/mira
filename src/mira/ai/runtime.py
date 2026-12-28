@@ -842,7 +842,7 @@ class FlowProvider:
                                     )
                                 options = (
                                     {"parallel_slot": slot}
-                                    if capacity == 2 and slot and not renewal
+                                    if capacity > 1 and slot and not renewal
                                     else {}
                                 )
                                 nonblocking = (

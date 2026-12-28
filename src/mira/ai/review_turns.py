@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from typing import NamedTuple
 
 from mira.ai.inference_slots import AccountBusy
+from mira.config import CODEX_CAPACITIES
 from mira.core.review_limits import current_first
 
 # 15 seconds for background per 85 foreground seconds under contention.
@@ -29,8 +30,8 @@ class _Grant(NamedTuple):
 
 class ReviewTurns:
     def __init__(self, clock: Callable[[], float] = time.monotonic, *, capacity: int = 1) -> None:
-        if capacity not in (1, 2):
-            raise ValueError("Expected one or two inference slots")
+        if capacity not in CODEX_CAPACITIES:
+            raise ValueError(f"Expected inference capacity in {CODEX_CAPACITIES}")
         self.capacity = capacity
         self.foreground: OrderedDict[str, deque[asyncio.Future]] = OrderedDict()
         self._verification: OrderedDict[str, deque[asyncio.Future]] = OrderedDict()
@@ -62,11 +63,12 @@ class ReviewTurns:
             return False
         if not self.foreground:
             return True
-        # With two slots, give the unrepresented lane the available slot.
-        # With one slot, alternate grants starting with the waiting verifier.
-        for active in self._active.values():
-            if not active.background:
-                return not active.verification
+        # Balance all occupied live slots. Alternate when the lanes are tied.
+        live = [entry for entry in self._active.values() if not entry.background]
+        verifying = sum(entry.verification for entry in live)
+        reviewing = len(live) - verifying
+        if reviewing != verifying:
+            return reviewing > verifying
         return not self._last_verification
 
     def _grant(self) -> None:
