@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from mira.ai.store import AIStore, CredentialNotFound, Vault
-from mira.config import LLMConfig
+from mira.config import CODEX_SLOT_NUMBERS, LLMConfig
 from mira.exceptions import LLMError, NonRetriableLLMError
 from mira.llm.claude_cli import ClaudeCLIProvider
 from mira.llm.codex_cli import _SAFE_ENV_KEYS, CodexCLIProvider
@@ -303,7 +303,7 @@ class CredentialBroker:
         credential_id = credential_id or connection["active_credential"]
         if not credential_id:
             raise NonRetriableLLMError("ai_auth_required")
-        if parallel_slot in (1, 2) and connection["provider"] == "codex-cli":
+        if parallel_slot in CODEX_SLOT_NUMBERS and connection["provider"] == "codex-cli":
             # The numbered lease bounds the pool across processes. The shared
             # lease excludes catalog writes, rotation and native token refresh.
             async with (

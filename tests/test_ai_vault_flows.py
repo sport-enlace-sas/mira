@@ -208,11 +208,12 @@ def codex_session(store, lifetime=7200):
     return cid, credential
 
 
-async def test_four_workers_share_two_readonly_codex_slots_and_recover_cancellation(
-    store, monkeypatch
+@pytest.mark.parametrize("slots,workers", [(2, 4), (4, 5)])
+async def test_workers_share_readonly_codex_slots_and_recover_cancellation(
+    store, monkeypatch, slots, workers
 ):
     cid, credential = codex_session(store)
-    runtime = AIRuntime(store, codex_parallel_requests=2)
+    runtime = AIRuntime(store, codex_parallel_requests=slots)
     before = Vault(store).read(credential)
     started = asyncio.Queue()
     release = asyncio.Event()
@@ -239,43 +240,44 @@ async def test_four_workers_share_two_readonly_codex_slots_and_recover_cancellat
         provider.shared.update(worker=worker, job_id=str(100 + worker))
         return await provider.complete([])
 
-    tasks = [asyncio.create_task(review(i)) for i in range(1, 5)]
+    tasks = [asyncio.create_task(review(i)) for i in range(1, workers + 1)]
     try:
-        for _ in range(2):
+        for _ in range(slots):
             await asyncio.wait_for(started.get(), 3)
-        assert len(active) == 2 and not runtime.worker_connection_free(cid)
+        assert len(active) == slots and not runtime.worker_connection_free(cid)
         with pytest.raises(ConflictError):
             async with store.session_lock(credential, wait=False):
-                pytest.fail("An exclusive writer must wait for both readers")
+                pytest.fail("An exclusive writer must wait for all readers")
         tasks[0].cancel()
         with pytest.raises(asyncio.CancelledError):
             await tasks[0]
         await asyncio.wait_for(started.get(), 3)
-        assert len(active) == 2
+        assert len(active) == slots
     finally:
         release.set()
         results = await asyncio.gather(*tasks, return_exceptions=True)
-    assert results[1:] == ['{"ok":true}'] * 3
-    assert peak == 2 and not active
+    assert results[1:] == ['{"ok":true}'] * (workers - 1)
+    assert peak == slots and not active
     assert runtime.worker_connection_free(cid) and runtime._review_turns[credential].owner is None
     assert Vault(store).read(credential) == before
     runs = store.runs()
-    assert {r["worker"] for r in runs} == {1, 2, 3, 4}
-    assert {r["steps"][0]["session_slot"] for r in runs} == {1, 2}
+    assert {r["worker"] for r in runs} == set(range(1, workers + 1))
+    assert {r["steps"][0]["session_slot"] for r in runs} == set(range(1, slots + 1))
     assert all(r["steps"][0]["session_mode"] == "shared" for r in runs)
     assert "original" not in json.dumps(runs)
 
 
-async def test_v4_can_review_two_batches_on_one_codex_credential(store, monkeypatch):
+@pytest.mark.parametrize("slots", [2, 4])
+async def test_v4_can_review_parallel_batches_on_one_codex_credential(store, monkeypatch, slots):
     from mira.ai.runtime import batch_limit
 
     codex_session(store)  # Astra and Sol both reference this credential.
-    runtime = AIRuntime(store, codex_parallel_requests=2)
+    runtime = AIRuntime(store, codex_parallel_requests=slots)
     provider = runtime.provider(LLMConfig())
     provider.shared.update(worker=1, job_id="42", pr_key="org/repo#1")
     assert batch_limit(provider, 8) == 1
     provider.shared["review_strategy"] = "v4"
-    assert batch_limit(provider, 8) == 2
+    assert batch_limit(provider, 8) == slots
     assert batch_limit(provider, 1) == 1
     started = asyncio.Queue()
     finish = asyncio.Event()
@@ -286,7 +288,7 @@ async def test_v4_can_review_two_batches_on_one_codex_credential(store, monkeypa
         return '{"ok":true}'
 
     monkeypatch.setattr(ManagedCodex, "_run_codex_once", infer)
-    tasks = [asyncio.create_task(provider.complete([])) for _ in range(2)]
+    tasks = [asyncio.create_task(provider.complete([])) for _ in range(slots)]
     try:
         for _ in tasks:
             await asyncio.wait_for(started.get(), timeout=3)
@@ -294,14 +296,17 @@ async def test_v4_can_review_two_batches_on_one_codex_credential(store, monkeypa
         finish.set()
         await asyncio.gather(*tasks)
     steps = [run["steps"][0] for run in store.runs()]
-    assert {step["session_slot"] for step in steps} == {1, 2}
+    assert {step["session_slot"] for step in steps} == set(range(1, slots + 1))
     assert all(step["review_strategy"] == "v4" for step in steps)
 
 
+@pytest.mark.parametrize("slots", [2, 4])
 @pytest.mark.parametrize("lifetime", [60, 7200])
-async def test_parallel_codex_refreshes_only_under_exclusive_lock(store, monkeypatch, lifetime):
+async def test_parallel_codex_refreshes_only_under_exclusive_lock(
+    store, monkeypatch, lifetime, slots
+):
     _, credential = codex_session(store, lifetime=lifetime)
-    runtime = AIRuntime(store, codex_parallel_requests=2)
+    runtime = AIRuntime(store, codex_parallel_requests=slots)
     calls = []
 
     async def execute(self, prompt):
@@ -349,15 +354,18 @@ async def test_codex_slot_limit_spans_independent_runtimes(store):
     config = LLMConfig()
     connection = store.connection(cid)
     async with (
+        asyncio.timeout(3),
         broker.provider(connection, config, credential, parallel_slot=1),
         other.provider(connection, config, credential, parallel_slot=2),
+        broker.provider(connection, config, credential, parallel_slot=3),
+        other.provider(connection, config, credential, parallel_slot=4),
     ):
         with pytest.raises(TimeoutError):
             async with (
                 asyncio.timeout(0.15),
-                other.provider(connection, config, credential, parallel_slot=1),
+                other.provider(connection, config, credential, parallel_slot=4),
             ):
-                pytest.fail("A third process must not borrow an occupied slot")
+                pytest.fail("A fifth process must not borrow an occupied slot")
     async with asyncio.timeout(2), store.session_lock(credential):
         pass
 

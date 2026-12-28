@@ -120,7 +120,9 @@ route keeps its billing mode. Additional personal Claude logins do not add
 capacity to the shared service. [Anthropic credential guidance](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use)
 
 `review.codex_parallel_requests` is deployment-only and defaults to 1. Setting it
-to 2 gives the scheduler two numbered slots per eligible Codex account.
+to 2 or 4 gives the scheduler that many numbered slots per eligible Codex account.
+When reviews and verifications are both waiting, the next available slot goes to
+the less represented group. Either group can use all slots when running alone.
 Multiple logins identified as the same account share that capacity and quota.
 Each isolated CLI receives a private access snapshot without a
 usable refresh token. Shared readers cannot persist auth. The credential lock

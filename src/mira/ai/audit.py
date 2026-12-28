@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING, TypeVar
 from uuid import uuid4
 
+from mira.config import CODEX_SLOT_NUMBERS
 from mira.exceptions import LLMError
 
 if TYPE_CHECKING:
@@ -286,7 +287,10 @@ class ReviewTrace:
                     item["output_tokens"] += usage.get("completion_tokens", 0)
                     item["usage_reported"] |= bool(usage)
                     item["calls_with_usage"] += int(bool(usage))
-                    if step.get("session_mode") == "shared" and step.get("session_slot") in (1, 2):
+                    if (
+                        step.get("session_mode") == "shared"
+                        and step.get("session_slot") in CODEX_SLOT_NUMBERS
+                    ):
                         slots = item.setdefault("session_slots", [])
                         if step["session_slot"] not in slots:
                             slots.append(step["session_slot"])

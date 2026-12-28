@@ -112,3 +112,26 @@ async def test_archived_findings_and_cancelled_probes_cannot_take_a_live_turn(mo
         cancelled.cancel()
     assert order == ["live-verifier", "live-review", "archive"]
     assert turns.owner is None
+
+
+@pytest.mark.parametrize("first", [False, True])
+async def test_four_slots_fill_the_underrepresented_live_lane(first):
+    turns = ReviewTurns(capacity=4)
+    order = []
+
+    async def request(verification):
+        async with turns.acquire("next", background=False, verification=verification):
+            order.append(verification)
+
+    async with (
+        asyncio.timeout(3),
+        turns.acquire("oldest", background=False, verification=first),
+        turns.acquire("A", background=False, verification=not first),
+        turns.acquire("B", background=False, verification=not first),
+        asyncio.TaskGroup() as tasks,
+        turns.acquire("releasing", background=False),
+    ):
+        for verification in (not first, first):
+            tasks.create_task(request(verification))
+        await asyncio.sleep(0)
+    assert order == [first, not first]
