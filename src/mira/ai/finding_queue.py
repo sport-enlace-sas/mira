@@ -651,8 +651,11 @@ class FindingVerificationQueue:
         # Give a fresh investigation one immediate continuation. After that,
         # rotate by ready time within its severity so a long investigation
         # cannot prevent its peers from ever receiving a first page.
+        # The due predicate admits running candidates only after lease expiry.
+        # Recover interrupted work before same-severity siblings. A voluntary
+        # yield makes it queued again, so ordinary rotation resumes immediately.
         resume = (
-            "CASE WHEN c.attempt=1 THEN 0 ELSE 1 END,"
+            "CASE WHEN c.status='running' THEN -1 WHEN c.attempt=1 THEN 0 ELSE 1 END,"
             if review_limits.verify_fast() and lane == "current"
             else "CASE WHEN c.attempt>0 THEN 0 ELSE 1 END,"
         )

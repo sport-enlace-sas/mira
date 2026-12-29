@@ -932,3 +932,25 @@ def test_evidence_resume_is_one_shot_and_pinned_to_the_candidate_and_policy():
     cache.save("other", entry, now=5)
     assert cache.take("sha+policy", now=6) is None
     assert cache.take("other", now=16) is None
+
+
+def test_expired_continuation_recovers_before_unstarted_peer_then_rotates(stores, monkeypatch):
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
+    store, restarted, *_ = stores
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    completed_job(store, "active", job=85, number=23, head="b", candidates=("long", "other"))
+    store.attach_finding_delivery("active", comment_id=86)
+    first = store.claim_finding_verification(lane="current")
+    clock[0] += 2
+    assert store.yield_finding_verification("active", "long", first["claim_token"], metrics={})
+    interrupted = store.claim_finding_verification(lane="current", lease_seconds=10)
+    assert interrupted["candidate_key"] == "long"
+    clock[0] += 11
+    claim = restarted.claim_finding_verification(lane="current")
+    assert (claim["candidate_key"], claim["attempt"], claim["interruptions"]) == ("long", 3, 2)
+    assert not store.finish_finding_verification(
+        "active", "long", interrupted["claim_token"], {"status": "confirmed"}
+    )
+    assert restarted.yield_finding_verification("active", "long", claim["claim_token"], metrics={})
+    assert restarted.claim_finding_verification(lane="current")["candidate_key"] == "other"
