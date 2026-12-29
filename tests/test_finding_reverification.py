@@ -29,6 +29,13 @@ def grade(index, evidence, relation, reason, path=None, line=1, quote=""):
         "basis": "caller" if path != PATH else "local",
         "evidence": evidence,
         "relation": relation,
+        "reachability": {
+            "kind": "direct",
+            "origin": 1,
+            "effect": 1,
+            "same_claim": True,
+            "guards_checked": True,
+        },
         "reason": reason,
         "citations": [{"repository": "acme/jobs", "path": path, "line": line, "quote": quote}]
         if path
@@ -389,6 +396,7 @@ async def test_second_pass_keeps_connected_contract_and_mock_without_repeating_w
         35,
         "const sample = schema.nullable();",
     )
+    last["reachability"].update(kind="caller", origin=2)
     last["citations"].append(
         {"repository": "acme/jobs", "path": CALLER, "line": 12, "quote": "publish({id: job.id})"}
     )
