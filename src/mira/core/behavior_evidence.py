@@ -268,7 +268,7 @@ class BehaviorEvidence:
     pages: int = 0
     local_names: set[str] = field(default_factory=set)
     field_hints: set[str] = field(default_factory=set)
-    collaborators: set[str] = field(default_factory=set)
+    callback_hosts: set[str] = field(default_factory=set)
     fields: tuple[str, ...] = ()
     windows: dict = field(default_factory=dict)
     windows_seen: int = 0
@@ -320,10 +320,15 @@ class BehaviorEvidence:
                 )
         if unit and unit.span.kind == "function" and not TEST_PATH.search(finding.path):
             method = "\n".join(lines[unit.span.start - 1 : unit.span.end])
-            context.collaborators = set(
-                re.findall(r"\bthis\.\w+\.([a-zA-Z_$][\w$]*)\s*\(", _NON_CODE.sub(" ", method))
+            # Only callback hosts fan out to unrelated operations. Repository
+            # reads must keep their direct tests, regardless of directory.
+            context.callback_hosts = set(
+                re.findall(
+                    r"\bthis\.\w+\.([a-zA-Z_$][\w$]*)\s*\(\s*(?:async\s*)?\([^()\n]*\)\s*=>",
+                    _NON_CODE.sub(" ", method),
+                )
             ) & set(context.names)
-            context.collaborators.discard(unit.span.name)
+            context.callback_hosts.discard(unit.span.name)
         if TEST_PATH.search(finding.path):
             # A field mentioned only in prose may belong to a sibling contract.
             # It is not evidence that every fixture containing it exercises this test.
@@ -445,7 +450,7 @@ class BehaviorEvidence:
             and not named
             and path != self.anchor
             and hits
-            and hits <= self.collaborators
+            and hits <= self.callback_hosts
             and not _domain(self.anchor).intersection(_domain(path))
         ):
             for span in spans:
@@ -502,7 +507,50 @@ class BehaviorEvidence:
             )
             self.units[unit.key] = unit
 
+    def _route_contracts(self, trees):
+        # Resolve a procedure's actual input and its same-file guards in
+        # one extra pass. Never expand all procedures in a router barrel.
+        contracts = {}
+        for u in self.units.values():
+            if u.span.kind != "function" or TEST_PATH.search(u.path):
+                continue
+            code = _NON_CODE.sub(" ", "\n".join(u.lines[u.span.start - 1 : u.span.end]))
+            for name in re.findall(r"\.input\(\s*([a-zA-Z_$][\w$]*)\s*\)", code):
+                if _specific(name) and any(c.isupper() for c in name):
+                    contracts.setdefault((u.repository, name), set()).update(_domain(u.path))
+        for _, tree, _ in trees:
+            targets = {k[1]: v for k, v in contracts.items() if k[0] == tree.repository}
+            if not targets:
+                continue
+            for path, source in tree.matches(sorted(targets), set()):
+                if not source or not _CODE.search(path):
+                    continue
+                names = {
+                    n for n, domains in targets.items() if n in source and domains & _domain(path)
+                }
+                if not names:
+                    continue
+                lines = git_source_lines(source)
+                spans = _spans(path, source)
+                chosen = set()
+                for span in spans:
+                    if span.kind == "schema" and span.name in names:
+                        chosen.add(span)
+                    elif span.kind == "test" and TEST_PATH.search(path):
+                        code = _NON_CODE.sub(" ", "\n".join(lines[span.start - 1 : span.end]))
+                        if names.intersection(re.findall(r"\b\w+\b", code)):
+                            chosen.add(span)
+                for span in tuple(chosen):
+                    if span.kind == "schema":
+                        code = _NON_CODE.sub(" ", "\n".join(lines[span.start - 1 : span.end]))
+                        tokens = set(re.findall(r"\b\w+\b", code))
+                        chosen.update(s for s in spans if s.kind == "schema" and s.name in tokens)
+                for span in sorted(chosen, key=lambda s: s.start):
+                    unit = SourceUnit(tree.repository, tree.sha, path, lines, span)
+                    self.units[unit.key] = unit
+
     def finish(self, trees):
+        self._route_contracts(trees)
         for window in self.windows.values():
             self.units[window.key] = window
         # Search all permitted files again for the wrapper's own tests, even in

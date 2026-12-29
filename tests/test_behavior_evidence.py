@@ -510,6 +510,7 @@ def test_use_case_follows_specific_repository_calls_outside_the_changed_lines(
         + " return balances.map(row => row.currency);\n }\n}",
         "wallets/repository.ts": "export class Wallets { async getClosings(query) { return query; } }",
         "checks/accounts.test.ts": "it('reads', () => repo.getClosings(input));",
+        "integration/closing.spec.ts": "it('loads today',()=>wallets.getClosings(today));",
     }
     ctx = evidence_context(tmp_path, monkeypatch, anchor, 14, "Check currencies.", files)
     assert {u.path for u in ctx.ordered()} == set(files)
@@ -670,4 +671,30 @@ def test_shared_transaction_lookup_keeps_implementation_but_not_unrelated_siblin
         "lib/database.ts",
         "reports/figures.ts",
         "web/daily.spec.ts",
+    }
+
+
+def test_progressive_router_follows_unchanged_input_schema_and_local_guard(tmp_path, monkeypatch):
+    test = "routers/reports.spec.ts"
+    route = "routers/reports.ts"
+    schema = "schemas/reports.schemas.ts"
+    checks = "schemas/reports.schemas.spec.ts"
+    ctx = evidence_context(
+        tmp_path,
+        monkeypatch,
+        test,
+        2,
+        "The invalid inputs mask each other.",
+        {
+            test: "it('denies',async()=>{\n await caller.savePersonalView({columns:['period'],ownerAccountId:id});\n});",
+            route: "export const reports = { savePersonalView: permissionProcedure(role).input(savePersonalReportViewInput).mutation(handler) };",
+            schema: "const columnsInput = z\n .array(z.string())\n .min(2);\nexport const savePersonalReportViewInput = z\n .object({ columns: columnsInput }).strict();\nconst other = z.object({});",
+            checks: "it('rejects',()=>savePersonalReportViewInput.safeParse({ownerId:'x'}));",
+            "schemas/orders.ts": "export const savePersonalReportViewInput = z.object({});",
+        },
+    )
+    assert {u.path for u in ctx.ordered()} == {test, route, schema, checks}
+    assert {u.span.name for u in ctx.ordered() if u.path == schema} == {
+        "columnsInput",
+        "savePersonalReportViewInput",
     }

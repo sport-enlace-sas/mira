@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -24,16 +25,27 @@ async def _raw_get(app, path: str) -> tuple[int, bytes]:
     status = {"code": 0}
     messages = [{"type": "http.request", "body": b"", "more_body": False}]
 
+    completed = asyncio.Event()
+
     async def receive():
-        return messages.pop(0)
+        # A streaming response can poll for disconnect after the request
+        # body has been consumed. The client stays until the final frame.
+        if messages:
+            return messages.pop(0)
+        await completed.wait()
+        return {"type": "http.disconnect"}
 
     async def send(message):
         if message["type"] == "http.response.start":
             status["code"] = message["status"]
         elif message["type"] == "http.response.body":
             body.extend(message.get("body", b""))
+            if not message.get("more_body", False):
+                completed.set()
 
-    await app(scope, receive, send)
+    async with asyncio.timeout(5):
+        await app(scope, receive, send)
+    assert completed.is_set()
     return status["code"], bytes(body)
 
 

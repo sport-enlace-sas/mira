@@ -108,7 +108,7 @@ def _js_spans(source, suffix):
             and node.child_by_field_name("value").type == "call_expression"
         ):
             if not name or not re.match(
-                rb"z\s*\.\s*(?:object|strictObject|discriminatedUnion|union)\b",
+                rb"z\s*\.\s*(?:object|strictObject|discriminatedUnion|union|array)\b",
                 node.child_by_field_name("value").text,
             ):
                 continue
