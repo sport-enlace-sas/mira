@@ -1178,6 +1178,27 @@ class ReviewEngine:
                     details=self._check_details(result),
                 )
                 check_finished = True
+                if (
+                    self.trace
+                    and pr_info.platform == "github"
+                    and result
+                    and result.coverage_manifest
+                ):
+                    from mira.core.review_milestones import record_publication
+
+                    await record_publication(
+                        self.trace.writer.store,
+                        result.coverage_manifest,
+                        run_id,
+                        conclusion,
+                        checks_complete=self._coverage_ready(result)
+                        and not result.verification_pending
+                        and not (
+                            result.failed_chunks
+                            or result.security_failures
+                            or result.dependency_failures
+                        ),
+                    )
             except Exception as exc:
                 logger.warning("Failed to finish check run for %s: %s", pr_info.url, exc)
 
@@ -1415,7 +1436,8 @@ class ReviewEngine:
                     pr_info,
                     comment_id,
                     marker,
-                    "This audit was cancelled or superseded.",
+                    getattr(self.trace, "stall_reason", "")
+                    or "This audit was cancelled or superseded.",
                     cancelled=True,
                 )
             if not self._technical_check_recorded:

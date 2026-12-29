@@ -683,7 +683,8 @@ async def supervise_finding_verification(store, app_auth):
             try:
                 if dynamic:
                     regular, _ = await available_lanes()
-                    if slot >= regular:
+                    live = current()
+                    if slot >= regular or (live is not None and slot >= live.capacity.workers):
                         await asyncio.sleep(3)
                         continue
                 # Database session locks bound verification concurrency across replicas.
@@ -696,12 +697,6 @@ async def supervise_finding_verification(store, app_auth):
                                 live is not None and slot >= live.capacity.workers
                             ):
                                 # Release idle session locks when the supervisor scales down.
-                                capacity_checked_local = time.monotonic()
-                                if (
-                                    capacity_checked_local - capacity_checked
-                                    < _CAPACITY_REFRESH_SECONDS
-                                ):
-                                    await asyncio.sleep(1)
                                 break
                         if slot >= (new_pr + max_regular if new_pr_lane else regular):
                             await asyncio.sleep(3)

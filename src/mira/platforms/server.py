@@ -387,6 +387,14 @@ async def _run_cancellable_review(
                 else:
                     if current is not None and not matches_snapshot(current, checked_at):
                         return
+                if dynamic_scaling() and trace and trace.stalled(time.monotonic()):
+                    logger.warning(
+                        "Review stalled job=%s worker=%s reason=%s",
+                        job.id,
+                        worker,
+                        trace.stall_reason,
+                    )
+                    raise ReviewStalled(trace.stall_reason)
                 next_pr_check = asyncio.get_running_loop().time() + _REVIEW_PR_POLL_SECONDS
 
     review = asyncio.create_task(
@@ -474,6 +482,10 @@ async def _run_cancellable_review(
                 task.cancel()
         await asyncio.gather(review, monitor, return_exceptions=True)
         db.complete_review_job_cancellation(job.id)
+
+
+class ReviewStalled(RuntimeError):
+    """No progress since the last successful operation on the active version."""
 
 
 async def _run_review_worker(
@@ -651,6 +663,10 @@ async def _consume_review_jobs(
         except asyncio.CancelledError:
             outcome = "cancelled"
             raise
+        except ReviewStalled as exc:
+            retry = job.chargeable_attempts < 2
+            outcome = "retrying_coverage" if retry else "failed"
+            _app_db.finish_review_job(job.id, error=str(exc), retry=retry)
         except ReviewCoverageRetry as exc:
             retry = exc.waiting_for_capacity or job.chargeable_attempts < 3
             if exc.waiting_for_capacity:

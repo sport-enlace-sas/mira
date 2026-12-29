@@ -105,3 +105,55 @@ plan only within the same repository, PR, base, head, policy, job and audit
 generation. Successful batch receipts must match the exact changed ranges.
 An unfinished inference can run again. A manual fresh audit starts a new
 generation. Ordinary retries keep the rendered-input check.
+
+## Adaptive current reviews
+
+The Railway image enables `MIRA_DYNAMIC_SCALING=1`. Both `MIRA_LATEST_ONLY=1`
+and `MIRA_VERIFY_FAST=1` are required. The deployment owns the two ceilings.
+Repository configuration cannot change either ceiling. A restart starts
+at four review workers and four shared Codex calls. Verification has an
+independent set of preparation lanes and uses the same Codex pool.
+
+The supervisor samples every minute. Two consecutive samples with work
+waiting for preparation, no ready calls, and less than 85% occupancy add
+two workers. Two samples over 85% with ready calls and P90 session wait
+above 60 seconds add two Codex slots. The higher levels are six and eight.
+An idle pool or missing quota readings decrease the limits in steps.
+A quota response, repeated failures, technical blocks increasing above
+25% with at least five recent decisions, GitHub throttling or insufficient
+host/database headroom restore the baseline and inhibit growth for 15 minutes.
+Provider cooldowns remain authoritative. Active calls drain without revocation.
+Read the current sample in `ai_state` under `review-capacity` or search for
+`Adaptive review capacity` in the service log.
+
+The active queue alternates priority and rotation, with a separate first-service
+opportunity lent back to regular work when idle. Unfinished verifications keep
+their page receipts. The investigation can spend 480 seconds on work and
+one extra 120-second recovery after evidence was saved. Waiting for sessions
+does not consume active time. An absolute 960-second cap starts with the
+candidate's first turn. Technical blocks require follow-up and prevent approval.
+The main review checks progress independently of status edits. After 15 minutes
+without progress it can recover once, allowing a bounded grace period for a
+running inference. Latest-version checks and immutable receipts still apply.
+
+The reconciliation task rotates monitored repositories every 15 seconds.
+It scans recent open reviews from the last 48 hours and confirms up to four
+missing versions per turn with GitHub. It skips active live trials and author
+filters when event attribution cannot be proven. Monitoring requires evidence
+of two different automatic PRs on the same installation. Historical rows use
+whole-second event time, initial audit generation and automatic review flags
+as a proxy. Passive base movement alone does not trigger an extra review.
+
+Compare the authenticated coverage endpoint's `service_window` with the
+GitHub check on the exact head and base. The original GitHub update time
+is an estimate when an event was missed. Targets for P90 are 10, 30 and 60
+minutes for 1–10, 11–50 and 51–150 eligible files. Larger reviews are tracked
+separately. A missing receipt is never a success. Count active overdue reviews,
+blocked outcomes and late deliveries separately. Exclude superseded versions
+from the current denominator and report their cost separately. Compare
+token use, technical blocks, human questions and adjudicated accuracy across
+matched sizes and model profiles before increasing sustained capacity.
+
+For rollback, set `MIRA_DYNAMIC_SCALING=0` and redeploy. The effective limits
+return to four and the earlier admission policy resumes. Keep latest-only
+enabled. Preserve checkpoints, finding histories and publication receipts.

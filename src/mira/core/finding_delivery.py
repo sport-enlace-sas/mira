@@ -563,7 +563,32 @@ async def publish_finding_verification(
                     delay=30,
                 )
                 return
-            await asyncio.to_thread(store.mark_finding_publication, manifest_id, generation)
+            delivered = await asyncio.to_thread(
+                store.mark_finding_publication, manifest_id, generation
+            )
+            if (
+                delivered
+                and current.get("check_run_id")
+                and not current.get("check_cancelled")
+                and output["conclusion"] is not None
+            ):
+                from mira.core.review_milestones import record_publication
+
+                await record_publication(
+                    store,
+                    projected,
+                    current["check_run_id"],
+                    output["conclusion"],
+                    checks_complete=not any(
+                        baseline.get(k)
+                        for k in (
+                            "failed_chunks",
+                            "security_failed",
+                            "dependency_failed",
+                            "failure_notice",
+                        )
+                    ),
+                )
     except Exception as exc:
         reason = (
             str(exc)

@@ -618,6 +618,14 @@ def review_coverage(report_id: str, response: Response) -> dict:
         report, _ = project_finding_verification(
             report, queue, threads=store.finding_thread_deliveries(report_id)
         )
+    if (report.get("metrics") or {}).get("ready_at"):
+        import time
+
+        from mira.core.review_milestones import service_window
+
+        report["service_window"] = service_window(
+            report["metrics"], store.state("review-delivery:" + report_id), now=time.time()
+        )
     response.headers["Cache-Control"] = "private, no-store"
     return report
 
