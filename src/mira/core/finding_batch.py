@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
+from mira.core import review_limits
 from mira.core.flow_orchestrator import domain_for_path
 
 
@@ -49,7 +50,7 @@ class _PairMeter:
                         for name, value in usage.items()
                     }
                 steps.append(portion)
-            meter.runs[run["id"]] = {**run, "steps": steps}
+            meter.record({**run, "steps": steps})
 
 
 @dataclass
@@ -135,7 +136,7 @@ class FindingPair:
             index = 0
             try:
                 # A cold checkout on one side must not stall the other.
-                async with asyncio.timeout(4):
+                async with asyncio.timeout(12 if review_limits.dynamic_scaling() else 4):
                     await self._ready.wait()
             except TimeoutError:
                 self.decline()

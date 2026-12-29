@@ -13,7 +13,7 @@ from functools import partial
 
 from mira.config import load_config
 from mira.core import review_limits
-from mira.core.citation_recovery import FindingTurnYield
+from mira.core.citation_recovery import FindingCheckpointUnavailable, FindingTurnYield
 from mira.core.passes import _verdict_text
 from mira.core.pinned_finding_tree import redact_evidence
 from mira.exceptions import ReviewSnapshotChanged
@@ -23,7 +23,11 @@ logger = logging.getLogger(__name__)
 
 _LEASE_SECONDS = 150
 _INVESTIGATION_SECONDS = 480
+_WALL_SECONDS = 960
+_RECOVERY_SECONDS = 120
 _MAX_PROGRESSIVE_TURNS = 3
+# Three two-page slices, a dependency pass and one technical recovery.
+_MAX_DYNAMIC_TURNS = 5
 _MAX_VERIFICATION_LANES = 4
 _NEW_PR_VERIFICATION_LANES = 2
 _LAST_REVIEW_WORKER_ID = 4
@@ -271,12 +275,45 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
         if k in claim
     }
     turn = budget.get("progressive_turn", 0)
+    dynamic = "progressive_since" in budget and review_limits.dynamic_scaling()
+    max_turns = _MAX_DYNAMIC_TURNS if dynamic else _MAX_PROGRESSIVE_TURNS
+    progress = {}
+    if dynamic:
+        claim["verification_progress"] = progress
+    recovered = bool(claim.get("recovery_used"))
+    now = time.time()
+    wall_left = _WALL_SECONDS - max(0, now - budget.get("progressive_since", now))
+    entered = budget.get("turn_started_at", budget.get("progressive_since", now))
+    work_left = (
+        _INVESTIGATION_SECONDS
+        + (_RECOVERY_SECONDS if dynamic and recovered else 0)
+        - budget.get("progressive_spent_ms", 0) / 1000
+        - max(0, now - entered)
+    )
+
+    def session_elapsed():
+        return meter.session_elapsed() if dynamic and meter else 0
+
+    def remaining():
+        if "progressive_since" not in budget:
+            return None, ""
+        elapsed = time.monotonic() - start
+        active = work_left - elapsed + session_elapsed()
+        if dynamic and wall_left - elapsed <= active:
+            return wall_left - elapsed, "wall_deadline"
+        return active, "deadline"
 
     def metrics():
         pair = claim.get("verification_batch")
         grouped = pair.receipt(claim["candidate_key"]) if pair else None
         return {
             **budget,
+            **progress,
+            **(
+                {"session_elapsed_ms": round(session_elapsed() * 1000), "recovery_used": recovered}
+                if dynamic
+                else {}
+            ),
             **({"grouped_verification": grouped} if grouped else {}),
             **(meter.summary() if meter else {}),
             "run_ids": list(meter.runs) if meter else [],
@@ -300,37 +337,80 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
         await release()
         return
 
-    async def stop(cause):
+    async def stop(cause, *, reason="", evidence=None):
+        receipt = metrics()
+        if dynamic and (
+            cause not in {"turns", "pages", "lookups", "wall_deadline", "checkpoint_unavailable"}
+            and not recovered
+            and turn < max_turns
+            and wall_left - (time.monotonic() - start) > 30
+            and work_left + _RECOVERY_SECONDS + session_elapsed() > time.monotonic() - start
+            and (
+                progress.get("saved_pages")
+                or progress.get("repair_checkpoint")
+                or claim.get("checkpoint_pages")
+            )
+        ):
+            # Only one additional lease. Replayed pages never reset the work allowance.
+            await asyncio.to_thread(
+                store.retry_finding_verification,
+                *keys,
+                reason or "Resuming verification from a pinned evidence checkpoint.",
+                delay=30,
+                metrics={**receipt, "recovery_scheduled": True, "recovery_cause": cause},
+            )
+            return
+        label = (
+            {
+                "deadline": "active work",
+                "wall_deadline": "elapsed time",
+                "turns": "turn",
+                "pages": "page",
+                "lookups": "source lookup",
+            }.get(cause, cause)
+            if dynamic
+            else cause
+        )
         await asyncio.to_thread(
             store.finish_finding_verification,
             *keys,
             {
+                "basis": "missing_context",
+                "sources": [],
+                **(evidence or {}),
                 "disposition": "inconclusive",
                 "delivery_scope": "summary",
-                "basis": "missing_context",
-                "reason": f"Automatic investigation stopped at its {cause} limit. The claim remains unverified.",
-                "question": "Which pinned source line or test resolves the outstanding claim?",
-                "sources": [],
-                "metrics": {**metrics(), "budget_stop": cause},
+                "reason": reason
+                or f"Automatic investigation stopped at its {label} limit. The claim remains unverified.",
+                "question": ""
+                if dynamic
+                else "Which pinned source line or test resolves the outstanding claim?",
+                **({"technical_block": cause} if dynamic else {}),
+                "metrics": {**receipt, **({"budget_stop": cause} if not reason else {})},
             },
         )
 
-    deadline = None
-    if "progressive_since" in budget:
-        # Time in the shared queue is reported separately. Time waiting
-        # for a model while holding this claim still consumes its budget.
-        prior = budget.get("progressive_spent_ms", 0) / 1000
-        entered = budget.get("turn_started_at", budget["progressive_since"])
-        deadline = _INVESTIGATION_SECONDS - prior - max(0, time.time() - entered)
-        if deadline <= 0 or turn > _MAX_PROGRESSIVE_TURNS:
-            await stop("deadline" if deadline <= 0 else "turns")
-            return
+    deadline, cause = remaining()
+    if (deadline is not None and deadline <= 0) or turn > max_turns:
+        await stop("turns" if turn > max_turns else cause)
+        return
     task = asyncio.create_task(verify())
     renew = asyncio.create_task(monitor())
     try:
-        done, _ = await asyncio.wait(
-            (task, renew), timeout=deadline, return_when=asyncio.FIRST_COMPLETED
-        )
+        # Recheck at the original work deadline. Session waits extend only the
+        # active allowance, never the monotonic cap including time between leases.
+        while True:
+            done, _ = await asyncio.wait(
+                (task, renew), timeout=deadline, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not dynamic:
+                break
+            deadline, cause = remaining()
+            if done or deadline <= 0:
+                break
+            # A claim entering a session wait with milliseconds of work left
+            # must not poll at that frequency. Recheck before accepting any result.
+            deadline = min(max(0.1, deadline), wall_left - (time.monotonic() - start))
         if renew in done:
             renew.result()
             if latest:
@@ -339,9 +419,9 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
         if latest and not await asyncio.to_thread(store.finding_claim_is_current, *keys):
             await release()
             return
-        if not done:
+        if not done or (dynamic and deadline <= 0):
             task.cancel()
-            await stop("deadline")
+            await stop(cause)
             return
         try:
             from mira.core.promotion import hold_conflict
@@ -350,7 +430,7 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
             if verdict.get("disposition") not in {"confirmed", "rejected", "inconclusive"}:
                 raise ValueError("Unknown finding disposition")
         except FindingTurnYield:
-            if turn >= _MAX_PROGRESSIVE_TURNS:
+            if turn >= max_turns:
                 await stop("turns")
                 return
             await asyncio.to_thread(store.yield_finding_verification, *keys, metrics=metrics())
@@ -362,16 +442,30 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
             # Provider exception messages can contain tool input or credentials.
             from mira.core.saved_finding_verifier import (
                 FindingCitationMismatch,
+                FindingOperationTimeout,
                 FindingVerificationUnavailable,
             )
 
             citation_mismatch = type(exc) is FindingCitationMismatch
-            if citation_mismatch or type(exc) is FindingVerificationUnavailable:
+            if type(exc) in {
+                FindingCheckpointUnavailable,
+                FindingCitationMismatch,
+                FindingOperationTimeout,
+                FindingVerificationUnavailable,
+            }:
                 reason = _verdict_text(str(exc))
             elif isinstance(exc, TimeoutError):
                 reason = "The evidence check reached its time limit."
             else:
                 reason = f"Verification attempt failed ({type(exc).__name__})."
+            if dynamic:
+                failure = "citation_mismatch" if citation_mismatch else "verification_error"
+                if isinstance(exc, (TimeoutError, FindingOperationTimeout)):
+                    failure = "operation_timeout"
+                elif isinstance(exc, FindingCheckpointUnavailable):
+                    failure = "checkpoint_unavailable"
+                await stop(failure, reason=reason)
+                return
             attempt = claim["attempt"] - claim.get("interruptions", 0)
             limit = _MAX_CITATION_ATTEMPTS if citation_mismatch else _MAX_VERIFICATION_ATTEMPTS
             if turn >= _MAX_PROGRESSIVE_TURNS and attempt < limit:
@@ -400,6 +494,9 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
                     metrics=metrics(),
                 )
         else:
+            if dynamic and verdict.get("budget_stop") and verdict["disposition"] == "inconclusive":
+                await stop(verdict["budget_stop"], evidence=verdict)
+                return
             await asyncio.to_thread(
                 store.finish_finding_verification, *keys, {**verdict, "metrics": metrics()}
             )
@@ -470,11 +567,13 @@ async def _consume_finding(store, app_auth, claim):
                 verification_manifest_id=claim["manifest_id"],
                 verification_candidate_key=claim.get("candidate_key"),
                 verification_attempt=claim.get("attempt"),
+                verification_progress=claim.get("verification_progress"),
                 verification_head_sha=pr.head_sha,
                 verification_batch=claim.get("verification_batch"),
                 force_full_review=context.get("force_full_review", True),
                 verification_policy=context.get("verification_policy"),
-                worker=_LAST_REVIEW_WORKER_ID + verifier_worker
+                worker=(8 if review_limits.dynamic_scaling() else _LAST_REVIEW_WORKER_ID)
+                + verifier_worker
                 if verifier_worker is not None
                 else None,
                 live_trial=context.get("trial_arm"),
@@ -549,6 +648,8 @@ async def _consume_turn(store, app_auth, claim):
 async def supervise_finding_verification(store, app_auth):
     from mira.ai.runtime import current
 
+    dynamic = review_limits.dynamic_scaling()
+    max_regular = 8 if dynamic else _MAX_VERIFICATION_LANES
     capacity_gate = asyncio.Lock()
     capacity_checked = -_CAPACITY_REFRESH_SECONDS
     lane_counts = (load_config().review.codex_parallel_requests, 0)
@@ -556,11 +657,16 @@ async def supervise_finding_verification(store, app_auth):
     def capacity() -> tuple[int, int]:
         runtime = current()
         if runtime is None or not runtime.managed():
-            return load_config().review.codex_parallel_requests, 0
-        available = min(_MAX_VERIFICATION_LANES, runtime.finding_verification_capacity())
+            return min(4, load_config().review.codex_parallel_requests), 0
+        available = min(max_regular, runtime.finding_verification_capacity())
+        if dynamic and runtime.scaling and available:
+            # Prepare a bounded number of candidates independently of inference.
+            # Reserve one lane for first service when possible.
+            total = min(max_regular, runtime.capacity.workers)
+            return total, 0
         # These lanes admit evidence work for newly arrived PRs. Managed
         # inference still uses the existing account leases and fair turns.
-        return available, _NEW_PR_VERIFICATION_LANES if available else 0
+        return available, _NEW_PR_VERIFICATION_LANES if available and not dynamic else 0
 
     async def available_lanes() -> tuple[int, int]:
         nonlocal capacity_checked, lane_counts
@@ -572,20 +678,42 @@ async def supervise_finding_verification(store, app_auth):
 
     async def lane(slot):
         turns = 0
-        new_pr_lane = slot >= _MAX_VERIFICATION_LANES
+        new_pr_lane = slot >= max_regular
         while True:
             try:
+                if dynamic:
+                    regular, _ = await available_lanes()
+                    live = current()
+                    if slot >= regular or (live is not None and slot >= live.capacity.workers):
+                        await asyncio.sleep(3)
+                        continue
                 # Database session locks bound verification concurrency across replicas.
                 async with store.session_lock(f"finding-verification-lane-{slot}"):
                     while True:
                         regular, new_pr = await available_lanes()
-                        if slot >= (new_pr + _MAX_VERIFICATION_LANES if new_pr_lane else regular):
+                        if dynamic:
+                            live = current()
+                            if slot >= regular or (
+                                live is not None and slot >= live.capacity.workers
+                            ):
+                                # Release idle session locks when the supervisor scales down.
+                                break
+                        if slot >= (new_pr + max_regular if new_pr_lane else regular):
                             await asyncio.sleep(3)
                             continue
                         # Additional lanes serve the currently published versions. One
                         # lane gives history a turn and borrows idle time for its backlog.
                         claim = None
-                        if slot == 0 and (turns + 1) % 5 == 0:
+                        if dynamic and slot == regular - 1:
+                            # Lend the first-service slot when no new PR is due.
+                            claim = await asyncio.to_thread(
+                                store.claim_finding_verification,
+                                lease_seconds=_LEASE_SECONDS,
+                                lane="new_current",
+                            )
+                            if claim:
+                                claim["foreground"] = True
+                        if not dynamic and slot == 0 and (turns + 1) % 5 == 0:
                             claim = await asyncio.to_thread(
                                 store.claim_finding_verification,
                                 lease_seconds=_LEASE_SECONDS,
@@ -600,7 +728,7 @@ async def supervise_finding_verification(store, app_auth):
                             )
                             if claim:
                                 claim["foreground"] = True
-                        if claim is None and slot == 0:
+                        if not dynamic and claim is None and slot == 0:
                             claim = await asyncio.to_thread(
                                 store.claim_finding_verification,
                                 lease_seconds=_LEASE_SECONDS,
@@ -617,5 +745,5 @@ async def supervise_finding_verification(store, app_auth):
                 await asyncio.sleep(5)
 
     async with asyncio.TaskGroup() as workers:
-        for slot in range(_MAX_VERIFICATION_LANES + _NEW_PR_VERIFICATION_LANES):
+        for slot in range(max_regular + (0 if dynamic else _NEW_PR_VERIFICATION_LANES)):
             workers.create_task(lane(slot))

@@ -208,12 +208,19 @@ def codex_session(store, lifetime=7200):
     return cid, credential
 
 
-@pytest.mark.parametrize("slots,workers", [(2, 4), (4, 5)])
+@pytest.mark.parametrize("slots,workers", [(2, 4), (4, 5), (6, 7), (8, 9)])
 async def test_workers_share_readonly_codex_slots_and_recover_cancellation(
     store, monkeypatch, slots, workers
 ):
+    from mira.ai.adaptive_capacity import Pressure
+
     cid, credential = codex_session(store)
-    runtime = AIRuntime(store, codex_parallel_requests=slots)
+    for name in ("MIRA_LATEST_ONLY", "MIRA_VERIFY_FAST", "MIRA_DYNAMIC_SCALING"):
+        monkeypatch.setenv(name, "1")
+    runtime = AIRuntime(store, codex_parallel_requests=slots, queue_workers=slots)
+    for sample in range(max(0, slots - 4)):
+        runtime.capacity.update(Pressure(6, 0.99, 2, 84, 45), sample * 60)
+        runtime.apply_capacity()
     before = Vault(store).read(credential)
     started = asyncio.Queue()
     release = asyncio.Event()

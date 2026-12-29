@@ -25,6 +25,7 @@ RUN git clone https://github.com/alibaba/open-code-review.git /src/ocr \
 FROM mirror.gcr.io/library/python:3.12-slim
 ARG CODEX_VERSION
 ENV MIRA_CODEX_CLI_VERSION=$CODEX_VERSION
+ENV MIRA_DYNAMIC_SCALING=1
 LABEL org.opencontainers.image.source="https://github.com/miracodeai/mira"
 LABEL org.opencontainers.image.description="Self-hostable AI code reviewer"
 LABEL org.opencontainers.image.licenses="Apache-2.0"

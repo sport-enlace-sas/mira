@@ -18,6 +18,7 @@ export type FindingQueueStatus = "queued" | "running" | "confirmed" | "rejected"
 
 export interface FindingQueue {
   counts: Record<FindingQueueStatus, number>
+  technical_blocks?: number
   retrying: number
   generation: number
   published_generation: number

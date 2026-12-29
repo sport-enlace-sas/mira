@@ -95,12 +95,15 @@ interface FindingVerdict {
     outcomes?: { pr_number: number; comment_id: number; closure: string; comparison: string }[]
   }
   queue_status?: FindingQueueStatus
+  technical_block?: string
   attempt?: number
   next_attempt_at?: number
   error?: string
   question?: string
   history?: { attempt: number; outcome: string; error?: string; metrics: {
     duration_ms?: number; input_tokens?: number; output_tokens?: number; tokens_partial?: boolean
+    queue_wait_ms?: number; session_elapsed_ms?: number; inference_ms?: number
+    saved_pages?: number; reused_pages?: number; recovery_scheduled?: boolean
   } }[]
   highlights?: (RelatedReference & { quote: string })[]
 }
@@ -409,7 +412,7 @@ export function ReviewCoveragePage() {
             )}
             <p className="text-sm">{manifest.complete ? "File coverage complete" : "File coverage incomplete"} · {formatDateTime(manifest.created_at)}</p>
             {queue && <FindingVerificationProgress queue={queue} />}
-            {queue && (queue.counts.confirmed > 0 || queue.counts.inconclusive > 0) && (
+            {queue && (queue.counts.confirmed > 0 || queue.counts.inconclusive > (queue.technical_blocks ?? 0)) && (
               <p className="text-sm">MIRA links repeated findings to existing conversations when it can verify the match. New issues and questions get their own threads.</p>
             )}
             {manifest.technical_verdict && (
@@ -520,8 +523,8 @@ export function ReviewCoveragePage() {
               <ul className="divide-y text-sm">
                 {manifest.finding_verification.verdicts.map((item, index) => {
                   const disposition = item.disposition ?? (item.stage === "self_critique_verified" ? "accepted" : "pending")
-                  const queueLabels = { queued: item.attempt && item.next_attempt_at ? "Retry scheduled" : "Queued", running: "In progress",
-                    confirmed: "Confirmed finding", rejected: "Dismissed", inconclusive: "Possible finding" }
+                  const queueLabels = { queued: item.error && item.next_attempt_at ? "Retry scheduled" : "Queued", running: "In progress",
+                    confirmed: "Confirmed finding", rejected: "Dismissed", inconclusive: item.technical_block ? "Technical block" : "Review question" }
                   const label = item.queue_status ? queueLabels[item.queue_status] : item.publication_status === "unanchorable"
                     ? "Verified · inline publication pending"
                     : { accepted: "Verified", pending: "Pending", discarded: "Dismissed" }[disposition]
@@ -561,6 +564,12 @@ export function ReviewCoveragePage() {
                           <li key={attempt.attempt}>Attempt {attempt.attempt} · {attempt.outcome}
                             {attempt.error ? ` · ${attempt.error}` : ""}
                             {attempt.metrics.duration_ms != null ? ` · ${formatDuration(attempt.metrics.duration_ms)}` : ""}
+                            {attempt.metrics.queue_wait_ms != null ? ` · Queue ${formatDuration(attempt.metrics.queue_wait_ms)}` : ""}
+                            {attempt.metrics.session_elapsed_ms != null ? ` · Session wait ${formatDuration(attempt.metrics.session_elapsed_ms)}` : ""}
+                            {attempt.metrics.inference_ms != null ? ` · Inference share ${formatDuration(attempt.metrics.inference_ms)}` : ""}
+                            {attempt.metrics.saved_pages ? ` · Pages saved ${attempt.metrics.saved_pages}` : ""}
+                            {attempt.metrics.reused_pages ? ` · Pages reused ${attempt.metrics.reused_pages}` : ""}
+                            {attempt.metrics.recovery_scheduled ? " · Checkpoint recovery scheduled" : ""}
                             {attempt.metrics.input_tokens != null || attempt.metrics.output_tokens != null
                               ? ` · ${attempt.metrics.tokens_partial ? "≥ " : ""}${TOKEN_FORMATTER.format((attempt.metrics.input_tokens ?? 0) + (attempt.metrics.output_tokens ?? 0))} tokens` : ""}
                           </li>

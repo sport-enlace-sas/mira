@@ -125,6 +125,9 @@ class ReviewTrace:
         self.worker = worker
         self.started_at = time.time()
         self.started_monotonic = time.monotonic()
+        self.last_progress = self.started_monotonic
+        self.completed_runs: set[str] = set()
+        self.stall_reason = ""
         self.finished_at: float | None = None
         self.status = "running"
         self.result: dict | None = None
@@ -154,6 +157,8 @@ class ReviewTrace:
             raise
         else:
             span["status"] = "success"
+            if stage in {"ingestion", "security", "review", "dependencies"}:
+                self.last_progress = time.monotonic()
         finally:
             span["finished_at"] = time.time()
             self.emit()
@@ -166,7 +171,35 @@ class ReviewTrace:
         self.failed_stages.add(stage)
         self.emit()
 
+    def stalled(self, now: float) -> bool:
+        if self.result is not None or now - self.last_progress < 900:
+            return False
+        active = {
+            step.get("phase")
+            for run in self.runs.values()
+            if run.get("status") == "running"
+            for step in run.get("steps", [])
+            if step.get("result") == "running"
+        }
+        # Give an in-flight inference its bounded transport timeout.
+        if "requesting" in active and now - self.last_progress < 1200:
+            return False
+        self.stall_reason = (
+            "No new evidence while waiting for an AI session."
+            if "waiting_for_session" in active
+            else "No new review evidence for at least 15 minutes."
+        )
+        return True
+
     def observe(self, run: dict) -> None:
+        if (
+            run.get("status") == "success"
+            and run["id"] not in self.completed_runs
+            and run.get("scenario")
+            in {"review", "security", "self_critique", "fix_verification", "dependencies"}
+        ):
+            self.completed_runs.add(run["id"])
+            self.last_progress = time.monotonic()
         self.runs[run["id"]] = run
         self.writer.submit(run)
         self.emit()

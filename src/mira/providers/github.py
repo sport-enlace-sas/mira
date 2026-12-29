@@ -12,7 +12,7 @@ import os
 import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 from weakref import WeakValueDictionary
 
@@ -1043,8 +1043,9 @@ class GitHubProvider(BaseProvider):
         can_publish: Callable[[], bool] | None = None,
         only_if_open: bool = False,
         finding_progress: bool = False,
-    ) -> bool:
+    ) -> bool | Literal["historical"]:
         """Patch an existing check only after proving its head and owning GitHub App."""
+        historical = False
         url = f"{_GITHUB_API_URL}/repos/{pr_info.owner}/{pr_info.repo}/check-runs/{run_id}"
         headers = self._check_run_headers(await self._resolve_token())
         async with httpx.AsyncClient(timeout=10) as client:
@@ -1070,8 +1071,9 @@ class GitHubProvider(BaseProvider):
                 response = await client.get(pull_url, headers=headers)
                 response.raise_for_status()
                 if not finding_pull_is_current(pr_info, response.json()):
+                    historical = True
                     if check.get("status") == "completed" or check.get("conclusion"):
-                        return True
+                        return "historical"
                     conclusion = "neutral"
                     title = "Historical code review"
                     summary = f"The audit of `{pr_info.head_sha}` is available in MIRA."
@@ -1080,7 +1082,7 @@ class GitHubProvider(BaseProvider):
             if (conclusion is None or check.get("conclusion") == conclusion) and all(
                 (check.get("output") or {}).get(k) == value for k, value in output.items()
             ):
-                return True
+                return "historical" if historical else True
             patch: dict[str, Any] = {"output": output}
             if conclusion is not None:
                 patch.update(status="completed", conclusion=conclusion)
@@ -1090,7 +1092,7 @@ class GitHubProvider(BaseProvider):
                 return False
             response = await client.patch(url, json=patch, headers=headers)
             response.raise_for_status()
-        return True
+        return "historical" if historical else True
 
     async def _find_audit_comment(self, pr_info: PRInfo, marker: str) -> int | None:
         """Look up only audit records written by this installation or CLI identity."""

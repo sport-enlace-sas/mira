@@ -30,7 +30,7 @@ from fastapi.staticfiles import StaticFiles
 from mira.ai.audit import ReviewTrace
 from mira.config import MiraConfig, ReviewConfig, load_config
 from mira.core.live_trial import Assignment, assigned_job, configured_trial, start_trial
-from mira.core.review_limits import latest_only
+from mira.core.review_limits import dynamic_scaling, latest_only
 from mira.exceptions import ReviewBatchHandoff, ReviewCoverageRetry, ReviewSnapshotChanged
 from mira.models import PRInfo
 from mira.platforms.github.auth import GitHubAppAuth
@@ -160,7 +160,7 @@ def _review_job_can_continue(
 
 
 def _current_only(policy: ReviewConfig, worker: int | None) -> bool:
-    return latest_only() or (policy.queue_workers == 4 and worker in (1, 2, 3))
+    return latest_only() or (policy.queue_workers >= 4 and worker in (1, 2, 3))
 
 
 def _recover_manual_branch(captured: PRInfo, live: PRInfo) -> PRInfo:
@@ -387,6 +387,14 @@ async def _run_cancellable_review(
                 else:
                     if current is not None and not matches_snapshot(current, checked_at):
                         return
+                if dynamic_scaling() and trace and trace.stalled(time.monotonic()):
+                    logger.warning(
+                        "Review stalled job=%s worker=%s reason=%s",
+                        job.id,
+                        worker,
+                        trace.stall_reason,
+                    )
+                    raise ReviewStalled(trace.stall_reason)
                 next_pr_check = asyncio.get_running_loop().time() + _REVIEW_PR_POLL_SECONDS
 
     review = asyncio.create_task(
@@ -430,7 +438,7 @@ async def _run_cancellable_review(
                     or db.history_should_yield(job.id)
                 )
             )
-            if captured and policy.queue_workers == 4
+            if captured and policy.queue_workers >= 4
             else None,
             installation_id=job.installation_id,
             admitted_strategy=(getattr(job, "review_strategy", "") or "v1") if captured else None,
@@ -476,6 +484,10 @@ async def _run_cancellable_review(
         db.complete_review_job_cancellation(job.id)
 
 
+class ReviewStalled(RuntimeError):
+    """No progress since the last successful operation on the active version."""
+
+
 async def _run_review_worker(
     app_auth: GitHubAppAuth, bot_name: str, on_poll: Callable[[], None]
 ) -> None:
@@ -498,6 +510,13 @@ async def _run_review_worker(
             config.review.codex_parallel_requests,
         )
         async with asyncio.TaskGroup() as tasks:
+            if dynamic_scaling():
+                from mira.ai.adaptive_capacity import supervise_capacity
+                from mira.platforms.github.reconciliation import ReviewReconciler
+
+                if max(config.review.queue_workers, config.review.codex_parallel_requests) > 4:
+                    tasks.create_task(supervise_capacity())
+                tasks.create_task(ReviewReconciler(_app_db, app_auth, bot_name).run())
             for worker in range(1, config.review.queue_workers + 1):
                 tasks.create_task(
                     _consume_review_jobs(app_auth, bot_name, config, worker=worker, on_poll=on_poll)
@@ -522,6 +541,11 @@ async def _consume_review_jobs(
     trial = configured_trial()
     current_only = _current_only(config.review, worker)
     while True:
+        if worker > 4:
+            active = current()
+            if active is None or not active.scaling or worker > active.capacity.workers:
+                await asyncio.sleep(3)
+                continue
         if worker > 1 and not _app_db.has_claimable_review_jobs(current_only=current_only):
             await asyncio.sleep(1)
             continue
@@ -558,12 +582,14 @@ async def _consume_review_jobs(
         # In the four-worker pool only the last consumer may borrow either lane.
         prefer_history = (
             worker == 4
-            if config.review.queue_workers == 4
+            if config.review.queue_workers >= 4
             else bool(
                 config.review.retains_review_versions() or config.review.adaptive_audit or trial
             )
             and (claimed + 1) % 5 == 0
         )
+        if worker > 4 and (runtime is None or worker > runtime.capacity.workers):
+            continue
         job = _app_db.claim_next_review_job(
             prefer_history=prefer_history,
             current_only=current_only,
@@ -637,6 +663,10 @@ async def _consume_review_jobs(
         except asyncio.CancelledError:
             outcome = "cancelled"
             raise
+        except ReviewStalled as exc:
+            retry = job.chargeable_attempts < 2
+            outcome = "retrying_coverage" if retry else "failed"
+            _app_db.finish_review_job(job.id, error=str(exc), retry=retry)
         except ReviewCoverageRetry as exc:
             retry = exc.waiting_for_capacity or job.chargeable_attempts < 3
             if exc.waiting_for_capacity:

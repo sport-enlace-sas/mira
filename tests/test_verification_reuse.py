@@ -221,3 +221,95 @@ async def test_first_pass_skips_database_reads_and_retry_survives_worker_restart
         assert result["citation_recovery"]["reused_pages"] == 1
     finally:
         conn.close()
+
+
+async def test_progress_receipts_survive_a_citation_failure_and_count_reuse(pinned):
+    store = Checkpoints()
+    question = decision(
+        "plausible",
+        "missing_context",
+        f"Is InvoiceSignature required by {CONTRACT}:1?",
+        cites=[(OWN, ANCHOR, 2, LINE)],
+    )
+    first = managed(store, question, response(CONTRACT, 1, "fabricated contract"))
+    progress = first.shared["verification_progress"] = {}
+    with pytest.raises(FindingCitationMismatch):
+        await run(pinned, first)
+    assert progress["saved_pages"] == 1 and progress["failed_page"]
+    assert progress["repair_checkpoint"] and LINE not in json.dumps(progress)
+    retry = managed(store, response(CONTRACT, 1, RULE))
+    replay = retry.shared["verification_progress"] = {}
+    result = await run(pinned, retry)
+    assert result["disposition"] == "rejected"
+    assert replay["reused_pages"] == 1 and replay["saved_pages"] == 1
+    assert progress["failed_page"] == replay["page_fingerprint"]
+
+
+@pytest.mark.parametrize("failure", ["checkpoint_unavailable", "operation_timeout"])
+async def test_dynamic_recovery_load_and_operation_failures_are_technical(
+    pinned, monkeypatch, failure
+):
+    from mira.core import finding_work, review_limits
+
+    monkeypatch.setattr(review_limits, "dynamic_scaling", lambda: True, raising=False)
+    store = Checkpoints()
+    model = managed(store, response(ANCHOR, 2, LINE, basis="local"))
+    model.shared.update(verification_attempt=2, verification_progress={})
+    if failure == "checkpoint_unavailable":
+        store.load_review_checkpoints = MagicMock(side_effect=RuntimeError("private error"))
+    else:
+        monkeypatch.setattr(
+            GitHubProvider, "_resolve_token", AsyncMock(side_effect=TimeoutError("private error"))
+        )
+    queue = MagicMock()
+    claim = {
+        "manifest_id": "m",
+        "candidate_key": "k",
+        "claim_token": "t",
+        "attempt": 2,
+        "progressive_since": finding_work.time.time(),
+        "progressive_turn": 2,
+        "recovery_used": True,
+    }
+    await finding_work.process_claim(queue, claim, lambda: run(pinned, model))
+    verdict = queue.finish_finding_verification.call_args.args[3]
+    assert verdict["technical_block"] == failure and not verdict["question"]
+    assert "private error" not in str(verdict)
+    model.complete_with_tools.assert_not_called()
+    queue.retry_finding_verification.assert_not_called()
+
+
+@pytest.mark.parametrize("limit", ["pages", "lookups"])
+@pytest.mark.parametrize("resolved", [False, True])
+async def test_dynamic_limits_defer_to_one_dependency_pass(pinned, monkeypatch, limit, resolved):
+    from mira.core import review_limits
+    from mira.core import saved_finding_verifier as verifier
+
+    monkeypatch.setattr(review_limits, "dynamic_scaling", lambda: True, raising=False)
+    monkeypatch.setattr(
+        verifier,
+        "_MAX_FOLLOW_UP_PAGES" if limit == "pages" else "_MAX_LOOKUP_QUESTIONS",
+        0,
+        raising=False,
+    )
+    pending = {
+        "disposition": "pending",
+        "basis": "local",
+        "reason": "What is the external rule?",
+        "carry": [],
+        "sources": [],
+    }
+    monkeypatch.setattr(verifier, "_grade", AsyncMock(return_value=dict(pending)))
+
+    async def final(*args, **kwargs):
+        assert not args[4].get("budget_stop")
+        return {**pending, "disposition": "discarded" if resolved else "pending"}, None
+
+    dep = AsyncMock(side_effect=final)
+    monkeypatch.setattr(verifier, "recheck_pending_dependency", dep)
+    model = managed(Checkpoints())
+    model.shared.update(verification_attempt=1, verification_progress={})
+    result = await run(pinned, model)
+    dep.assert_awaited_once()
+    assert result.get("budget_stop") == (None if resolved else limit)
+    assert result["disposition"] == ("rejected" if resolved else "inconclusive")

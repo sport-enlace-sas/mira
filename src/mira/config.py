@@ -16,7 +16,7 @@ from mira.exceptions import ConfigError
 
 logger = logging.getLogger(__name__)
 
-CodexConcurrency = Literal[1, 2, 4]
+CodexConcurrency = Literal[1, 2, 4, 6, 8]
 CODEX_CAPACITIES = get_args(CodexConcurrency)
 CODEX_SLOT_NUMBERS = range(1, max(CODEX_CAPACITIES) + 1)
 
@@ -379,7 +379,7 @@ class ReviewConfig(BaseModel):
     review_on_synchronize: bool = True
     skip_draft_prs: bool = False
     synchronize_debounce_seconds: int = Field(default=0, ge=0, le=600)
-    queue_workers: Literal[1, 2, 4] = 1
+    queue_workers: Literal[1, 2, 4, 6, 8] = 1
     codex_parallel_requests: CodexConcurrency = 1
 
     # When enabled, every new PR SHA is reviewed against the complete current

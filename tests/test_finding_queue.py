@@ -997,3 +997,114 @@ def test_resumed_verification_pays_for_its_turns_and_not_another_pr(stores, monk
     assert resumed["queue_wait_ms"] == 540000
     assert resumed["progressive_since"] == 1000
     assert store.claim_finding_verification(lane="current")["candidate_key"] == "peer"
+
+
+def test_dynamic_clock_charges_only_active_work_and_preserves_recovery(stores, monkeypatch):
+    from mira.core import review_limits
+
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
+    monkeypatch.setattr(review_limits, "dynamic_scaling", lambda: True, raising=False)
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    store = stores[0]
+    completed_job(store, "work", job=97, number=31, head="a", candidates=("busy",))
+    store.attach_finding_delivery("work", comment_id=98)
+    claim = store.claim_finding_verification(lane="current", lease_seconds=600)
+    clock[0] += 478
+    assert store.yield_finding_verification(
+        "work",
+        "busy",
+        claim["claim_token"],
+        metrics={"progressive_since": 1000, "session_wait_ms": 418000, "saved_pages": 2},
+    )
+    clock[0] += 45
+    resumed = stores[1].claim_finding_verification(lane="current")
+    assert resumed["progressive_spent_ms"] == 60000
+    assert resumed["progressive_since"] == 1000
+    assert resumed["queue_wait_ms"] == 45000 and resumed["interruptions"] == 1
+    assert resumed["checkpoint_pages"] == 2 and not resumed["recovery_used"]
+    clock[0] += 30
+    assert store.retry_finding_verification(
+        "work",
+        "busy",
+        resumed["claim_token"],
+        "deadline",
+        delay=1,
+        metrics={
+            "progressive_since": 1000,
+            "recovery_scheduled": True,
+            "session_wait_ms": 20000,
+            "session_elapsed_ms": 25000,
+        },
+    )
+    clock[0] += 2
+    retry = store.claim_finding_verification(lane="current")
+    assert retry["recovery_used"] and retry["progressive_spent_ms"] == 65000
+    assert retry["interruptions"] == 1 and retry["progressive_turn"] == 3
+
+
+def test_summary_counts_technical_blocks_and_excludes_voluntary_yields(
+    stores, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path / "indexes"))
+    from mira.dashboard.api import FindingVerificationSummary
+
+    store = stores[0]
+    completed_job(store, "work", job=97, number=31, head="a", candidates=("busy",))
+    store.attach_finding_delivery("work", comment_id=98)
+    claim = store.claim_finding_verification(lane="current")
+    assert store.yield_finding_verification("work", "busy", claim["claim_token"], metrics={})
+    assert store.finding_verification_summaries(["work"])["work"]["retrying"] == 0
+    claim = store.claim_finding_verification(lane="current")
+    assert store.finish_finding_verification(
+        "work",
+        "busy",
+        claim["claim_token"],
+        {"disposition": "inconclusive", "technical_block": "deadline", "delivery_scope": "summary"},
+    )
+    summary = FindingVerificationSummary(**store.finding_verification_summaries(["work"])["work"])
+    assert summary.counts.inconclusive == summary.technical_blocks == 1
+    assert not store.finding_thread_deliveries("work")
+
+
+def test_dynamic_supersession_retains_active_work_without_failure(stores, monkeypatch):
+    from mira.core import review_limits
+
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
+    monkeypatch.setattr(review_limits, "dynamic_scaling", lambda: True, raising=False)
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    store = stores[0]
+    completed_job(store, "work", job=97, number=31, head="a", candidates=("busy",))
+    store.attach_finding_delivery("work", comment_id=98)
+    claim = store.claim_finding_verification(lane="current")
+    clock[0] += 90
+    assert store.release_superseded_finding(
+        "work",
+        "busy",
+        claim["claim_token"],
+        metrics={"progressive_since": 1000, "session_elapsed_ms": 30000},
+    )
+    clock[0] += 60
+    resumed = store.claim_finding_verification(lane="current")
+    assert resumed["progressive_spent_ms"] == 60000
+    assert resumed["progressive_since"] == 1000 and resumed["interruptions"] == 1
+    assert not resumed["recovery_used"] and resumed["progressive_turn"] == 1
+
+
+def test_summary_recognizes_historical_budget_stops_without_rewriting(stores):
+    store = stores[0]
+    completed_job(store, "work", job=97, number=31, head="a", candidates=("one", "two"))
+    store.attach_finding_delivery("work", comment_id=98)
+    for metrics in ({"budget_stop": "deadline"}, {}):
+        claim = store.claim_finding_verification(lane="current")
+        assert store.finish_finding_verification(
+            "work",
+            claim["candidate_key"],
+            claim["claim_token"],
+            {"disposition": "inconclusive", "delivery_scope": "summary", "metrics": metrics},
+        )
+    before = store.finding_verification_detail("work")
+    summary = store.finding_verification_summaries(["work"])["work"]
+    assert summary["counts"]["inconclusive"] == 2 and summary["technical_blocks"] == 1
+    assert before == store.finding_verification_detail("work")

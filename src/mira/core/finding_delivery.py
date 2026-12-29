@@ -92,6 +92,10 @@ def project_finding_verification(
             **by_key.get(item["candidate_key"], by_anchor.get(anchor, {})),
             **{k: candidate.get(k) for k in ("path", "line", "title", "category")},
         }
+        # A projection can be refreshed after a recheck. Only the current
+        # decision owns the technical outcome and its summary-only routing.
+        if row.pop("technical_block", None):
+            row.pop("delivery_scope", None)
         row.update(
             severity=_comment(candidate).severity.name.lower(),
             stage="durable_verification",
@@ -161,16 +165,39 @@ def project_finding_verification(
         historical = next((ref for ref in anchors_read if ref["sha"] == manifest["base_sha"]), None)
         if location := primary or historical:
             row["anchor"] = {key: location[key] for key in ("repository", "sha", "path", "line")}
-        if status == "inconclusive" and not row.get("question"):
+        # Before explicit block codes, the worker recorded limits only in the receipt.
+        block = decision.get("technical_block") or (decision.get("metrics") or {}).get(
+            "budget_stop"
+        )
+        if status == "inconclusive" and block:
+            row.pop("thread_delivery", None)
+            row.update(technical_block=block, question="", delivery_scope="summary")
+        elif status == "inconclusive" and not row.get("question"):
             row["question"] = (
                 f"Which source, test or example verifies the behavior at {candidate['path']}:{candidate['line']}?"
             )
         for key in ("started_at", "finished_at", "next_attempt_at", "error"):
+            row.pop(key, None)
             if item.get(key):
                 row[key] = item[key]
         if history := item.get("history"):
             metric_fields = (
                 "duration_ms",
+                "queue_wait_ms",
+                "session_wait_ms",
+                "session_elapsed_ms",
+                "inference_ms",
+                "progressive_turn",
+                "progressive_spent_ms",
+                "progressive_since",
+                "saved_pages",
+                "reused_pages",
+                "page_fingerprint",
+                "failed_page",
+                "recovery_used",
+                "recovery_scheduled",
+                "recovery_cause",
+                "budget_stop",
                 "input_tokens",
                 "output_tokens",
                 "tokens_partial",
@@ -200,7 +227,7 @@ def project_finding_verification(
                 for attempt in history
             ]
         if status == "confirmed" or (
-            status == "inconclusive" and decision.get("delivery_scope") != "summary"
+            status == "inconclusive" and not block and decision.get("delivery_scope") != "summary"
         ):
             receipt = threads.get(item["candidate_key"]) or {"status": "queued"}
             thread = {
@@ -303,9 +330,12 @@ def project_finding_verification(
                 c for c in promotion["conflicts"] if c.get("candidate_key") not in cleared
             ],
         }
+    projected["finding_queue"]["technical_blocks"] = sum(
+        bool(row.get("technical_block")) for row in rows
+    )
     projected["finding_queue"]["threads_pending"] = threads_pending
     projected["finding_queue"]["retrying"] = sum(
-        item["status"] == "queued" and item["attempt"] > 0 and bool(item.get("next_attempt_at"))
+        item["status"] == "queued" and item["attempt"] > 0 and bool(item.get("error"))
         for item in detail["items"]
     )
     projected["finding_queue"]["has_github_target"] = not detail.get("superseded_by") and bool(
@@ -355,6 +385,7 @@ def project_finding_verification(
 
 def finding_check(manifest: dict, verdict: TechnicalVerdict, baseline: dict) -> dict:
     counts = manifest["finding_queue"]["counts"]
+    blocked = manifest["finding_queue"].get("technical_blocks", 0)
     if (
         baseline.get("total_chunks")
         and baseline.get("failed_chunks", 0) >= baseline["total_chunks"]
@@ -371,6 +402,8 @@ def finding_check(manifest: dict, verdict: TechnicalVerdict, baseline: dict) -> 
         conclusion, title = "neutral", "Code Review Incomplete"
     elif counts.get("queued") or counts.get("running"):
         conclusion, title = None, "Verifying findings"
+    elif blocked:
+        conclusion, title = "neutral", "Verification blocked"
     elif counts.get("inconclusive"):
         conclusion, title = "neutral", "Questions for review"
     elif manifest["verification_pending"]:
@@ -384,7 +417,7 @@ def finding_check(manifest: dict, verdict: TechnicalVerdict, baseline: dict) -> 
     return {
         "conclusion": conclusion,
         "title": title,
-        "summary": f"{verdict.approval_label}. Advisory review for `{manifest['head_sha']}`. {finding_progress_text(counts)} · {finding_counts_text(counts)}.",
+        "summary": f"{verdict.approval_label}. Advisory review for `{manifest['head_sha']}`. {finding_progress_text(counts, blocked)} · {finding_counts_text(counts, blocked)}.",
         "details": "\n".join(finding_check_lines(manifest, verdict, byte_budget=40000)),
     }
 
@@ -459,6 +492,7 @@ async def publish_finding_verification(
             if not expected_app and (comment_id or current.get("check_run_id")):
                 raise ValueError("audit_app_identity_unavailable")
             errors = []
+            exact_check = False
             if comment_id:
                 projected = {**projected, "_ci_status": await read_ci(provider, pr)}
 
@@ -503,16 +537,18 @@ async def publish_finding_verification(
                 if not await asyncio.to_thread(allowed):
                     raise ValueError("audit_cancelled_or_replaced")
                 output = finding_check(projected, verdict, baseline)
-                if not await provider.update_audit_check(
+                check_outcome = await provider.update_audit_check(
                     pr,
                     current["check_run_id"],
                     expected_app=expected_app,
                     can_publish=allowed,
                     finding_progress=True,
                     **output,
-                ):
+                )
+                if not check_outcome:
                     errors.append("audit_check_mismatch")
                 elif output["conclusion"] is not None:
+                    exact_check = check_outcome is True
                     await asyncio.to_thread(
                         store.settle_finding_check, manifest_id, current["check_run_id"]
                     )
@@ -530,7 +566,32 @@ async def publish_finding_verification(
                     delay=30,
                 )
                 return
-            await asyncio.to_thread(store.mark_finding_publication, manifest_id, generation)
+            delivered = await asyncio.to_thread(
+                store.mark_finding_publication, manifest_id, generation
+            )
+            if (
+                delivered
+                and current.get("check_run_id")
+                and not current.get("check_cancelled")
+                and exact_check
+            ):
+                from mira.core.review_milestones import record_publication
+
+                await record_publication(
+                    store,
+                    projected,
+                    current["check_run_id"],
+                    output["conclusion"],
+                    checks_complete=not any(
+                        baseline.get(k)
+                        for k in (
+                            "failed_chunks",
+                            "security_failed",
+                            "dependency_failed",
+                            "failure_notice",
+                        )
+                    ),
+                )
     except Exception as exc:
         reason = (
             str(exc)

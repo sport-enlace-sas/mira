@@ -295,9 +295,32 @@ class ReportMeter:
     def __init__(self, writer: AuditWriter) -> None:
         self.writer = writer
         self.runs: dict[str, dict] = {}
+        self._waiting: set[str] = set()
+        self._wait_since = 0.0
+        self._wait_elapsed = 0.0
+
+    def record(self, run: dict) -> None:
+        """Track wall time in session acquisition, including active and grouped runs."""
+        self.runs[run["id"]] = run
+        step = run["steps"][-1] if run.get("steps") else {}
+        if (
+            run.get("status") == "running"
+            and step.get("result") == "running"
+            and step.get("phase") == "waiting_for_session"
+        ):
+            if not self._waiting:
+                self._wait_since = time.monotonic()
+            self._waiting.add(run["id"])
+        elif run["id"] in self._waiting:
+            self._waiting.remove(run["id"])
+            if not self._waiting:
+                self._wait_elapsed += time.monotonic() - self._wait_since
+
+    def session_elapsed(self) -> float:
+        return self._wait_elapsed + (time.monotonic() - self._wait_since if self._waiting else 0)
 
     def observe(self, run: dict) -> None:
-        self.runs[run["id"]] = run
+        self.record(run)
         self.writer.submit(run)
 
     def summary(self) -> dict:

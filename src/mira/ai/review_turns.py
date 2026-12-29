@@ -51,6 +51,12 @@ class ReviewTurns:
         self._credit = 0.0
         self._last_background = False
 
+    def resize(self, capacity: int) -> None:
+        if capacity not in CODEX_CAPACITIES:
+            raise ValueError("Unsupported inference capacity")
+        self.capacity = capacity
+        self._grant()
+
     @property
     def owner(self) -> asyncio.Future | None:
         return next(iter(self._active), None)

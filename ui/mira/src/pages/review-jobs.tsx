@@ -379,7 +379,9 @@ export function JobCard({
   const strategy = job.trial_arm || job.review_strategy
   const queue = job.finding_queue
   const conclusion = queue
-    ? queue.counts.queued || queue.counts.running ? "Verifying findings" : queue.counts.inconclusive ? "Possible findings to review" : "Findings verified"
+    ? queue.counts.queued || queue.counts.running ? "Verifying findings"
+      : queue.technical_blocks ? "Verification blocked"
+      : queue.counts.inconclusive ? "Possible findings to review" : "Findings verified"
     : result ? CONCLUSION[result.conclusion] : null
 
   return (

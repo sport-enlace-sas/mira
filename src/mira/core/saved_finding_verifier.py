@@ -14,6 +14,7 @@ from dataclasses import asdict, replace
 from mira.core.behavior_evidence import COVERAGE_GAP, TEST_PATH, BehaviorEvidence, unchanged_heads
 from mira.core.citation_recovery import (
     CitationRecovery,
+    FindingCheckpointUnavailable,
     FindingTurnYield,
     prepared_evidence,
     relocate_quote,
@@ -51,6 +52,7 @@ _SOURCE_BUDGET = 18_000
 _OPERATION_TIMEOUT = 18 * 60
 _EVIDENCE_POLICY = "reachable-behavior-v6"
 _MAX_LOOKUP_QUESTIONS = 4
+_MAX_FOLLOW_UP_PAGES = 5
 _TEST_QUESTION = re.compile(r"\b(?:tests?|pruebas?|specs?|casos?)\b", re.I)
 _HISTORICAL_CLAIM = re.compile(
     r"\b(?:previously|former(?:ly)?|used to|no longer|regress(?:ion|ed)|removed?|deleted?|renamed?|"
@@ -146,6 +148,10 @@ _SKIP = {
 
 class FindingVerificationUnavailable(RuntimeError):
     """A technical read or inference failure. The same candidate may be retried."""
+
+
+class FindingOperationTimeout(FindingVerificationUnavailable):
+    """An individual source or inference operation timed out."""
 
 
 class FindingCitationMismatch(FindingVerificationUnavailable):
@@ -1136,7 +1142,7 @@ async def _follow_up(
     guidance = behavior.guidance(trees[0][1].repository) if behavior else ""
     # Replayed pages count too. A yield or process restart must not turn
     # the next question into a fresh allowance. Leave one dependency check.
-    remaining = 5 if recovery else None
+    remaining = _MAX_FOLLOW_UP_PAGES if recovery else None
 
     def exhausted():
         return {
@@ -1203,6 +1209,7 @@ async def _follow_up(
         if remaining == 0:
             # All direct units fit. A precise outstanding dependency question
             # may still use the final, separately bounded package pass.
+            row["deferred_limit"] = "pages"
             limited = True
             break
         question = row["reason"]
@@ -1215,6 +1222,8 @@ async def _follow_up(
             alternatives_tried.add(question)
         else:
             if len(lookups) == _MAX_LOOKUP_QUESTIONS:
+                if recovery:
+                    row["deferred_limit"] = "lookups"
                 limited = True
                 row["reason"] = f"Further independent source lookup required: {question}"
                 break
@@ -1679,6 +1688,7 @@ async def verify_saved_finding(
             behavior=behavior,
         )
         limited |= followup_limited
+        deferred_limit = row.pop("deferred_limit", None)
         row, dependency = await recheck_pending_dependency(
             llm,
             indexing_llm,
@@ -1692,6 +1702,11 @@ async def verify_saved_finding(
             discussions=thread_history,
             recovery=recovery,
         )
+        if deferred_limit and row["disposition"] == "pending":
+            from mira.core import review_limits
+
+            if review_limits.dynamic_scaling():
+                row["budget_stop"] = deferred_limit
         if (
             missing_anchor
             and row["disposition"] != "pending"
@@ -1715,12 +1730,10 @@ async def verify_saved_finding(
                 prepared_evidence.save, resume_key, prepared, now=time.monotonic()
             )
         raise
-    except (FindingVerificationUnavailable, ReviewSnapshotChanged):
+    except (FindingCheckpointUnavailable, FindingVerificationUnavailable, ReviewSnapshotChanged):
         raise
     except TimeoutError:
-        raise FindingVerificationUnavailable(
-            "An individual evidence operation timed out."
-        ) from None
+        raise FindingOperationTimeout("An individual evidence operation timed out.") from None
     except Exception as exc:
         # URLs, credential data and model payloads never belong in queue failure text.
         raise FindingVerificationUnavailable(

@@ -211,8 +211,19 @@ async def save_coverage_manifest(
     if trace is not None:
         _attach_trace(report, trace)
         queue = await asyncio.to_thread(
-            store.rows, "SELECT next_attempt_at FROM mira_review_jobs WHERE id=?", (trace.job_id,)
+            store.rows,
+            "SELECT next_attempt_at,created_at,version_time FROM mira_review_jobs WHERE id=?",
+            (trace.job_id,),
         )
+        if queue and len(queue[0]) == 3:
+            _, enqueued, version = queue[0]
+            counts = report["counts"]
+            report["metrics"].update(
+                ready_at=min(version or enqueued, enqueued),
+                enqueued_at=enqueued,
+                eligible_files=sum(counts[k] for k in ("reviewed", "pending", "failed")),
+                ready_source="github_updated_at" if version and version <= enqueued else "queue",
+            )
         if queue and 0 < float(queue[0][0]) <= trace.started_at:
             report["metrics"]["observed_queue_ms"] = round(
                 (trace.started_at - float(queue[0][0])) * 1000
