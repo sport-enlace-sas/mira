@@ -34,6 +34,7 @@ from mira.core.passes import (
     _verdict_text,
 )
 from mira.core.pinned_finding_tree import PinnedFindingTree, redact_evidence
+from mira.core.reachability import indices
 from mira.core.related_review_context import RelatedContext
 from mira.core.symbol_consumers import _calls_in_file
 from mira.exceptions import ReviewSnapshotChanged
@@ -42,7 +43,7 @@ from mira.models import PRInfo, ReviewComment
 
 _SOURCE_BUDGET = 18_000
 _OPERATION_TIMEOUT = 18 * 60
-_EVIDENCE_POLICY = "behavior-units-v4"
+_EVIDENCE_POLICY = "reachable-behavior-v5"
 _MAX_LOOKUP_QUESTIONS = 4
 _TEST_QUESTION = re.compile(r"\b(?:tests?|pruebas?|specs?|casos?)\b", re.I)
 _HISTORICAL_CLAIM = re.compile(
@@ -845,7 +846,7 @@ async def _grade(
     first_page=False,
 ):
     directions = (
-        "This is one saved candidate. The collection used static Git objects for the exact revision. "
+        "Reachability v5. This is one saved candidate. The collection used static Git objects for the exact revision. "
         "Trace the actual producer, guard, consumer and applicable tests. Identical symbols in unrelated "
         "modules do not prove a call chain. Tests are source evidence, not executed test results. "
         "For suspected credentials, distinguish a fixture/example from live use using its actual "
@@ -940,8 +941,9 @@ async def _grade(
     ):
         raise FindingVerificationUnavailable("The verifier returned an incomplete decision.")
     cites = []
+    current_indices = {}
     cited_history = False
-    for cite in grade["citations"]:
+    for index, cite in enumerate(grade["citations"], 1):
         pin = cite.get("sha") if isinstance(cite, dict) else None
         current = _cited_source(cite, [r for r in refs if not pin or r.sha == pin])
         old = _cited_source(cite, [r for r in history if not pin or r.sha == pin])
@@ -958,9 +960,14 @@ async def _grade(
             )
         if current:
             cites.append(cite)
+            current_indices[index] = len(cites)
         else:
             cited_history = True
-    grade = {**grade, "citations": cites}
+    grade = {
+        **grade,
+        "citations": cites,
+        "reachability": indices(grade.get("reachability"), current_indices),
+    }
     if cited_history and not cites and grade["relation"] != "missing_context":
         grade = {
             **grade,
@@ -988,7 +995,11 @@ async def _grade(
     row = _grounded_verdict(
         finding, {**grade, "reason": redact_evidence(grade["reason"])}, refs, second=False
     )
-    if grade["relation"] != "missing_context" and row["disposition"] == "pending":
+    if (
+        grade["relation"] != "missing_context"
+        and row["disposition"] == "pending"
+        and "reachability" not in row
+    ):
         raise FindingVerificationUnavailable(
             "The verifier returned a decision without decisive matching proof."
         )
@@ -997,7 +1008,9 @@ async def _grade(
     if cached:
         row["reused_from_sha"] = cached["head_sha"]
     elif key and grade["basis"] == "local" and row["disposition"] in {"accepted", "discarded"}:
-        clean = {k: grade[k] for k in ("basis", "relation", "evidence", "citations")}
+        clean = {
+            k: grade[k] for k in ("basis", "relation", "evidence", "citations", "reachability")
+        }
         clean["reason"] = row["reason"]
         if tree.sha[:7] not in clean["reason"]:
             await asyncio.to_thread(
@@ -1675,6 +1688,8 @@ async def verify_saved_finding(
         side=side,
         unit_receipts=receipts,
     )
+    if row.get("reachability"):
+        result["reachability"] = row["reachability"]
     if dependency and dependency.record:
         result["dependency_evidence"] = dependency.record
     if behavior:

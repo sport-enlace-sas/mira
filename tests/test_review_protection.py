@@ -352,6 +352,13 @@ async def test_only_identical_pinned_evidence_reuses_a_verified_local_grade(
                 "basis": "local",
                 "reason": "Returns a negative count.",
                 "relation": "supports",
+                "reachability": {
+                    "kind": "direct",
+                    "origin": 1,
+                    "effect": 1,
+                    "same_claim": True,
+                    "guards_checked": True,
+                },
                 "evidence": "proven",
                 "citations": [
                     {
@@ -388,6 +395,7 @@ async def test_only_identical_pinned_evidence_reuses_a_verified_local_grade(
     first = await check("a", b"123")
     second = await check("b", b"123")
     assert first["disposition"] == second["disposition"] == "accepted"
+    assert second["reachability"]["effect"]["sha"] == "b" * 40
     assert second["sources"][0]["sha"] == "b" * 40
     assert second["reused_from_sha"] == "a" * 40
     await check("c", b"321")

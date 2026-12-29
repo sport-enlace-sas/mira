@@ -185,6 +185,7 @@ class CitationRecovery:
             "evidence": grade["evidence"],
             "reason": _verdict_text(redact_evidence(grade["reason"])),
             "positions": positions,
+            "reachability": grade.get("reachability"),
             **(
                 {"comparison": grade["comparison"]}
                 if isinstance(grade.get("comparison"), dict)

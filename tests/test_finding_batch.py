@@ -311,6 +311,13 @@ async def test_worker_rejects_peer_citation_and_preserves_the_other_result(tmp_p
                             "basis": "local",
                             "evidence": "proven",
                             "relation": "supports",
+                            "reachability": {
+                                "kind": "direct",
+                                "origin": 1,
+                                "effect": 1,
+                                "same_claim": True,
+                                "guards_checked": True,
+                            },
                             "reason": "The carousel directly returns the cards.",
                             "citations": [
                                 {

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from mira.analysis.severity import mentions_security
 from mira.config import load_config
 from mira.core.batch_checkpoints import BatchCheckpoints
+from mira.core.reachability import GUIDANCE, PROOF_SCHEMA, verify_path
 from mira.core.related_review_context import RelatedContext
 from mira.dashboard.models_config import llm_config_for
 from mira.exceptions import ResponseParseError, ReviewBatchHandoff, StructuredOutputError
@@ -1057,7 +1058,7 @@ async def _critique_verdicts(
         draft_lines.append(entry)
 
     if sources_by_finding is not None:
-        supporting_evidence += (
+        supporting_evidence += GUIDANCE + (
             "\nUse relation supports or contradicts only for a positive demonstration "
             "from the frozen sources assigned to that finding. "
             f"Cite up to {_MAX_VERDICT_CITATIONS} decisive lines, covering each necessary file. For each source "
@@ -1162,7 +1163,8 @@ async def _critique_verdicts(
                     },
                 },
             )
-            item["required"].extend(["relation", "citations"])
+            item["properties"]["reachability"] = deepcopy(PROOF_SCHEMA)
+            item["required"].extend(["relation", "citations", "reachability"])
             if discussion_count:
                 comparisons = {
                     str(i + 1): {
@@ -1471,6 +1473,7 @@ def _grounded_verdict(
     first_by_file: dict[tuple[str, str, str], dict] = {}
     additional: list[dict] = []
     inspected_supplement = False
+    matched = []
     for cite in citations if isinstance(citations, list) else ():
         ref = _cited_source(cite, allowed)
         if ref is None:
@@ -1483,6 +1486,7 @@ def _grounded_verdict(
             "path": ref.path,
             "line": cite["line"],
         }
+        matched.append((location, dict(_numbered_source_lines(ref))[cite["line"]]))
         key = (ref.repository, ref.sha, ref.path)
         if key not in first_by_file and len(first_by_file) < _MAX_VERDICT_CITATIONS:
             first_by_file[key] = location
@@ -1499,6 +1503,13 @@ def _grounded_verdict(
     }.get((grade["evidence"], str(grade.get("relation", ""))))
     gap = _ADMITTED_EVIDENCE_GAP.search(row["reason"])
     if decision and complete and not gap and (not second or inspected_supplement):
+        if decision == "accepted":
+            trace = verify_path(finding, grade, matched)
+            row["reachability"] = trace
+            if trace["status"] != "verified":
+                row["reason"] = trace["question"]
+                row["evidence"] = "plausible"
+                return row
         row["disposition"] = decision
         row["stage"] = "self_critique_verified" if decision == "accepted" else "self_critique"
         row["lookup_status"] = "not_required"

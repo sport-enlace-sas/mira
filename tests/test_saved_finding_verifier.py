@@ -82,6 +82,13 @@ def decision(
                 {
                     "index": 0,
                     "basis": "caller",
+                    "reachability": {
+                        "kind": "direct",
+                        "origin": 1,
+                        "effect": 1,
+                        "same_claim": True,
+                        "guards_checked": True,
+                    },
                     "evidence": evidence,
                     "relation": relation,
                     "reason": reason,
@@ -681,6 +688,7 @@ async def test_historical_comparison_can_confirm_only_with_current_source(tmp_pa
     row = await verify_saved_finding(
         GitHubProvider("local-fixture"), pr, finding, llm=model, indexing_llm=model, scope=scope
     )
+    assert row["reachability"]["origin"]["sha"] == head
     assert row["disposition"] == "confirmed" and row["sources"] == [
         {"repository": OWN, "sha": head, "path": ANCHOR, "line": 2}
     ]
@@ -1161,7 +1169,7 @@ async def test_evidence_policy_identifies_new_manifests_and_results_even_without
     from mira.core.saved_finding_verifier import build_finding_scope
 
     scope = build_finding_scope(MiraConfig(), pull(frozen), {}, ())
-    assert scope.get("evidence_policy") == "behavior-units-v4"
+    assert scope.get("evidence_policy") == "reachable-behavior-v5"
     legacy_scope = {"evidence_policy": "complete-units-v1"}
     row = await verify(frozen, candidate("missing.py"), AsyncMock(), scope=legacy_scope)
     assert row.get("evidence_policy") == scope["evidence_policy"]
