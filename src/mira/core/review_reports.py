@@ -2033,7 +2033,7 @@ def finding_check_lines(
             label = (
                 "Technical block"
                 if row.get("technical_block")
-                else labels.get(row.get("queue_status"), _DECISION_LABELS[group])
+                else labels.get(row.get("queue_status") or "", _DECISION_LABELS[group])
             )
             buckets.setdefault(label, []).append(decision)
     lines = [f"Technical approval confidence {verdict.score}/5 · {verdict.reason}"]

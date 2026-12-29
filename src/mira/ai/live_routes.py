@@ -88,28 +88,39 @@ async def live_routes(
     # Preserve the visible queue clock across lost physical leases and
     # account backoff. A real model attempt ends this waiting interval.
     since = time.time()
-    while waiting:
-        started = time.monotonic()
-        # Publish the wait as such even while no single credential owns it.
+
+    def publish_wait() -> None:
+        # The last probe may be a disabled fallback. The queue belongs to
+        # eligible routes only. Publish one temporary step per logical call
+        # without rewriting any probe in the durable attempt history.
+        _, _, node, route = waiting[0]
+        providers = sorted({choice[3].connection["provider"] for choice in waiting})
+        wait_step = {
+            "scenario": run["scenario"],
+            "provider": route.connection["provider"],
+            "connection_id": route.connection["id"],
+            "connection_name": route.connection["name"],
+            "credential_id": route.credential_id,
+            "node_id": node.id,
+            "node_name": node.name,
+            "model": node.model,
+            "phase": "waiting_for_session",
+            "result": "running",
+            "cause": "",
+            "priority": "technical",
+            "action": f"Waiting for the first available {lane} turn",
+            "waiting_providers": providers,
+            "waiting_elapsed_ms": max(0, int(1000 * (time.time() - since))),
+        }
         run[f"{lane}_wait"] = {
             "since": since,
             "accounts": len({x[3].capacity_key for x in waiting}),
         }
-        publish(
-            {
-                **run,
-                "steps": [
-                    *run["steps"][:-1],
-                    {
-                        **run["steps"][-1],
-                        "phase": "waiting_for_session",
-                        "result": "running",
-                        "cause": "",
-                        "action": f"Waiting for the first available {lane} turn",
-                    },
-                ],
-            }
-        )
+        publish({**run, "steps": [*run["steps"], wait_step]})
+
+    while waiting:
+        started = time.monotonic()
+        publish_wait()
         async with AsyncExitStack() as scope:
             tickets: dict[str, tuple[asyncio.Task[int], AsyncExitStack, Choice]] = {}
 
@@ -156,6 +167,7 @@ async def live_routes(
                             cooling.remove(item)
                             route.wait_for_slot = True
                             waiting.append(item)
+                            publish_wait()
                             register(item)
             finally:
                 run.pop(f"{lane}_wait", None)

@@ -82,13 +82,13 @@ class Capacity:
         if (
             run.get("status") == "running"
             and not run.get("finished_at")
-            and step.get("provider") == "codex-cli"
+            and "codex-cli" in (step.get("waiting_providers") or [step.get("provider")])
             and step.get("result") == "running"
             and step.get("phase") == "waiting_for_session"
             and step.get("priority") != "background"
             and run.get("scenario") in {"review", "security", "self_critique", "fix_verification"}
         ):
-            self._waiting.setdefault(run["id"], now)
+            self._waiting.setdefault(run["id"], now - step.get("waiting_elapsed_ms", 0) / 1000)
         else:
             self._waiting.pop(run["id"], None)
 
