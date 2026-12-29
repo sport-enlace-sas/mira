@@ -159,7 +159,9 @@ async def test_a_citation_must_cover_local_and_package_code(monkeypatch, local):
     assert row["disposition"] == "pending"
 
 
-async def test_pending_checker_reads_pinned_implementation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("npm", [True, False])
+async def test_pending_checker_reads_pinned_implementation(tmp_path, monkeypatch, npm):
+    from mira.config import FilterConfig
     from mira.core import dependency_evidence as deps
 
     raw = archive()
@@ -167,7 +169,7 @@ async def test_pending_checker_reads_pinned_implementation(tmp_path, monkeypatch
     monkeypatch.setattr(deps, "_download", lambda url: raw)
     finding = candidate(PATH, 2)
     finding.body = "signIn from sample-auth will reject."
-    sha = save_objects(tmp_path, OWN, sources(raw))
+    sha = save_objects(tmp_path, OWN, sources(raw, npm=npm))
     model = AsyncMock()
     missing = decision("plausible", "missing_context", "What does sample-auth signIn return?")
 
@@ -175,7 +177,12 @@ async def test_pending_checker_reads_pinned_implementation(tmp_path, monkeypatch
         return answer() if HELPER in kwargs["messages"][0]["content"] else missing
 
     model.complete_with_tools.side_effect = reply
-    result = await verify(sha, finding, model, scope={"changed_paths": {PATH: None}})
+    scope = {"changed_paths": {PATH: None}, "exclude_patterns": FilterConfig().exclude_patterns}
+    result = await verify(sha, finding, model, scope=scope)
+    assert not any(
+        "sha512-" in call.kwargs["messages"][0]["content"]
+        for call in model.complete_with_tools.await_args_list
+    )
     assert result["disposition"] == "rejected"
     assert result["dependency_evidence"]["citations"][0]["path"] == "client.js"
     assert all(ref["repository"] == OWN for ref in result["sources"])
@@ -280,3 +287,40 @@ async def test_dependency_turn_rejects_unsupported_package_claim(monkeypatch):
     assert evidence.record["citations"] == [{"path": "client.js", "line": 1}]
     assert evidence.record["sha"] == tree.sha
     assert "sample-auth@5.0.0-beta.32" in row["reason"]
+
+
+@pytest.mark.parametrize("policy", ["default", "repository", "directory"])
+def test_pin_metadata_respects_repository_exclusions(tmp_path, monkeypatch, policy):
+    from mira.config import FilterConfig
+    from mira.core import dependency_evidence as deps
+    from mira.core.pinned_finding_tree import PinnedFindingTree
+
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    raw = archive()
+    files = sources(raw)
+    lock = "pnpm-lock.yaml"
+    nested = "apps/web/" + lock
+    files[nested] = files[lock].replace("apps/web:", ".:")
+    sha = save_objects(tmp_path, OWN, files)
+    patterns = FilterConfig().exclude_patterns
+    if policy == "directory":
+        patterns.append("apps/web/*.yaml")
+    tree = PinnedFindingTree(
+        *OWN.split("/"),
+        sha,
+        "local-fixture",
+        exclude_patterns=patterns,
+        exclusions=[(nested, "Excluded by repository")] if policy == "repository" else [],
+        read_repository_policy=False,
+    )
+    assert not tree.read(lock) and not tree.read(nested)
+    assert not list(tree.matches(["sha512-"], {nested, lock}))
+    # A blocked nearest pin must not silently fall back to the valid root pin.
+    monkeypatch.setattr(
+        deps, "_download", lambda url: raw if policy == "default" else pytest.fail("excluded lock")
+    )
+    proof = deps.collect(tree, candidate(PATH, 2), "What does signIn return?", [])
+    if policy == "default":
+        assert proof.package and proof.record["lockfile"] == nested
+    else:
+        assert not proof.package

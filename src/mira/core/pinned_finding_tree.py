@@ -12,6 +12,7 @@ from mira.core.review_snapshot import ReviewSnapshot, parse_exclusions
 from mira.core.symbol_consumers import pinned_git
 from mira.security.secrets_scan import _SECRET_PATTERNS
 
+_DEPENDENCY_LOCKS = {"pnpm-lock.yaml", "package-lock.json"}
 _MAX_BLOB = 4 * 1024 * 1024
 _BATCH_BYTES = 8 * 1024 * 1024
 _IGNORED = {
@@ -98,7 +99,16 @@ class PinnedFindingTree:
         policy = ReviewSnapshot("", (), tuple(exclusions), "")
         self.blobs: dict[str, tuple[bytes, int]] = {}
         self.artifacts: dict[str, tuple[bytes, int]] = {}
+        # Lock metadata is for the deterministic package resolver only. Keep standard
+        # source filters intact, including for explicit grep requests. Remember a
+        # blocked nearer lock as a barrier to selecting the wrong workspace pin.
+        self.dependency_locks: dict[str, tuple[bytes, int] | None] = {}
+        lock_filters = [p for p in exclude_patterns if p not in _DEPENDENCY_LOCKS]
         for path, obj in regular.items():
+            if path.rsplit("/", 1)[-1] in _DEPENDENCY_LOCKS:
+                self.dependency_locks[path] = (
+                    obj if readable_path(path, lock_filters, policy) else None
+                )
             if not _allowed_path(path, exclude_patterns):
                 continue
             reason = policy.ignored_reason(path)
@@ -108,8 +118,13 @@ class PinnedFindingTree:
                 # Metadata from ls-tree only. Never add these paths to read() or grep.
                 self.artifacts[path] = obj
 
+    def read_dependency_lock(self, path: str) -> str | None:
+        return self._read_blob(self.dependency_locks.get(path))
+
     def read(self, path: str) -> str | None:
-        obj = self.blobs.get(path)
+        return self._read_blob(self.blobs.get(path))
+
+    def _read_blob(self, obj: tuple[bytes, int] | None) -> str | None:
         if obj is None or obj[1] > _MAX_BLOB:
             return None
         return _source_text(self.git("cat-file", "blob", obj[0]))
