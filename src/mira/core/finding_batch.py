@@ -50,7 +50,7 @@ class _PairMeter:
                         for name, value in usage.items()
                     }
                 steps.append(portion)
-            meter.runs[run["id"]] = {**run, "steps": steps}
+            meter.record({**run, "steps": steps})
 
 
 @dataclass

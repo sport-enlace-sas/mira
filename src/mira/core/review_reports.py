@@ -932,6 +932,7 @@ def _pending_counts(
     """Count queue outcomes only where they actually overlap pending evidence."""
     pending = {item.key for item in groups["pending"] if not item.unanchorable}
     rows = _queue_rows(manifest.get("finding_verification") or {})
+    pending.difference_update(key for key, row in rows.items() if row.get("technical_block"))
     # The initial queue has counts only. Once projected, a prior thread can
     # absorb a candidate that is no longer part of the pending group.
     counts = (
@@ -995,7 +996,8 @@ def _technical_assessment(
     verification = manifest.get("finding_verification") or {}
     queue_counts = (manifest.get("finding_queue") or {}).get("counts", {})
     automated = queue_counts.get("queued", 0) + queue_counts.get("running", 0)
-    human = queue_counts.get("inconclusive", 0)
+    blocked = (manifest.get("finding_queue") or {}).get("technical_blocks", 0)
+    human = queue_counts.get("inconclusive", 0) - blocked
     if verification.get("prior_inventory") == "unavailable":
         block(
             "prior_inventory_unavailable", "the inventory of prior PR threads could not be checked"
@@ -1003,7 +1005,12 @@ def _technical_assessment(
     if automated:
         block(
             "verification_running",
-            f"finding verification in progress ({finding_progress_text(queue_counts)})",
+            f"finding verification in progress ({finding_progress_text(queue_counts, blocked)})",
+        )
+    if blocked:
+        block(
+            "verification_blocked",
+            f"technical limits blocked verification of {blocked} candidate{'s' if blocked != 1 else ''}",
         )
     if human:
         block(
@@ -1012,7 +1019,7 @@ def _technical_assessment(
         )
     if (
         manifest.get("verification_pending")
-        and not (automated or human)
+        and not (automated or human or blocked)
         and verification.get("prior_inventory") != "unavailable"
     ):
         block(
@@ -1679,7 +1686,9 @@ def _approval_actions(verdict: TechnicalVerdict, manifest: dict) -> list[str]:
 
     human = []
     pending, _, overlapping = _pending_counts(manifest, verdict.groups)
-    possible = queue.get("inconclusive", 0)
+    possible = queue.get("inconclusive", 0) - (manifest.get("finding_queue") or {}).get(
+        "technical_blocks", 0
+    )
     if pending:
         task = f"provide evidence for {pending} item{'s' if pending != 1 else ''}"
         if possible and possible == overlapping and possible <= pending:
@@ -1688,7 +1697,10 @@ def _approval_actions(verdict: TechnicalVerdict, manifest: dict) -> list[str]:
             rows = (manifest.get("finding_verification") or {}).get("verdicts") or []
             task += (
                 " in the review summary"
-                if any(row.get("delivery_scope") == "summary" for row in rows)
+                if any(
+                    row.get("delivery_scope") == "summary" and not row.get("technical_block")
+                    for row in rows
+                )
                 else " in the review conversations"
             )
         human.append(task)
@@ -1720,7 +1732,9 @@ def _approval_actions(verdict: TechnicalVerdict, manifest: dict) -> list[str]:
         checks.append("security checks")
     if "dependencies_incomplete" in reasons:
         checks.append("dependency checks")
-    if "lookup_incomplete" in reasons or ("verification_pending" in reasons and not pending):
+    if reasons & {"lookup_incomplete", "verification_blocked"} or (
+        "verification_pending" in reasons and not pending
+    ):
         checks.append("finding verification")
     if checks:
         lines.append("- **Verification** · Complete " + ", ".join(checks) + " for this revision.")
@@ -1826,6 +1840,7 @@ def _technical_cover(
     )
     blockers = [item for item in open_items if item.severity == "blocker"]
     queue_counts = (manifest.get("finding_queue") or {}).get("counts", {})
+    blocked = (manifest.get("finding_queue") or {}).get("technical_blocks", 0)
     scope_failed = (
         not manifest.get("complete")
         or not manifest.get("inventory_complete")
@@ -1841,6 +1856,8 @@ def _technical_cover(
         state = "🛑 Changes needed before approval"
     elif not scope_failed and (queue_counts.get("queued") or queue_counts.get("running")):
         state = "🔄 Verifying findings"
+    elif not scope_failed and blocked:
+        state = "🟠 Verification blocked"
     elif not scope_failed and queue_counts.get("inconclusive"):
         state = "🟠 Questions for review"
     elif incomplete:
@@ -1859,9 +1876,7 @@ def _technical_cover(
     if counts["pending"] or counts["failed"]:
         coverage += f" · {counts['pending']} pending · {counts['failed']} failed"
     if queue_counts:
-        verification_status = (
-            f"{finding_progress_text(queue_counts)} · {finding_counts_text(queue_counts)}"
-        )
+        verification_status = f"{finding_progress_text(queue_counts, blocked)} · {finding_counts_text(queue_counts, blocked)}"
     elif manifest.get("verification_pending") or pending:
         verification_status = "Verification pending"
     elif open_items:
@@ -1927,10 +1942,12 @@ def _technical_cover(
         link = _github_source(
             manifest["repository"], anchor["sha"], anchor["path"], anchor["line"], label="View code"
         )
-        question = row.get("queue_status") == "inconclusive"
+        technical = row.get("technical_block")
+        question = row.get("queue_status") == "inconclusive" and not technical
         message = _public_question(row, protected) if question else (protected or title)
-        lines.extend(["", f"**{label}** · {_public_prose(message, 280 if question else 160)}"])
-        observation = None if question else row.get("observation")
+        heading = "Technical block" if technical else label
+        lines.extend(["", f"**{heading}** · {_public_prose(message, 280 if question else 160)}"])
+        observation = None if question or technical else row.get("observation")
         if observation and not protected:
             lines.append(_public_prose(observation, 280))
         if link:
@@ -1971,7 +1988,8 @@ def _technical_cover(
     return lines
 
 
-def finding_counts_text(counts: dict) -> str:
+def finding_counts_text(counts: dict, blocked: int = 0) -> str:
+    counts = {**counts, "inconclusive": counts.get("inconclusive", 0) - blocked, "blocked": blocked}
     return " · ".join(
         f"{counts.get(key, 0)} {label}"
         for key, label in (
@@ -1979,19 +1997,20 @@ def finding_counts_text(counts: dict) -> str:
             ("running", "in progress"),
             ("confirmed", "confirmed"),
             ("rejected", "dismissed"),
+            ("blocked", "technically blocked"),
             (
                 "inconclusive",
                 "needs human review" if counts.get("inconclusive") == 1 else "need human review",
             ),
         )
-        if key != "inconclusive" or counts.get(key)
+        if key not in {"inconclusive", "blocked"} or counts.get(key)
     )
 
 
-def finding_progress_text(counts: dict) -> str:
+def finding_progress_text(counts: dict, blocked: int = 0) -> str:
     checked = sum(counts.get(key, 0) for key in ("confirmed", "rejected", "inconclusive"))
     total = checked + counts.get("queued", 0) + counts.get("running", 0)
-    return f"{checked} of {total} checked"
+    return f"{checked - blocked} of {total} checked"
 
 
 def finding_check_lines(
@@ -2010,8 +2029,11 @@ def finding_check_lines(
     buckets: dict[str, list] = {}
     for group, decisions in verdict.groups.items():
         for decision in decisions:
-            label = labels.get(
-                queue_rows.get(decision.key, {}).get("queue_status"), _DECISION_LABELS[group]
+            row = queue_rows.get(decision.key, {})
+            label = (
+                "Technical block"
+                if row.get("technical_block")
+                else labels.get(row.get("queue_status"), _DECISION_LABELS[group])
             )
             buckets.setdefault(label, []).append(decision)
     lines = [f"Technical approval confidence {verdict.score}/5 · {verdict.reason}"]
@@ -2043,7 +2065,7 @@ def finding_check_lines(
             location["line"],
             label="View base code" if historical else "View code",
         )
-        question = row.get("queue_status") == "inconclusive"
+        question = row.get("queue_status") == "inconclusive" and not row.get("technical_block")
         title = (
             _public_question(row, item.display_title)
             if question
@@ -2184,7 +2206,7 @@ def replace_finding_verification(
         matches = list(
             re.finditer(
                 r"^(?:\*\*MIRA approval: (?:BLOCKED|ELIGIBLE)\*\* · )?"
-                r"\*\*(?:🛑 Changes needed before approval|🟠 Review incomplete|🔄 Verifying findings|🟠 Possible findings to review|🟠 Questions for review|⚠️ Changes to review|✅ Review complete)"
+                r"\*\*(?:🛑 Changes needed before approval|🟠 Review incomplete|🔄 Verifying findings|🟠 Possible findings to review|🟠 Questions for review|🟠 Verification blocked|⚠️ Changes to review|✅ Review complete)"
                 r"\*\* · \*\*Approval confidence [1-5]/5\*\*$",
                 cover,
                 re.M,
@@ -2221,14 +2243,17 @@ def replace_finding_verification(
     counts = verdict.record()["counts"]
     queue = manifest["finding_queue"]
     queue_counts = queue["counts"]
-    possible = queue_counts.get("inconclusive", 0)
+    blocked = queue.get("technical_blocks", 0)
+    possible = queue_counts.get("inconclusive", 0) - blocked
     coverage_findings = f"{counts['new']} new finding{'s' if counts['new'] != 1 else ''}"
     if possible:
         coverage_findings += f" · {possible} review question{'s' if possible != 1 else ''}"
+    if blocked:
+        coverage_findings += f" · {blocked} technical block{'s' if blocked != 1 else ''}"
     if counts["prior"]:
         coverage_findings += f" · {counts['prior']} prior unresolved"
     record = re.sub(
-        r"(### Coverage\n\n[^\n]*? · )\d+ new findings?\b(?: · \d+ (?:possible finding|review question)s?\b)?(?: · \d+ prior unresolved)?",
+        r"(### Coverage\n\n[^\n]*? · )\d+ new findings?\b(?: · \d+ (?:possible finding|review question)s?\b)?(?: · \d+ technical blocks?)?(?: · \d+ prior unresolved)?",
         lambda m: m[1] + coverage_findings,
         record,
         count=1,

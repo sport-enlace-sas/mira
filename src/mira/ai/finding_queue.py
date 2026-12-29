@@ -851,6 +851,9 @@ class FindingVerificationQueue:
         interruptions = 0
         since = now
         spent = 0.0
+        dynamic = review_limits.verify_fast() and review_limits.dynamic_scaling()
+        checkpoint_pages = 0
+        recovery_used = False
         turn = 1
         if attempt > 1:
             cur.execute(
@@ -863,10 +866,22 @@ class FindingVerificationQueue:
                 interruptions += int(outcome in ("superseded", "yielded", "lease_expired"))
                 # Grandfather work from previous policies. An expired lease
                 # still counts even if the worker died before recording costs.
-                if outcome != "superseded" and "progressive_since" in json.loads(raw):
-                    # Include preparation, session waits and inference, never
-                    # a sibling's work between release and reacquisition.
-                    spent += max(0, (finished or now) - started)
+                metrics = json.loads(raw)
+                if "progressive_since" not in metrics:
+                    continue
+                if dynamic:
+                    # A displaced revision returning to the queue must not reset its wall clock.
+                    since = min(since, started)
+                    checkpoint_pages += metrics.get("saved_pages", 0)
+                    recovery_used |= bool(metrics.get("recovery_scheduled") or outcome == "retry")
+                if outcome != "superseded":
+                    elapsed = max(0, (finished or now) - started)
+                    if dynamic:
+                        # A grouped run bills half the tokens to each candidate, but both
+                        # experienced the entire wait. Older receipts only have billed wait.
+                        wait = metrics.get("session_elapsed_ms", metrics.get("session_wait_ms", 0))
+                        elapsed = max(0, elapsed - max(0, wait) / 1000)
+                    spent += elapsed
                     since = min(since, started)
                     turn += 1
         budget = (
@@ -875,6 +890,11 @@ class FindingVerificationQueue:
                 "progressive_turn": turn,
                 "progressive_spent_ms": round(spent * 1000),
                 "turn_started_at": now,
+                **(
+                    {"checkpoint_pages": checkpoint_pages, "recovery_used": recovery_used}
+                    if dynamic
+                    else {}
+                ),
             }
             if review_limits.verify_fast()
             else {}
@@ -1157,15 +1177,21 @@ class FindingVerificationQueue:
         if not manifest_ids:
             return {}
         placeholders = ",".join("?" for _ in manifest_ids)
+        block = (
+            "json_extract(c.verdict,'$.technical_block')"
+            if self.db._backend == "sqlite"
+            else "CAST(c.verdict AS jsonb)->>'technical_block'"
+        )
         rows = self.rows(
             "SELECT g.manifest_id,g.generation,g.published_generation,g.publication_error,c.status,COUNT(c.candidate_key),"
-            "SUM(CASE WHEN c.status='queued' AND c.attempt>0 THEN 1 ELSE 0 END) "
+            "SUM(CASE WHEN c.status='queued' AND c.attempt>0 AND c.error<>'' THEN 1 ELSE 0 END),"
+            f"COUNT(CASE WHEN c.status='inconclusive' THEN {block} END) "
             "FROM ai_finding_groups g LEFT JOIN ai_finding_candidates c ON c.manifest_id=g.manifest_id "
             f"WHERE g.manifest_id IN ({placeholders}) GROUP BY g.manifest_id,g.generation,g.published_generation,g.publication_error,c.status",
             tuple(manifest_ids),
         )
         result: dict[str, dict] = {}
-        for manifest_id, generation, published, error, status, count, retries in rows:
+        for manifest_id, generation, published, error, status, count, retries, blocked in rows:
             summary = result.setdefault(
                 manifest_id,
                 {
@@ -1174,11 +1200,13 @@ class FindingVerificationQueue:
                     "counts": dict.fromkeys(_STATES, 0),
                     "publication_error": "Publication retry scheduled" if error else "",
                     "retrying": 0,
+                    "technical_blocks": 0,
                 },
             )
             if status:
                 summary["counts"][status] = count
                 summary["retrying"] += retries
+                summary["technical_blocks"] += blocked
         return result
 
     def pending_finding_publications(self, limit: int = 10) -> list[dict]:

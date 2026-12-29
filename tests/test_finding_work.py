@@ -530,3 +530,138 @@ async def test_resumed_deadline_counts_active_time_and_keeps_a_hard_stop():
     assert (
         store.finish_finding_verification.call_args.args[3]["metrics"]["budget_stop"] == "deadline"
     )
+
+
+def _dynamic_claim(monkeypatch):
+    import time
+
+    from mira.core import review_limits
+
+    monkeypatch.setattr(review_limits, "dynamic_scaling", lambda: True, raising=False)
+    now = time.time()
+    return {
+        "manifest_id": "m",
+        "candidate_key": "k",
+        "claim_token": "t",
+        "attempt": 1,
+        "progressive_turn": 1,
+        "progressive_since": now,
+        "turn_started_at": now,
+        "progressive_spent_ms": 0,
+    }
+
+
+async def test_dynamic_clock_excludes_live_session_wait_but_caps_wall_time(monkeypatch):
+    from mira.core import finding_work as work
+    from mira.core.report_delivery import ReportMeter
+
+    claim = _dynamic_claim(monkeypatch)
+    monkeypatch.setattr(work, "_INVESTIGATION_SECONDS", 0.08)
+    monkeypatch.setattr(work, "_WALL_SECONDS", 0.5, raising=False)
+    meter = ReportMeter(MagicMock())
+    store = MagicMock()
+
+    async def delayed():
+        run = {
+            "id": "r",
+            "status": "running",
+            "steps": [{"result": "running", "phase": "waiting_for_session"}],
+        }
+        meter.observe(run)
+        await asyncio.sleep(0.14)
+        run["steps"][0]["phase"] = "requesting"
+        meter.observe(run)
+        return {"disposition": "rejected"}
+
+    await asyncio.wait_for(work.process_claim(store, claim, delayed, meter=meter), timeout=1)
+    verdict = store.finish_finding_verification.call_args.args[3]
+    assert verdict["disposition"] == "rejected"
+    assert verdict["metrics"]["session_elapsed_ms"] >= 100
+    claim.update(progressive_since=claim["progressive_since"] - 1, checkpoint_pages=2)
+    verify = AsyncMock()
+    await work.process_claim(store, claim, verify)
+    verify.assert_not_called()
+    verdict = store.finish_finding_verification.call_args.args[3]
+    assert verdict["technical_block"] == "wall_deadline"
+    assert verdict["disposition"] == "inconclusive" and not verdict["question"]
+    store.retry_finding_verification.assert_not_called()
+
+
+async def test_dynamic_recovery_requires_progress_and_is_bounded(monkeypatch):
+    from mira.core import finding_work as work
+
+    store = MagicMock()
+    claim = _dynamic_claim(monkeypatch)
+    claim.update(
+        progressive_spent_ms=480000,
+        checkpoint_pages=2,
+        attempt=3,
+        interruptions=2,
+        progressive_turn=3,
+    )
+    verify = AsyncMock(side_effect=TimeoutError)
+    await work.process_claim(store, claim, verify)
+    verify.assert_not_called()
+    store.retry_finding_verification.assert_called_once()
+    assert store.retry_finding_verification.call_args.kwargs["metrics"]["recovery_scheduled"]
+    claim.update(recovery_used=True, attempt=4, progressive_turn=4)
+    await work.process_claim(store, claim, verify)
+    verify.assert_awaited_once()
+    verdict = store.finish_finding_verification.call_args.args[3]
+    assert verdict["technical_block"] and verdict["delivery_scope"] == "summary"
+    claim.update(
+        recovery_used=False, attempt=1, interruptions=0, progressive_turn=1, checkpoint_pages=0
+    )
+    await work.process_claim(store, claim, verify)
+    assert store.finish_finding_verification.call_args.args[3]["technical_block"] == "deadline"
+    store.retry_finding_verification.assert_called_once()
+
+
+async def test_dynamic_page_stop_preserves_evidence_without_inventing_a_question(monkeypatch):
+    from mira.core import finding_work as work
+
+    store = MagicMock()
+    claim = _dynamic_claim(monkeypatch)
+    verdict = {
+        "disposition": "inconclusive",
+        "budget_stop": "pages",
+        "question": "Artificial question?",
+        "reason": "Which source resolves the page limit?",
+        "sources": [{"path": "x"}],
+    }
+    await work.process_claim(store, claim, AsyncMock(return_value=verdict))
+    blocked = store.finish_finding_verification.call_args.args[3]
+    assert blocked["technical_block"] == "pages" and not blocked["question"]
+    assert blocked["sources"] == verdict["sources"] and "?" not in blocked["reason"]
+    store.retry_finding_verification.assert_not_called()
+
+
+async def test_dynamic_wall_deadline_interrupts_session_wait_without_a_retry(monkeypatch):
+    from mira.core import finding_work as work
+    from mira.core.report_delivery import ReportMeter
+
+    claim = _dynamic_claim(monkeypatch)
+    monkeypatch.setattr(work, "_WALL_SECONDS", 0.1)
+    meter = ReportMeter(MagicMock())
+    store = MagicMock()
+    cancelled = asyncio.Event()
+
+    async def waiting():
+        meter.observe(
+            {
+                "id": "r",
+                "status": "running",
+                "steps": [{"result": "running", "phase": "waiting_for_session"}],
+            }
+        )
+        claim["verification_progress"]["saved_pages"] = 1
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    await asyncio.wait_for(work.process_claim(store, claim, waiting, meter=meter), timeout=1)
+    verdict = store.finish_finding_verification.call_args.args[3]
+    assert cancelled.is_set() and verdict["technical_block"] == "wall_deadline"
+    store.retry_finding_verification.assert_not_called()
+    assert verdict["metrics"]["saved_pages"] == 1

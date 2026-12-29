@@ -305,6 +305,7 @@ class FindingVerificationCounts(BaseModel):
 
 class FindingVerificationSummary(BaseModel):
     counts: FindingVerificationCounts
+    technical_blocks: int = 0
     retrying: int = 0
     generation: int
     published_generation: int

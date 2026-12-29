@@ -23,7 +23,11 @@ logger = logging.getLogger(__name__)
 
 _LEASE_SECONDS = 150
 _INVESTIGATION_SECONDS = 480
+_WALL_SECONDS = 960
+_RECOVERY_SECONDS = 120
 _MAX_PROGRESSIVE_TURNS = 3
+# Three two-page slices, a dependency pass and one technical recovery.
+_MAX_DYNAMIC_TURNS = 5
 _MAX_VERIFICATION_LANES = 4
 _NEW_PR_VERIFICATION_LANES = 2
 _LAST_REVIEW_WORKER_ID = 4
@@ -271,12 +275,45 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
         if k in claim
     }
     turn = budget.get("progressive_turn", 0)
+    dynamic = "progressive_since" in budget and review_limits.dynamic_scaling()
+    max_turns = _MAX_DYNAMIC_TURNS if dynamic else _MAX_PROGRESSIVE_TURNS
+    progress = {}
+    if dynamic:
+        claim["verification_progress"] = progress
+    recovered = bool(claim.get("recovery_used"))
+    now = time.time()
+    wall_left = _WALL_SECONDS - max(0, now - budget.get("progressive_since", now))
+    entered = budget.get("turn_started_at", budget.get("progressive_since", now))
+    work_left = (
+        _INVESTIGATION_SECONDS
+        + (_RECOVERY_SECONDS if dynamic and recovered else 0)
+        - budget.get("progressive_spent_ms", 0) / 1000
+        - max(0, now - entered)
+    )
+
+    def session_elapsed():
+        return meter.session_elapsed() if dynamic and meter else 0
+
+    def remaining():
+        if "progressive_since" not in budget:
+            return None, ""
+        elapsed = time.monotonic() - start
+        active = work_left - elapsed + session_elapsed()
+        if dynamic and wall_left - elapsed <= active:
+            return wall_left - elapsed, "wall_deadline"
+        return active, "deadline"
 
     def metrics():
         pair = claim.get("verification_batch")
         grouped = pair.receipt(claim["candidate_key"]) if pair else None
         return {
             **budget,
+            **progress,
+            **(
+                {"session_elapsed_ms": round(session_elapsed() * 1000), "recovery_used": recovered}
+                if dynamic
+                else {}
+            ),
             **({"grouped_verification": grouped} if grouped else {}),
             **(meter.summary() if meter else {}),
             "run_ids": list(meter.runs) if meter else [],
@@ -300,37 +337,79 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
         await release()
         return
 
-    async def stop(cause):
+    async def stop(cause, *, reason="", evidence=None):
+        receipt = metrics()
+        if dynamic and (
+            cause not in {"turns", "pages", "wall_deadline"}
+            and not recovered
+            and turn < max_turns
+            and wall_left - (time.monotonic() - start) > 30
+            and work_left + _RECOVERY_SECONDS + session_elapsed() > time.monotonic() - start
+            and (
+                progress.get("saved_pages")
+                or progress.get("repair_checkpoint")
+                or claim.get("checkpoint_pages")
+            )
+        ):
+            # Only one additional lease. Replayed pages never reset the work allowance.
+            await asyncio.to_thread(
+                store.retry_finding_verification,
+                *keys,
+                reason or "Resuming verification from a pinned evidence checkpoint.",
+                delay=30,
+                metrics={**receipt, "recovery_scheduled": True, "recovery_cause": cause},
+            )
+            return
+        label = (
+            {
+                "deadline": "active work",
+                "wall_deadline": "elapsed time",
+                "turns": "turn",
+                "pages": "page",
+            }.get(cause, cause)
+            if dynamic
+            else cause
+        )
         await asyncio.to_thread(
             store.finish_finding_verification,
             *keys,
             {
+                "basis": "missing_context",
+                "sources": [],
+                **(evidence or {}),
                 "disposition": "inconclusive",
                 "delivery_scope": "summary",
-                "basis": "missing_context",
-                "reason": f"Automatic investigation stopped at its {cause} limit. The claim remains unverified.",
-                "question": "Which pinned source line or test resolves the outstanding claim?",
-                "sources": [],
-                "metrics": {**metrics(), "budget_stop": cause},
+                "reason": reason
+                or f"Automatic investigation stopped at its {label} limit. The claim remains unverified.",
+                "question": ""
+                if dynamic
+                else "Which pinned source line or test resolves the outstanding claim?",
+                **({"technical_block": cause} if dynamic else {}),
+                "metrics": {**receipt, **({"budget_stop": cause} if not reason else {})},
             },
         )
 
-    deadline = None
-    if "progressive_since" in budget:
-        # Time in the shared queue is reported separately. Time waiting
-        # for a model while holding this claim still consumes its budget.
-        prior = budget.get("progressive_spent_ms", 0) / 1000
-        entered = budget.get("turn_started_at", budget["progressive_since"])
-        deadline = _INVESTIGATION_SECONDS - prior - max(0, time.time() - entered)
-        if deadline <= 0 or turn > _MAX_PROGRESSIVE_TURNS:
-            await stop("deadline" if deadline <= 0 else "turns")
-            return
+    deadline, cause = remaining()
+    if (deadline is not None and deadline <= 0) or turn > max_turns:
+        await stop("turns" if turn > max_turns else cause)
+        return
     task = asyncio.create_task(verify())
     renew = asyncio.create_task(monitor())
     try:
-        done, _ = await asyncio.wait(
-            (task, renew), timeout=deadline, return_when=asyncio.FIRST_COMPLETED
-        )
+        # Recheck at the original work deadline. Session waits extend only the
+        # active allowance, never the monotonic cap including time between leases.
+        while True:
+            done, _ = await asyncio.wait(
+                (task, renew), timeout=deadline, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not dynamic:
+                break
+            deadline, cause = remaining()
+            if done or deadline <= 0:
+                break
+            # A claim entering a session wait with milliseconds of work left
+            # must not poll at that frequency. Recheck before accepting any result.
+            deadline = min(max(0.1, deadline), wall_left - (time.monotonic() - start))
         if renew in done:
             renew.result()
             if latest:
@@ -339,9 +418,9 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
         if latest and not await asyncio.to_thread(store.finding_claim_is_current, *keys):
             await release()
             return
-        if not done:
+        if not done or (dynamic and deadline <= 0):
             task.cancel()
-            await stop("deadline")
+            await stop(cause)
             return
         try:
             from mira.core.promotion import hold_conflict
@@ -350,7 +429,7 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
             if verdict.get("disposition") not in {"confirmed", "rejected", "inconclusive"}:
                 raise ValueError("Unknown finding disposition")
         except FindingTurnYield:
-            if turn >= _MAX_PROGRESSIVE_TURNS:
+            if turn >= max_turns:
                 await stop("turns")
                 return
             await asyncio.to_thread(store.yield_finding_verification, *keys, metrics=metrics())
@@ -372,6 +451,12 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
                 reason = "The evidence check reached its time limit."
             else:
                 reason = f"Verification attempt failed ({type(exc).__name__})."
+            if dynamic:
+                failure = "citation_mismatch" if citation_mismatch else "verification_error"
+                if isinstance(exc, TimeoutError):
+                    failure = "operation_timeout"
+                await stop(failure, reason=reason)
+                return
             attempt = claim["attempt"] - claim.get("interruptions", 0)
             limit = _MAX_CITATION_ATTEMPTS if citation_mismatch else _MAX_VERIFICATION_ATTEMPTS
             if turn >= _MAX_PROGRESSIVE_TURNS and attempt < limit:
@@ -400,6 +485,9 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
                     metrics=metrics(),
                 )
         else:
+            if dynamic and verdict.get("budget_stop") and verdict["disposition"] == "inconclusive":
+                await stop(verdict["budget_stop"], evidence=verdict)
+                return
             await asyncio.to_thread(
                 store.finish_finding_verification, *keys, {**verdict, "metrics": metrics()}
             )
@@ -470,6 +558,7 @@ async def _consume_finding(store, app_auth, claim):
                 verification_manifest_id=claim["manifest_id"],
                 verification_candidate_key=claim.get("candidate_key"),
                 verification_attempt=claim.get("attempt"),
+                verification_progress=claim.get("verification_progress"),
                 verification_head_sha=pr.head_sha,
                 verification_batch=claim.get("verification_batch"),
                 force_full_review=context.get("force_full_review", True),

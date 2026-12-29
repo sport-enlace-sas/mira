@@ -92,6 +92,10 @@ def project_finding_verification(
             **by_key.get(item["candidate_key"], by_anchor.get(anchor, {})),
             **{k: candidate.get(k) for k in ("path", "line", "title", "category")},
         }
+        # A projection can be refreshed after a recheck. Only the current
+        # decision owns the technical outcome and its summary-only routing.
+        if row.pop("technical_block", None):
+            row.pop("delivery_scope", None)
         row.update(
             severity=_comment(candidate).severity.name.lower(),
             stage="durable_verification",
@@ -161,7 +165,11 @@ def project_finding_verification(
         historical = next((ref for ref in anchors_read if ref["sha"] == manifest["base_sha"]), None)
         if location := primary or historical:
             row["anchor"] = {key: location[key] for key in ("repository", "sha", "path", "line")}
-        if status == "inconclusive" and not row.get("question"):
+        if status == "inconclusive" and decision.get("technical_block"):
+            row.update(
+                technical_block=decision["technical_block"], question="", delivery_scope="summary"
+            )
+        elif status == "inconclusive" and not row.get("question"):
             row["question"] = (
                 f"Which source, test or example verifies the behavior at {candidate['path']}:{candidate['line']}?"
             )
@@ -171,6 +179,21 @@ def project_finding_verification(
         if history := item.get("history"):
             metric_fields = (
                 "duration_ms",
+                "queue_wait_ms",
+                "session_wait_ms",
+                "session_elapsed_ms",
+                "inference_ms",
+                "progressive_turn",
+                "progressive_spent_ms",
+                "progressive_since",
+                "saved_pages",
+                "reused_pages",
+                "page_fingerprint",
+                "failed_page",
+                "recovery_used",
+                "recovery_scheduled",
+                "recovery_cause",
+                "budget_stop",
                 "input_tokens",
                 "output_tokens",
                 "tokens_partial",
@@ -200,7 +223,9 @@ def project_finding_verification(
                 for attempt in history
             ]
         if status == "confirmed" or (
-            status == "inconclusive" and decision.get("delivery_scope") != "summary"
+            status == "inconclusive"
+            and not decision.get("technical_block")
+            and decision.get("delivery_scope") != "summary"
         ):
             receipt = threads.get(item["candidate_key"]) or {"status": "queued"}
             thread = {
@@ -303,9 +328,12 @@ def project_finding_verification(
                 c for c in promotion["conflicts"] if c.get("candidate_key") not in cleared
             ],
         }
+    projected["finding_queue"]["technical_blocks"] = sum(
+        bool(row.get("technical_block")) for row in rows
+    )
     projected["finding_queue"]["threads_pending"] = threads_pending
     projected["finding_queue"]["retrying"] = sum(
-        item["status"] == "queued" and item["attempt"] > 0 and bool(item.get("next_attempt_at"))
+        item["status"] == "queued" and item["attempt"] > 0 and bool(item.get("error"))
         for item in detail["items"]
     )
     projected["finding_queue"]["has_github_target"] = not detail.get("superseded_by") and bool(
@@ -355,6 +383,7 @@ def project_finding_verification(
 
 def finding_check(manifest: dict, verdict: TechnicalVerdict, baseline: dict) -> dict:
     counts = manifest["finding_queue"]["counts"]
+    blocked = manifest["finding_queue"].get("technical_blocks", 0)
     if (
         baseline.get("total_chunks")
         and baseline.get("failed_chunks", 0) >= baseline["total_chunks"]
@@ -371,6 +400,8 @@ def finding_check(manifest: dict, verdict: TechnicalVerdict, baseline: dict) -> 
         conclusion, title = "neutral", "Code Review Incomplete"
     elif counts.get("queued") or counts.get("running"):
         conclusion, title = None, "Verifying findings"
+    elif blocked:
+        conclusion, title = "neutral", "Verification blocked"
     elif counts.get("inconclusive"):
         conclusion, title = "neutral", "Questions for review"
     elif manifest["verification_pending"]:
@@ -384,7 +415,7 @@ def finding_check(manifest: dict, verdict: TechnicalVerdict, baseline: dict) -> 
     return {
         "conclusion": conclusion,
         "title": title,
-        "summary": f"{verdict.approval_label}. Advisory review for `{manifest['head_sha']}`. {finding_progress_text(counts)} · {finding_counts_text(counts)}.",
+        "summary": f"{verdict.approval_label}. Advisory review for `{manifest['head_sha']}`. {finding_progress_text(counts, blocked)} · {finding_counts_text(counts, blocked)}.",
         "details": "\n".join(finding_check_lines(manifest, verdict, byte_budget=40000)),
     }
 

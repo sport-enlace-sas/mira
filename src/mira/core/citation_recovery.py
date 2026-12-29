@@ -100,6 +100,7 @@ class CitationRecovery:
         self.previous = previous
         self.manifest_id = None
         self.saved = 0
+        self.progress: dict | None = None
         self.can_yield = True
         self.pages: dict[str, dict] = {}
         self.metrics = {"reused_pages": 0, "repair_pages": 0, "relocated_lines": 0}
@@ -147,6 +148,7 @@ class CitationRecovery:
         )
         if state:
             state.manifest_id = shared["verification_manifest_id"]
+            state.progress = shared.get("verification_progress")
         return state
 
     @classmethod
@@ -177,6 +179,8 @@ class CitationRecovery:
                 self.store.save_review_checkpoint, self.key + ":" + self.page, self.pages[self.page]
             )
             self.saved += 1
+            if self.progress is not None:
+                self.progress["saved_pages"] = self.saved
         except Exception:
             self.can_yield = False
             logger.warning("Could not save verified page. Continuing this turn.")
@@ -194,6 +198,8 @@ class CitationRecovery:
         # Bind each decision to the entire ordered prompt prefix, including history
         # and the exact text of every authorized excerpt. Only its hash is stored.
         self.page = _digest([self.page, directions, [asdict(ref) for ref in refs]])
+        if self.progress is not None:
+            self.progress["page_fingerprint"] = self.page
         if self.previous.get("retry") == self.page:
             self.metrics["repair_pages"] += 1
             return None, True
@@ -215,6 +221,8 @@ class CitationRecovery:
         except (IndexError, KeyError, TypeError, ValueError):
             return None, False
         self.metrics["reused_pages"] += 1
+        if self.progress is not None:
+            self.progress["reused_pages"] = self.metrics["reused_pages"]
         return {**grade, "citations": citations}, False
 
     def remember(self, grade, refs):
@@ -253,5 +261,7 @@ class CitationRecovery:
                 self.key,
                 {"pages": self.pages, "retry": self.page},
             )
+            if self.progress is not None:
+                self.progress.update(failed_page=self.page, repair_checkpoint=True)
         except Exception:
             logger.warning("Citation recovery unavailable. The verifier will recheck the source.")

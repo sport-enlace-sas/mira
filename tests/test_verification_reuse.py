@@ -221,3 +221,25 @@ async def test_first_pass_skips_database_reads_and_retry_survives_worker_restart
         assert result["citation_recovery"]["reused_pages"] == 1
     finally:
         conn.close()
+
+
+async def test_progress_receipts_survive_a_citation_failure_and_count_reuse(pinned):
+    store = Checkpoints()
+    question = decision(
+        "plausible",
+        "missing_context",
+        f"Is InvoiceSignature required by {CONTRACT}:1?",
+        cites=[(OWN, ANCHOR, 2, LINE)],
+    )
+    first = managed(store, question, response(CONTRACT, 1, "fabricated contract"))
+    progress = first.shared["verification_progress"] = {}
+    with pytest.raises(FindingCitationMismatch):
+        await run(pinned, first)
+    assert progress["saved_pages"] == 1 and progress["failed_page"]
+    assert progress["repair_checkpoint"] and LINE not in json.dumps(progress)
+    retry = managed(store, response(CONTRACT, 1, RULE))
+    replay = retry.shared["verification_progress"] = {}
+    result = await run(pinned, retry)
+    assert result["disposition"] == "rejected"
+    assert replay["reused_pages"] == 1 and replay["saved_pages"] == 1
+    assert progress["failed_page"] == replay["page_fingerprint"]

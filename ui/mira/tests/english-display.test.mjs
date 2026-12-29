@@ -174,3 +174,14 @@ test("the verifier shows pinned unit boundaries and distinguishes a partial read
                       "#L120-L150", "Partial read", "120–125, 149–150"]) assert.ok(html.includes(text), text)
   assert.equal(renderToStaticMarkup(createElement(InspectedUnits, { sources: [unit] })), "")
 })
+
+test("technical blocks remain unverified and separate from review questions", async () => {
+  const { FindingVerificationProgress } = await server.ssrLoadModule("/src/components/finding-verification-progress.tsx")
+  const html = renderToStaticMarkup(createElement(FindingVerificationProgress, { queue: {
+    counts: { queued: 0, running: 0, confirmed: 1, rejected: 2, inconclusive: 4 },
+    technical_blocks: 3, retrying: 0, generation: 8, published_generation: 8,
+  } }))
+  for (const text of ["4 of 7 checked", "3 technical blocks", "1 possible finding for human review"]) {
+    assert.ok(html.includes(text), text)
+  }
+})
