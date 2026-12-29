@@ -7,11 +7,17 @@ import hashlib
 import heapq
 import json
 import re
+import time
 from collections import defaultdict
 from dataclasses import asdict, replace
 
 from mira.core.behavior_evidence import COVERAGE_GAP, TEST_PATH, BehaviorEvidence, unchanged_heads
-from mira.core.citation_recovery import CitationRecovery, FindingTurnYield, relocate_quote
+from mira.core.citation_recovery import (
+    CitationRecovery,
+    FindingTurnYield,
+    prepared_evidence,
+    relocate_quote,
+)
 from mira.core.dependency_evidence import collect as dependency_sources
 from mira.core.evidence_sources import (
     _NON_CODE,
@@ -1472,6 +1478,7 @@ async def verify_saved_finding(
         existing_code="",
     )  # The authoritative citation is re-read from the commit.
     request = _verdict_text(redact_evidence(reason or ""), 1200)
+    resume_key = prepared = None
     try:
         # Pin creation can wait on repository initialization. Later tree reads
         # already bound each Git command, independently of the number of pages.
@@ -1484,15 +1491,29 @@ async def verify_saved_finding(
                 _historical_anchor, pr, token, scope, trees[0][1], finding, request
             )
         finding = replace(finding, path=path)
-        refs, limited, unit, behavior = await asyncio.to_thread(
-            _initial_evidence,
-            trees,
-            finding,
-            request,
-            history,
-            scope.get("changed_paths"),
-            thread_history,
-        )
+        recovery = await CitationRecovery.open(llm, pr, scope, finding, request)
+        # Re-authorize every repository above. The page key binds the exact
+        # candidate, pins, exclusions, policy, request and model flow. History
+        # and replies may evolve outside that key, so always rebuild for them.
+        resume_key = recovery.key if recovery and not history and not thread_history else None
+        prepared = prepared_evidence.take(resume_key, now=time.monotonic()) if resume_key else None
+        if prepared is None:
+            prepared = await asyncio.to_thread(
+                _initial_evidence,
+                trees,
+                finding,
+                request,
+                history,
+                scope.get("changed_paths"),
+                thread_history,
+            )
+        else:
+            recovery.metrics["reused_preparation"] = 1
+        refs, limited, unit, behavior = prepared
+        # The running pass increments its page count. Preserve the initial
+        # count for replay, which verifies the ordered page hashes again.
+        if behavior is not None and resume_key:
+            behavior = replace(behavior)
         own = f"{pr.owner}/{pr.repo}"
         anchored = any(ref.kind == "anchor" for ref in refs)
         side = "RIGHT" if anchored else "FILE"
@@ -1526,7 +1547,6 @@ async def verify_saved_finding(
                 history=history,
                 side=side,
             )
-        recovery = await CitationRecovery.open(llm, pr, scope, finding, request)
         complete = unit and unit.receipt(_shown_lines(refs)[own, pr.head_sha, path])["complete"]
         if missing_anchor and not complete:
             # An empty or long line cannot be an inline anchor. Resolve the readable
@@ -1640,7 +1660,13 @@ async def verify_saved_finding(
                 disposition="pending",
                 reason=f"Which line of the current implementation in {finding.path} connects the cited proof to this finding?",
             )
-    except (FindingTurnYield, FindingVerificationUnavailable, ReviewSnapshotChanged):
+    except FindingTurnYield:
+        if resume_key and prepared is not None:
+            await asyncio.to_thread(
+                prepared_evidence.save, resume_key, prepared, now=time.monotonic()
+            )
+        raise
+    except (FindingVerificationUnavailable, ReviewSnapshotChanged):
         raise
     except TimeoutError:
         raise FindingVerificationUnavailable(

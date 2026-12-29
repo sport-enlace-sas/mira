@@ -892,3 +892,43 @@ async def test_reconcile_terminal_job_trace_retains_last_known_time(stores):
     done = rows["84"]
     assert done["status"] == "interrupted" and done["finished_at"] == stamp + 54
     assert done["stages"][0]["models"] == [{"active_attempts": 0, "input_tokens": 9}]
+
+
+def test_second_yield_gives_an_equal_priority_sibling_a_turn(stores, monkeypatch):
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
+    store = stores[0]
+    completed_job(store, "report", job=84, number=22, head="a", candidates=("long", "short"))
+    store.attach_finding_delivery("report", comment_id=85)
+    for _ in range(2):
+        claim = store.claim_finding_verification(lane="current")
+        assert claim["candidate_key"] == "long"
+        assert store.yield_finding_verification("report", "long", claim["claim_token"], metrics={})
+    sibling = store.claim_finding_verification(lane="current")
+    assert sibling["candidate_key"] == "short"
+    resumed = store.claim_finding_verification(lane="current")
+    assert resumed["candidate_key"] == "long"
+    assert resumed["interruptions"] == 2
+
+
+def test_evidence_resume_is_one_shot_and_pinned_to_the_candidate_and_policy():
+    from mira.core.behavior_evidence import BehaviorEvidence
+    from mira.core.citation_recovery import PreparedEvidence
+    from mira.core.finding_source_units import SourceUnit, Span
+
+    unit = SourceUnit(
+        "org/repo", "a" * 40, "report.ts", ["return amount"], Span("function", "read", 1, 1)
+    )
+    behavior = BehaviorEvidence("report.ts", ["read"], False, False, {}, set(), [])
+    behavior.units[unit.key] = unit
+    behavior.pages = 1
+    cache = PreparedEvidence(limit=1, ttl=10)
+    entry = ([], False, unit, behavior)
+    cache.save("sha+policy", entry, now=1)
+    behavior.pages += 1
+    assert cache.take("other", now=2) is None
+    assert cache.take("sha+policy", now=2)[3].pages == 1
+    assert cache.take("sha+policy", now=3) is None
+    cache.save("sha+policy", entry, now=4)
+    cache.save("other", entry, now=5)
+    assert cache.take("sha+policy", now=6) is None
+    assert cache.take("other", now=16) is None

@@ -648,6 +648,14 @@ class FindingVerificationQueue:
             if lane in {"current", "new_current"}
             else ""
         )
+        # Give a fresh investigation one immediate continuation. After that,
+        # rotate by ready time within its severity so a long investigation
+        # cannot prevent its peers from ever receiving a first page.
+        resume = (
+            "CASE WHEN c.attempt=1 THEN 0 ELSE 1 END,"
+            if review_limits.verify_fast() and lane == "current"
+            else "CASE WHEN c.attempt>0 THEN 0 ELSE 1 END,"
+        )
         # GitHub may change the current pair between choosing a turn and a row.
         # Recheck both the revision and the active lease before assigning it.
         cur.execute(
@@ -663,7 +671,8 @@ class FindingVerificationQueue:
                 + " ORDER BY CASE WHEN g.head_sha=? AND (g.base_sha=? OR ?='') THEN ? ELSE 0 END,"
                 "COALESCE(NULLIF(g.last_claimed_at,0),g.created_at),g.created_at,g.manifest_id,"
                 + priority
-                + "CASE WHEN c.attempt>0 THEN 0 ELSE 1 END,c.available_at,c.position "
+                + resume
+                + "c.available_at,c.position "
                 "LIMIT 1" + self._finding_lock(" OF c SKIP LOCKED")
             ),
             (repository, number, now, now, *active_lease, head, base, base, current_rank),

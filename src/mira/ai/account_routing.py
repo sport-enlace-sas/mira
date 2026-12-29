@@ -18,7 +18,7 @@ from mira.ai.models import FlowNode
 from mira.ai.session_usage import ROUTING_RESERVE_PERCENT
 from mira.ai.store import AIStore
 
-_SESSION_MARGIN_SECONDS = 300
+SESSION_MARGIN_SECONDS = 300
 
 
 def review_owner() -> str:
@@ -417,7 +417,7 @@ class AccountRouter:
     def session_expiring(credential: dict, node: FlowNode, now: float) -> bool:
         expiry = credential.get("expires_at")
         return (
-            type(expiry) in (int, float) and expiry <= now + node.timeout + _SESSION_MARGIN_SECONDS
+            type(expiry) in (int, float) and expiry <= now + node.timeout + SESSION_MARGIN_SECONDS
         )
 
     def unavailable(self, route: AccountRoute, node: FlowNode) -> str | None:

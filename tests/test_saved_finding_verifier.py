@@ -1428,3 +1428,28 @@ async def test_saved_finding_does_not_change_the_assigned_deep_verification_flow
     assert "triggering input or state" in directions
     assert "observable consequence" in directions
     assert "smallest supported correction" in directions
+
+
+async def test_yield_reuses_only_preparation_and_rechecks_immutable_tree(frozen, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from mira.core import saved_finding_verifier as verifier
+    from mira.core.citation_recovery import FindingTurnYield, PreparedEvidence
+
+    monkeypatch.setattr(verifier, "prepared_evidence", PreparedEvidence())
+    state = SimpleNamespace(key="same-candidate", metrics={})
+    monkeypatch.setattr(verifier.CitationRecovery, "open", AsyncMock(return_value=state))
+    prepare = Mock(wraps=verifier._initial_evidence)
+    pin = Mock(wraps=verifier._pinned_trees)
+    monkeypatch.setattr(verifier, "_initial_evidence", prepare)
+    monkeypatch.setattr(verifier, "_pinned_trees", pin)
+    page = AsyncMock(side_effect=FindingTurnYield)
+    monkeypatch.setattr(verifier, "_grade", page)
+    for key in ("same-candidate", "same-candidate", "new-policy"):
+        state.key = key
+        with pytest.raises(FindingTurnYield):
+            await verify(frozen, candidate(), AsyncMock(), {"changed_paths": {ANCHOR: None}})
+    assert pin.call_count == page.await_count == 3
+    assert prepare.call_count == 2
+    assert state.metrics["reused_preparation"] == 1
