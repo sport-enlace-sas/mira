@@ -49,7 +49,7 @@ from mira.models import PRInfo, ReviewComment
 
 _SOURCE_BUDGET = 18_000
 _OPERATION_TIMEOUT = 18 * 60
-_EVIDENCE_POLICY = "reachable-behavior-v5"
+_EVIDENCE_POLICY = "reachable-behavior-v6"
 _MAX_LOOKUP_QUESTIONS = 4
 _TEST_QUESTION = re.compile(r"\b(?:tests?|pruebas?|specs?|casos?)\b", re.I)
 _HISTORICAL_CLAIM = re.compile(
@@ -574,7 +574,7 @@ def _inspect(
         hits = focused[tree.repository] = {}
         search = [*terms, *sorted(selectors)] if own and selectors else terms
         if behavior:
-            search = list(dict.fromkeys([*search, *behavior.names]))
+            search = list(dict.fromkeys([*search, *behavior.names, *behavior.fields]))
             explicit.update(behavior.paths(tree.repository))
         for path, source in tree.matches(search, linked | explicit):
             if behavior:
@@ -740,7 +740,9 @@ def _inspect(
     return refs, limited
 
 
-def _initial_evidence(trees, finding, request, history, changed_paths=None, discussions=None):
+def _initial_evidence(
+    trees, finding, request, history, changed_paths=None, discussions=None, *, managed=False
+):
     tree = trees[0][1]
     anchor = tree.read(finding.path) or ""
     units = select_units(tree, finding.path, anchor, [finding.line], "", set(), target=True)
@@ -781,11 +783,20 @@ def _initial_evidence(trees, finding, request, history, changed_paths=None, disc
     )
     if behavior:
         behavior.finish(trees)
-        first_page = next(unit_pages(behavior.ordered()), None)
+        # Pack the anchor, related consumers and tests together when they
+        # fit. A small dossier should not need a second inference just to
+        # deliver the tail of the first 10k characters.
+        first_page = (
+            next(unit_pages(behavior.ordered(), budget=32_000), None)
+            if managed
+            else next(unit_pages(behavior.ordered()), None)
+        )
         if first_page and not first_page.fragment:
             # Anchor metadata must survive merging of source ranges in the same file.
             anchor_refs = [r for r in refs if r.kind == "anchor"]
-            refs = bounded_sources([*anchor_refs, *first_page.refs, *refs], _SOURCE_BUDGET)
+            refs = bounded_sources(
+                [*anchor_refs, *first_page.refs, *refs], 40_000 if managed else _SOURCE_BUDGET
+            )
             behavior.pages = 1
     return refs, limited, unit, behavior
 
@@ -852,7 +863,7 @@ async def _grade(
     first_page=False,
 ):
     directions = (
-        "Reachability v5. This is one saved candidate. The collection used static Git objects for the exact revision. "
+        "Reachability v6. This is one saved candidate. The collection used static Git objects for the exact revision. "
         "Trace the actual producer, guard, consumer and applicable tests. Identical symbols in unrelated "
         "modules do not prove a call chain. Tests are source evidence, not executed test results. "
         "For suspected credentials, distinguish a fixture/example from live use using its actual "
@@ -1123,6 +1134,17 @@ async def _follow_up(
     carry = row["carry"]
     limited = False
     guidance = behavior.guidance(trees[0][1].repository) if behavior else ""
+    # Replayed pages count too. A yield or process restart must not turn
+    # the next question into a fresh allowance. Leave one dependency check.
+    remaining = 5 if recovery else None
+
+    def exhausted():
+        return {
+            **row,
+            "disposition": "pending",
+            "budget_stop": "pages",
+            "reason": "Which additional caller, guard or test resolves this claim after the six-page verification limit?",
+        }
 
     def pages_for(source_units):
         if recovery:
@@ -1139,10 +1161,21 @@ async def _follow_up(
             decisions.add(row["disposition"])
         # Managed verifiers can read several contiguous units in one request.
         # Keep the same room for carried citations and the anchor as before.
-        for page in pages_for(behavior.ordered()):
+        direct = behavior.ordered()
+        if recovery:
+            direct = [
+                u for u in direct if not u.receipt(covered[u.repository, u.sha, u.path])["complete"]
+            ]
+        for page in pages_for(direct):
+            if remaining == 0:
+                row = exhausted()
+                limited = True
+                break
             dossier = bounded_sources([*page.refs, *carry, *original], dossier_budget)
             if not page.record(dossier, covered, offsets):
                 continue
+            if remaining is not None:
+                remaining -= 1
             behavior.pages += 1
             row = await _grade(
                 llm,
@@ -1161,12 +1194,17 @@ async def _follow_up(
             carry = bounded_sources([*row["carry"], *carry], 3000)
             if row["disposition"] != "pending":
                 decisions.add(row["disposition"])
-        if len(decisions) > 1:
+        if len(decisions) > 1 and not row.get("budget_stop"):
             row.update(
                 disposition="pending",
                 reason="Which caller or test resolves the conflicting evidence for this behavior?",
             )
-    while row["disposition"] == "pending":
+    while row["disposition"] == "pending" and not row.get("budget_stop"):
+        if remaining == 0:
+            # All direct units fit. A precise outstanding dependency question
+            # may still use the final, separately bounded package pass.
+            limited = True
+            break
         question = row["reason"]
         repeated = question in lookups
         if repeated:
@@ -1211,9 +1249,15 @@ async def _follow_up(
                 "lines or verbatim portions accompany later pages. Only supplied text is evidence. "
             )
         for page in pages_for(new_units) if new_units else [UnitPage([])]:
+            if remaining == 0:
+                row = exhausted()
+                limited = True
+                break
             dossier = bounded_sources([*page.refs, *carry, *supplement], dossier_budget)
             if not page.record(dossier, covered, offsets, supplement):
                 continue
+            if remaining is not None:
+                remaining -= 1
             row = await _grade(
                 llm,
                 indexing_llm,
@@ -1341,7 +1385,11 @@ async def recheck_pending_dependency(
     recovery=None,
 ):
     """Run the same final turn for live candidates and pinned evaluation replays."""
-    if row["disposition"] != "pending" or scope.get("missing_consumer_evidence"):
+    if (
+        row.get("budget_stop")
+        or row["disposition"] != "pending"
+        or scope.get("missing_consumer_evidence")
+    ):
         return row, None
     dependency = await asyncio.to_thread(
         dependency_sources,
@@ -1506,6 +1554,7 @@ async def verify_saved_finding(
                 history,
                 scope.get("changed_paths"),
                 thread_history,
+                managed=recovery is not None,
             )
         else:
             recovery.metrics["reused_preparation"] = 1
@@ -1714,6 +1763,8 @@ async def verify_saved_finding(
         side=side,
         unit_receipts=receipts,
     )
+    if row.get("budget_stop"):
+        result["budget_stop"] = row["budget_stop"]
     if row.get("reachability"):
         result["reachability"] = row["reachability"]
     if dependency and dependency.record:

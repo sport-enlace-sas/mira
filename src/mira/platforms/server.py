@@ -295,7 +295,10 @@ async def _run_cancellable_review(
     async def read_live() -> PRInfo | None:
         nonlocal publication_verified, live_read_verified
         try:
-            return await asyncio.wait_for(provider.get_pr_info(job.pr_url), timeout=10)
+            # Keep the poll in the monitor task. On Python 3.11 wait_for
+            # may return a just-completed child and lose concurrent shutdown.
+            async with asyncio.timeout(10):
+                return await provider.get_pr_info(job.pr_url)
         except Exception as exc:
             if captured is None:
                 raise

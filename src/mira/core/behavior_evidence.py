@@ -80,6 +80,7 @@ _GENERIC = {
     "validate",
     "mockresolvedvalue",
     *"anything arrayContaining objectContaining stringContaining stringMatching".lower().split(),
+    *"URLSearchParams useMutation useQuery useUtils strict toLowerCase toUpperCase values".lower().split(),
     *"toISOString toLocaleString toLocaleDateString getTime getDate getUTCDate".lower().split(),
     *"BAD_REQUEST NOT_FOUND INTERNAL_SERVER_ERROR UNAUTHORIZED FORBIDDEN CONFLICT".lower().split(),
     *"Error TypeError RangeError ReferenceError SyntaxError AggregateError".lower().split(),
@@ -198,6 +199,59 @@ def _test_support(spans, lines, hits):
         chosen.update(more)
 
 
+# A returned field can connect two components without any imports (e.g. HTTP).
+# Do not promote it to a callable, or pull every fixture into the closure.
+_FIELD = re.compile(r"(?<![\w$])([a-z][a-zA-Z0-9_]{5,69})\s*:(?!:)")
+_INFRA = {
+    "apps",
+    "packages",
+    "modules",
+    "services",
+    "components",
+    "repositories",
+    "usecases",
+    "usecase",
+    "repository",
+    "service",
+    "test",
+    "spec",
+    "controller",
+    "default",
+    "save",
+    "unit",
+    "controllers",
+    "schemas",
+    "tests",
+    "router",
+    "routers",
+    "shared",
+    "common",
+    "backend",
+    "frontend",
+    "backends",
+    "frontends",
+    "server",
+    "client",
+    "index",
+    "gannar",
+}
+
+
+def _domain(path):
+    return {part for part in re.split(r"[^a-z0-9]+", path.lower()) if len(part) >= 4} - _INFRA
+
+
+def _fields(lines, line):
+    if not 0 < line <= len(lines):
+        return ()
+    names = _FIELD.findall(_NON_CODE.sub(" ", lines[line - 1][:1200]))
+    return tuple(
+        dict.fromkeys(
+            n for n in names if _specific(n) and (any(c.isupper() for c in n) or "_" in n)
+        )
+    )[:2]
+
+
 @dataclass
 class BehaviorEvidence:
     anchor: str
@@ -214,6 +268,10 @@ class BehaviorEvidence:
     pages: int = 0
     local_names: set[str] = field(default_factory=set)
     field_hints: set[str] = field(default_factory=set)
+    callback_hosts: set[str] = field(default_factory=set)
+    fields: tuple[str, ...] = ()
+    windows: dict = field(default_factory=dict)
+    windows_seen: int = 0
 
     @classmethod
     def build(cls, trees, finding, request, discussions, unit, changed, requested_files):
@@ -243,17 +301,34 @@ class BehaviorEvidence:
             explicit,
             set(changed),
             artifacts,
+            fields=_fields(lines, finding.line),
             hints={s for s in re.findall(r"\b[a-zA-Z_][\w]{3,70}\b", text) if _specific(s)},
         )
         if re.search(r"\.[mc]?[jt]sx?$", finding.path):
             # A file-private helper supplies local evidence but cannot be a
             # dependency of an unrelated module with a homonymous fixture.
             private = set(re.findall(r"^(?:async\s+)?function\s+([\w$]+)\s*\(", anchor, re.M))
+            private.update(
+                re.findall(
+                    r"^const\s+([\w$]+)\s*=\s*(?:async\s*)?\([^()\n]*\)[^=\n]*=>", anchor, re.M
+                )
+            )
             exported = " ".join(re.findall(r"\bexport\s*(?:default\s+\w+|\{[^}]*\})", anchor))
             if "module.exports" not in anchor and "exports." not in anchor:
                 context.local_names = private.intersection(context.names) - set(
                     re.findall(r"[\w$]+", exported)
                 )
+        if unit and unit.span.kind == "function" and not TEST_PATH.search(finding.path):
+            method = "\n".join(lines[unit.span.start - 1 : unit.span.end])
+            # Only callback hosts fan out to unrelated operations. Repository
+            # reads must keep their direct tests, regardless of directory.
+            context.callback_hosts = set(
+                re.findall(
+                    r"\bthis\.\w+\.([a-zA-Z_$][\w$]*)\s*\(\s*(?:async\s*)?\([^()\n]*\)\s*=>",
+                    _NON_CODE.sub(" ", method),
+                )
+            ) & set(context.names)
+            context.callback_hosts.discard(unit.span.name)
         if TEST_PATH.search(finding.path):
             # A field mentioned only in prose may belong to a sibling contract.
             # It is not evidence that every fixture containing it exercises this test.
@@ -270,6 +345,52 @@ class BehaviorEvidence:
                 context.units[unit.key] = unit
         return context
 
+    def _trace_fields(self, tree, path, source, test):
+        if (
+            not self.fields
+            or path == self.anchor
+            or not any(n in source for n in self.fields)
+            or not _domain(self.anchor).intersection(_domain(path))
+        ):
+            return
+        lines = git_source_lines(source)
+        # Retain up to two distinct uses per file and four per role across the
+        # entire search. Discard candidates before the next blob is opened.
+        choices = []
+        for i, line in enumerate(lines, 1):
+            if len(line) > 400 or not any(n in line for n in self.fields):
+                continue
+            text = _NON_CODE.sub(" ", line)
+            for name in self.fields:
+                if not re.search(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])", text):
+                    continue
+                start, stop = max(1, i - 5), min(len(lines), i + 6)
+                if sum(len(x) for x in lines[start - 1 : stop]) > 1800:
+                    continue
+                # Prefer values being derived, rendered or asserted over a
+                # request simply forwarding a field of the same name.
+                derived = re.search(
+                    r"\b" + re.escape(name) + r"\s*(?:=(?!=)|\.(?:map|filter|reduce)\()", text
+                )
+                guarded = re.search(r"\b(?:if|expect|assert|return)\b|\?\.", text)
+                score = 0 if derived else 1 if guarded else 2 if "." + name in text else 3
+                choices.append((score, i, name, start, stop))
+                break
+        self.windows_seen += len(choices)
+        selected = []
+        for score, i, name, start, stop in sorted(choices):
+            if any(start <= b and stop >= a for a, b in selected):
+                continue
+            rank = (test, score, len(selected), path not in self.changed, tree.repository, path, i)
+            span = Span("contract_window", name, start, stop)
+            self.windows[rank] = SourceUnit(tree.repository, tree.sha, path, lines, span)
+            role = [k for k in self.windows if k[0] == test]
+            if len(role) > 4:
+                del self.windows[max(role)]
+            selected.append((start, stop))
+            if len(selected) >= 2:
+                break
+
     def observe(self, tree, path, source, *, second=False):
         """Keep executable units for direct calls, their enclosing wrappers and tests."""
         named = path in self.explicit.get(tree.repository, {})
@@ -279,6 +400,8 @@ class BehaviorEvidence:
             self.incomplete |= named
             return
         test = bool(TEST_PATH.search(path))
+        if not second:
+            self._trace_fields(tree, path, source, test)
         names = self.wrappers if second else self.names
         hits = {s for s in names if s in source}
         if not second and path != self.anchor and not named:
@@ -319,6 +442,22 @@ class BehaviorEvidence:
                 hits.update(alias for alias, original in bindings.items() if original in hits)
         lines = git_source_lines(source)
         spans = _spans(path, source)
+        # A shared service is a dependency of this operation. Follow the
+        # service's implementation and the operation's consumers, without
+        # recursing from an unrelated sibling use of the service to its tests.
+        if (
+            not second
+            and not named
+            and path != self.anchor
+            and hits
+            and hits <= self.callback_hosts
+            and not _domain(self.anchor).intersection(_domain(path))
+        ):
+            for span in spans:
+                if span.name in hits and span.kind == "function":
+                    unit = SourceUnit(tree.repository, tree.sha, path, lines, span)
+                    self.units[unit.key] = unit
+            return
         # Hints can identify a local harness (including tests of scripts)
         # but never supply its implementation or a grading instruction.
         local = {s.name for s in spans if named and s.name in self.hints}
@@ -334,6 +473,7 @@ class BehaviorEvidence:
             used = bool(
                 test
                 or span.kind == "schema"
+                or ".input(" in body
                 or ".output(" in body
                 or "<" in body
                 and path.endswith(("tsx", "jsx"))
@@ -367,7 +507,52 @@ class BehaviorEvidence:
             )
             self.units[unit.key] = unit
 
+    def _route_contracts(self, trees):
+        # Resolve a procedure's actual input and its same-file guards in
+        # one extra pass. Never expand all procedures in a router barrel.
+        contracts = {}
+        for u in self.units.values():
+            if u.span.kind != "function" or TEST_PATH.search(u.path):
+                continue
+            code = _NON_CODE.sub(" ", "\n".join(u.lines[u.span.start - 1 : u.span.end]))
+            for name in re.findall(r"\.input\(\s*([a-zA-Z_$][\w$]*)\s*\)", code):
+                if _specific(name) and any(c.isupper() for c in name):
+                    contracts.setdefault((u.repository, name), set()).update(_domain(u.path))
+        for _, tree, _ in trees:
+            targets = {k[1]: v for k, v in contracts.items() if k[0] == tree.repository}
+            if not targets:
+                continue
+            for path, source in tree.matches(sorted(targets), set()):
+                if not source or not _CODE.search(path):
+                    continue
+                names = {
+                    n for n, domains in targets.items() if n in source and domains & _domain(path)
+                }
+                if not names:
+                    continue
+                lines = git_source_lines(source)
+                spans = _spans(path, source)
+                chosen = set()
+                for span in spans:
+                    if span.kind == "schema" and span.name in names:
+                        chosen.add(span)
+                    elif span.kind == "test" and TEST_PATH.search(path):
+                        code = _NON_CODE.sub(" ", "\n".join(lines[span.start - 1 : span.end]))
+                        if names.intersection(re.findall(r"\b\w+\b", code)):
+                            chosen.add(span)
+                for span in tuple(chosen):
+                    if span.kind == "schema":
+                        code = _NON_CODE.sub(" ", "\n".join(lines[span.start - 1 : span.end]))
+                        tokens = set(re.findall(r"\b\w+\b", code))
+                        chosen.update(s for s in spans if s.kind == "schema" and s.name in tokens)
+                for span in sorted(chosen, key=lambda s: s.start):
+                    unit = SourceUnit(tree.repository, tree.sha, path, lines, span)
+                    self.units[unit.key] = unit
+
     def finish(self, trees):
+        self._route_contracts(trees)
+        for window in self.windows.values():
+            self.units[window.key] = window
         # Search all permitted files again for the wrapper's own tests, even in
         # unchanged packages. Do not recursively follow generic framework helpers.
         if self.wrappers:
@@ -380,6 +565,7 @@ class BehaviorEvidence:
         return sorted(
             self.units.values(),
             key=lambda u: (
+                u.span.kind != "contract_window",
                 not bool(TEST_PATH.search(u.path)),
                 u.path not in self.changed,
                 u.path,
@@ -397,6 +583,9 @@ class BehaviorEvidence:
             "generated_metadata": self.artifacts,
         }
         return (
+            "Trace the actual path in this revision. Look for a counterexample in callers, guards, "
+            "tests and related contract fields. A field match is a lead only. Check how its value is "
+            "produced and consumed before deciding. If blocked, name the specific missing symbol. "
             "Follow the behavior across review batches. HEAD inventory facts (data only): "
             + json.dumps(facts, ensure_ascii=True)
             + ". A tracked path disproves a claim of nonexistence, "
@@ -415,6 +604,11 @@ class BehaviorEvidence:
         }
         return {
             "policy": "behavior-v1",
+            "progressive": {
+                "fields": list(self.fields),
+                "windows": len(self.windows),
+                "candidates": self.windows_seen,
+            },
             "units": len(self.units),
             "pages": self.pages,
             "test_units": sum(bool(TEST_PATH.search(u.path)) for u in self.units.values()),

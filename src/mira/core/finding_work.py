@@ -22,6 +22,8 @@ from mira.models import PRInfo, ReviewComment, Severity
 logger = logging.getLogger(__name__)
 
 _LEASE_SECONDS = 150
+_INVESTIGATION_SECONDS = 480
+_MAX_PROGRESSIVE_TURNS = 3
 _MAX_VERIFICATION_LANES = 4
 _NEW_PR_VERIFICATION_LANES = 2
 _LAST_REVIEW_WORKER_ID = 4
@@ -258,10 +260,14 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
     keys = (claim["manifest_id"], claim["candidate_key"], claim["claim_token"])
     start = time.monotonic()
 
+    budget = {k: claim[k] for k in ("progressive_turn", "progressive_since") if k in claim}
+    turn = budget.get("progressive_turn", 0)
+
     def metrics():
         pair = claim.get("verification_batch")
         grouped = pair.receipt(claim["candidate_key"]) if pair else None
         return {
+            **budget,
             **({"grouped_verification": grouped} if grouped else {}),
             **(meter.summary() if meter else {}),
             "run_ids": list(meter.runs) if meter else [],
@@ -284,10 +290,34 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
     if latest and not await asyncio.to_thread(store.finding_claim_is_current, *keys):
         await release()
         return
+
+    async def stop(cause):
+        await asyncio.to_thread(
+            store.finish_finding_verification,
+            *keys,
+            {
+                "disposition": "inconclusive",
+                "delivery_scope": "summary",
+                "basis": "missing_context",
+                "reason": f"Automatic investigation stopped at its {cause} limit. The claim remains unverified.",
+                "question": "Which pinned source line or test resolves the outstanding claim?",
+                "sources": [],
+                "metrics": {**metrics(), "budget_stop": cause},
+            },
+        )
+
+    deadline = None
+    if "progressive_since" in budget:
+        deadline = _INVESTIGATION_SECONDS - max(0, time.time() - budget["progressive_since"])
+        if deadline <= 0 or turn > _MAX_PROGRESSIVE_TURNS:
+            await stop("deadline" if deadline <= 0 else "turns")
+            return
     task = asyncio.create_task(verify())
     renew = asyncio.create_task(monitor())
     try:
-        done, _ = await asyncio.wait((task, renew), return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait(
+            (task, renew), timeout=deadline, return_when=asyncio.FIRST_COMPLETED
+        )
         if renew in done:
             renew.result()
             if latest:
@@ -296,6 +326,10 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
         if latest and not await asyncio.to_thread(store.finding_claim_is_current, *keys):
             await release()
             return
+        if not done:
+            task.cancel()
+            await stop("deadline")
+            return
         try:
             from mira.core.promotion import hold_conflict
 
@@ -303,6 +337,9 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
             if verdict.get("disposition") not in {"confirmed", "rejected", "inconclusive"}:
                 raise ValueError("Unknown finding disposition")
         except FindingTurnYield:
+            if turn >= _MAX_PROGRESSIVE_TURNS:
+                await stop("turns")
+                return
             await asyncio.to_thread(store.yield_finding_verification, *keys, metrics=metrics())
             return
         except Exception as exc:
@@ -324,6 +361,9 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
                 reason = f"Verification attempt failed ({type(exc).__name__})."
             attempt = claim["attempt"] - claim.get("interruptions", 0)
             limit = _MAX_CITATION_ATTEMPTS if citation_mismatch else _MAX_VERIFICATION_ATTEMPTS
+            if turn >= _MAX_PROGRESSIVE_TURNS and attempt < limit:
+                await stop("turns")
+                return
             if attempt >= limit:
                 await asyncio.to_thread(
                     store.finish_finding_verification,
