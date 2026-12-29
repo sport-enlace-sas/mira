@@ -260,7 +260,16 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
     keys = (claim["manifest_id"], claim["candidate_key"], claim["claim_token"])
     start = time.monotonic()
 
-    budget = {k: claim[k] for k in ("progressive_turn", "progressive_since") if k in claim}
+    budget = {
+        k: claim[k]
+        for k in (
+            "progressive_turn",
+            "progressive_since",
+            "progressive_spent_ms",
+            "turn_started_at",
+        )
+        if k in claim
+    }
     turn = budget.get("progressive_turn", 0)
 
     def metrics():
@@ -308,7 +317,11 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
 
     deadline = None
     if "progressive_since" in budget:
-        deadline = _INVESTIGATION_SECONDS - max(0, time.time() - budget["progressive_since"])
+        # Time in the shared queue is reported separately. Time waiting
+        # for a model while holding this claim still consumes its budget.
+        prior = budget.get("progressive_spent_ms", 0) / 1000
+        entered = budget.get("turn_started_at", budget["progressive_since"])
+        deadline = _INVESTIGATION_SECONDS - prior - max(0, time.time() - entered)
         if deadline <= 0 or turn > _MAX_PROGRESSIVE_TURNS:
             await stop("deadline" if deadline <= 0 else "turns")
             return

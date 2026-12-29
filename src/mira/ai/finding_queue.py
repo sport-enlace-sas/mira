@@ -654,9 +654,13 @@ class FindingVerificationQueue:
         # The due predicate admits running candidates only after lease expiry.
         # Recover interrupted work before same-severity siblings. A voluntary
         # yield makes it queued again, so ordinary rotation resumes immediately.
+        # Within a PR, do not strand paid pages behind an entire manifest.
+        # Preserve rotation for recent continuations and the cross-PR turn.
+        accelerated = review_limits.verify_fast() and lane == "current"
         resume = (
-            "CASE WHEN c.status='running' THEN -1 WHEN c.attempt=1 THEN 0 ELSE 1 END,"
-            if review_limits.verify_fast() and lane == "current"
+            "CASE WHEN c.status='running' THEN -1 WHEN c.attempt=1 OR "
+            "(c.attempt>1 AND c.available_at<=?) THEN 0 ELSE 1 END,"
+            if accelerated
             else "CASE WHEN c.attempt>0 THEN 0 ELSE 1 END,"
         )
         # GitHub may change the current pair between choosing a turn and a row.
@@ -678,7 +682,18 @@ class FindingVerificationQueue:
                 + "c.available_at,c.position "
                 "LIMIT 1" + self._finding_lock(" OF c SKIP LOCKED")
             ),
-            (repository, number, now, now, *active_lease, head, base, base, current_rank),
+            (
+                repository,
+                number,
+                now,
+                now,
+                *active_lease,
+                head,
+                base,
+                base,
+                current_rank,
+                *((now - 90,) if accelerated else ()),
+            ),
         )
         row = cur.fetchone()
         if row is not None:
@@ -747,29 +762,38 @@ class FindingVerificationQueue:
                     "UPDATE ai_finding_attempts SET outcome='lease_expired',finished_at=? "
                     "WHERE manifest_id=? AND candidate_key=? AND attempt=?"
                 ),
-                (now, manifest_id, key, attempt),
+                (min(lease_until, now), manifest_id, key, attempt),
             )
         token = uuid4().hex
         attempt += 1
         interruptions = 0
         since = now
+        spent = 0.0
         turn = 1
         if attempt > 1:
             cur.execute(
                 self.sql(
-                    "SELECT outcome,started_at,metrics FROM ai_finding_attempts WHERE manifest_id=? AND candidate_key=? "
+                    "SELECT outcome,started_at,finished_at,metrics FROM ai_finding_attempts WHERE manifest_id=? AND candidate_key=? "
                 ),
                 (manifest_id, key),
             )
-            for outcome, started, raw in cur.fetchall():
+            for outcome, started, finished, raw in cur.fetchall():
                 interruptions += int(outcome in ("superseded", "yielded", "lease_expired"))
                 # Grandfather work from previous policies. An expired lease
                 # still counts even if the worker died before recording costs.
                 if outcome != "superseded" and "progressive_since" in json.loads(raw):
+                    # Include preparation, session waits and inference, never
+                    # a sibling's work between release and reacquisition.
+                    spent += max(0, (finished or now) - started)
                     since = min(since, started)
                     turn += 1
         budget = (
-            {"progressive_since": since, "progressive_turn": turn}
+            {
+                "progressive_since": since,
+                "progressive_turn": turn,
+                "progressive_spent_ms": round(spent * 1000),
+                "turn_started_at": now,
+            }
             if review_limits.verify_fast()
             else {}
         )

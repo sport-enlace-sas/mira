@@ -498,3 +498,35 @@ async def test_progressive_budget_stops_a_stalled_provider_and_repeated_yields(m
     assert store.finish_finding_verification.call_args.args[3]["metrics"]["budget_stop"] == "turns"
     store.yield_finding_verification.assert_not_called()
     store.retry_finding_verification.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_resumed_deadline_counts_active_time_and_keeps_a_hard_stop():
+    import time
+
+    from mira.core.finding_work import process_claim
+
+    store = MagicMock()
+    now = time.time()
+    claim = {
+        "manifest_id": "m",
+        "candidate_key": "k",
+        "claim_token": "t",
+        "attempt": 2,
+        "progressive_since": now - 650,
+        "progressive_turn": 2,
+        "progressive_spent_ms": 90000,
+        "turn_started_at": now,
+    }
+    verify = AsyncMock(
+        return_value={"disposition": "rejected", "reason": "Pinned caller rejects this value."}
+    )
+    await process_claim(store, claim, verify)
+    verify.assert_awaited_once()
+    assert store.finish_finding_verification.call_args.args[3]["disposition"] == "rejected"
+    claim["progressive_spent_ms"] = 480000
+    await process_claim(store, claim, verify)
+    verify.assert_awaited_once()
+    assert (
+        store.finish_finding_verification.call_args.args[3]["metrics"]["budget_stop"] == "deadline"
+    )

@@ -973,3 +973,27 @@ def test_progressive_clock_survives_yield_and_worker_loss(stores, monkeypatch):
     third = stores[1].claim_finding_verification(lane="current")
     assert first["progressive_since"] == second["progressive_since"] == third["progressive_since"]
     assert third["progressive_turn"] == 3 and third["interruptions"] == 2
+
+
+def test_resumed_verification_pays_for_its_turns_and_not_another_pr(stores, monkeypatch):
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    store = stores[0]
+    completed_job(store, "work", job=97, number=31, head="a", candidates=("busy", "peer"))
+    store.attach_finding_delivery("work", comment_id=98)
+    for i in range(2):
+        claim = store.claim_finding_verification(lane="current", lease_seconds=150)
+        assert claim["candidate_key"] == "busy"
+        clock[0] += 60
+        assert store.yield_finding_verification(
+            "work", "busy", claim["claim_token"], metrics={"progressive_since": 1000}
+        )
+    clock[0] += 540
+    resumed = stores[1].claim_finding_verification(lane="current")
+    assert resumed["candidate_key"] == "busy"
+    assert resumed["progressive_turn"] == 3
+    assert resumed["progressive_spent_ms"] == 120000
+    assert resumed["queue_wait_ms"] == 540000
+    assert resumed["progressive_since"] == 1000
+    assert store.claim_finding_verification(lane="current")["candidate_key"] == "peer"
