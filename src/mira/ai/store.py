@@ -714,7 +714,7 @@ class AIStore(FindingThreadOutbox):
         )
         now = time.time()
         recovered = 0
-        pending = {}
+        pending: dict[str, list[tuple[str, str, dict]]] = {}
         for ident, created, raw, job_status in rows:
             run = json.loads(raw)
             owner = run.get("owner_id", "")
