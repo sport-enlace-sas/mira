@@ -496,6 +496,15 @@ class AccountRouter:
         while True:
             keys = sorted(route.identities | {route.capacity_key})
             choices = [tuple(f"account-inference:{key}:{slot}" for key in keys) for slot in slots]
+            if route.connection["provider"] == "codex-cli":
+                from mira.core.review_limits import dynamic_scaling
+
+                if dynamic_scaling():
+                    # A second account or a rolling replica cannot multiply the deployment ceiling.
+                    choices = [
+                        (*choice, f"codex-pool:{slot}")
+                        for slot, choice in zip(slots, choices, strict=True)
+                    ]
             async with inference_slots(self.store, choices, wait=route.wait_for_slot) as index:
                 current = await asyncio.to_thread(
                     self.store.credential_capacity, route.credential_id, ""

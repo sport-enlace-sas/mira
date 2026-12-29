@@ -653,7 +653,7 @@ async def supervise_finding_verification(store, app_auth):
         if dynamic and runtime.scaling and available:
             # Prepare a bounded number of candidates independently of inference.
             # Reserve one lane for first service when possible.
-            total = min(max_regular, max(available, runtime.capacity.workers))
+            total = min(max_regular, runtime.capacity.workers)
             return total, 0
         # These lanes admit evidence work for newly arrived PRs. Managed
         # inference still uses the existing account leases and fair turns.
@@ -672,10 +672,28 @@ async def supervise_finding_verification(store, app_auth):
         new_pr_lane = slot >= max_regular
         while True:
             try:
+                if dynamic:
+                    regular, _ = await available_lanes()
+                    if slot >= regular:
+                        await asyncio.sleep(3)
+                        continue
                 # Database session locks bound verification concurrency across replicas.
                 async with store.session_lock(f"finding-verification-lane-{slot}"):
                     while True:
                         regular, new_pr = await available_lanes()
+                        if dynamic:
+                            live = current()
+                            if slot >= regular or (
+                                live is not None and slot >= live.capacity.workers
+                            ):
+                                # Release idle session locks when the supervisor scales down.
+                                capacity_checked_local = time.monotonic()
+                                if (
+                                    capacity_checked_local - capacity_checked
+                                    < _CAPACITY_REFRESH_SECONDS
+                                ):
+                                    await asyncio.sleep(1)
+                                break
                         if slot >= (new_pr + max_regular if new_pr_lane else regular):
                             await asyncio.sleep(3)
                             continue

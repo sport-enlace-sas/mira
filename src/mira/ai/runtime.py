@@ -88,10 +88,11 @@ class _RouteUnavailable(Exception):
 def configure(store: AIStore) -> AIRuntime:
     global _runtime
     if _runtime is None or _runtime.store.db is not store.db:
+        policy = load_config().review
         _runtime = AIRuntime(
             store,
-            codex_parallel_requests=load_config().review.codex_parallel_requests,
-            queue_workers=load_config().review.queue_workers,
+            codex_parallel_requests=policy.codex_parallel_requests,
+            queue_workers=policy.queue_workers,
         )
     return _runtime
 
@@ -563,6 +564,8 @@ class FlowProvider:
 
     def _publish_run(self, run: dict) -> None:
         run["updated_at"] = time.time()
+        if self.runtime.scaling:
+            self.runtime.capacity.observe(run, time.monotonic())
         trace = self.shared.get("audit_trace")
         if trace is not None:
             trace.observe(run)

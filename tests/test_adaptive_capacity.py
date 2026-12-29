@@ -135,3 +135,23 @@ def test_pressure_uses_only_ready_work_and_real_quota(tmp_path, monkeypatch, ena
         assert _signals(store) == (0, None, True)
     finally:
         db._sqlite_conn.close()
+
+
+def test_pressure_ignores_narrative_and_deduplicates_waiting_accounts():
+    controller = Capacity(8, 8)
+    step = {"result": "running", "phase": "waiting_for_session", "provider": "codex-cli"}
+    run = {"id": "one", "status": "running", "steps": [step], "scenario": "review"}
+    controller.observe(run, 1.0)
+    controller.observe(run, 17.0)
+    controller.observe(dict(run, id="report", scenario="walkthrough"), 18.0)
+    assert controller.delays(120.0) == [119.0]
+    controller.observe(dict(run, status="cancelled"), 122.0)
+    assert not controller.delays(123.0)
+
+
+def test_current_worker_without_a_number_can_restore_a_frozen_version(monkeypatch):
+    from mira.config import ReviewConfig
+    from mira.platforms.server import _current_only
+
+    monkeypatch.delenv("MIRA_LATEST_ONLY", raising=False)
+    assert not _current_only(ReviewConfig(queue_workers=8), None)

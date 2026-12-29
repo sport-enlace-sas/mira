@@ -43,6 +43,7 @@ class Capacity:
         self._admitted = 0
         self._changed = asyncio.Event()
         self._active: dict[object, float] = {}
+        self._waiting: dict[str, float] = {}
         self._intervals: deque[tuple[float, float, bool]] = deque()
         self._waits: deque[tuple[float, float]] = deque()
         self._checked = time.monotonic()
@@ -74,6 +75,25 @@ class Capacity:
         finally:
             self._admitted -= 1
             self._changed.set()
+
+    def observe(self, run: dict, now: float) -> None:
+        # Follow the logical invocation across account races, not each ticket.
+        step = run["steps"][-1] if run.get("steps") else {}
+        if (
+            run.get("status") == "running"
+            and not run.get("finished_at")
+            and step.get("provider") == "codex-cli"
+            and step.get("result") == "running"
+            and step.get("phase") == "waiting_for_session"
+            and step.get("priority") != "background"
+            and run.get("scenario") in {"review", "security", "self_critique", "fix_verification"}
+        ):
+            self._waiting.setdefault(run["id"], now)
+        else:
+            self._waiting.pop(run["id"], None)
+
+    def delays(self, now: float) -> list[float]:
+        return [now - started for started in self._waiting.values()]
 
     def start(self, now: float, wait_ms: int) -> object:
         token = object()
@@ -207,15 +227,38 @@ def _signals(store) -> tuple[int, float | None, bool]:
         for c in group
         if not c.get("paused") and c["status"] == "ready" and c["auth_mode"] == "session"
     }
-    readings = [
-        s["remaining_percent"] for s in store.account_capacities(accounts, "", now=now).values()
-    ]
+    from mira.ai.session_usage import ROUTING_RESERVE_PERCENT
+
+    review_flow = store.assignments().get("review")
+    models = (
+        {n["model"] for n in store.flow(review_flow)["nodes"] if n["connection_id"] in ids}
+        if review_flow
+        else set()
+    )
+    readings = []
+    for model in sorted(models):
+        for report in store.account_capacities(
+            accounts, model, now=now, reserve_percent=ROUTING_RESERVE_PERCENT
+        ).values():
+            readings.append(0 if report.get("blocked_until") else report["remaining_percent"])
     quota = min(readings) if readings and None not in readings else None
     return (
         review + waiting,
         quota,
         healthy and time.monotonic() - started < 2 and _resources_available(),
     )
+
+
+def _persist(store, snapshot: dict) -> None:
+    with store.transaction(write=True) as cur:
+        if store.db._backend == "postgres":
+            cur.execute("SET LOCAL statement_timeout = '3s'")
+        cur.execute(
+            store.sql(
+                "INSERT INTO ai_state(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data"
+            ),
+            ("review-capacity", json.dumps(snapshot)),
+        )
 
 
 async def supervise_capacity() -> None:
@@ -232,13 +275,8 @@ async def supervise_capacity() -> None:
             pending, quota, healthy = await asyncio.wait_for(
                 asyncio.to_thread(_signals, runtime.store), 10
             )
-            delays = [
-                seconds
-                for turns in runtime._review_turns.values()
-                if turns.capacity > 1
-                for seconds in turns.waiting_seconds()
-            ]
             now = time.monotonic()
+            delays = controller.delays(now)
             pressure = controller.sample(now, delays, pending, quota, healthy and github_healthy())
             action = controller.update(pressure, now)
             runtime.apply_capacity()
@@ -250,7 +288,7 @@ async def supervise_capacity() -> None:
                 ts=time.time(),
             )
             logger.info("Adaptive review capacity %s", snapshot)
-            await asyncio.to_thread(runtime.store.set_state, "review-capacity", snapshot)
+            await asyncio.wait_for(asyncio.to_thread(_persist, runtime.store, snapshot), 5)
         except Exception as error:
             controller.limit(time.monotonic())
             runtime.apply_capacity()

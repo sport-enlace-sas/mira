@@ -57,10 +57,6 @@ class ReviewTurns:
         self.capacity = capacity
         self._grant()
 
-    def waiting_seconds(self) -> list[float]:
-        now = self._clock()
-        return [now - started for ticket, started in self._queued.items() if not ticket.done()]
-
     @property
     def owner(self) -> asyncio.Future | None:
         return next(iter(self._active), None)

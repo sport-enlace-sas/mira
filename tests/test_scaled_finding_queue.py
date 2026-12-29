@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from mira.core import review_limits
 from mira.core.finding_batch import FindingPair
 from tests import test_finding_batch as batch
 from tests import test_finding_queue as queue
@@ -18,7 +17,7 @@ stores = queue.stores
 
 @pytest.fixture(autouse=True)
 def scaled(monkeypatch):
-    monkeypatch.setattr(review_limits, "dynamic_scaling", lambda: True, raising=False)
+    monkeypatch.setenv("MIRA_DYNAMIC_SCALING", "1")
     monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
     monkeypatch.setenv("MIRA_LATEST_ONLY", "1")
 

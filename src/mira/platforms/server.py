@@ -160,7 +160,7 @@ def _review_job_can_continue(
 
 
 def _current_only(policy: ReviewConfig, worker: int | None) -> bool:
-    return latest_only() or (policy.queue_workers >= 4 and worker < min(4, policy.queue_workers))
+    return latest_only() or (policy.queue_workers >= 4 and worker in (1, 2, 3))
 
 
 def _recover_manual_branch(captured: PRInfo, live: PRInfo) -> PRInfo:
@@ -576,6 +576,8 @@ async def _consume_review_jobs(
             )
             and (claimed + 1) % 5 == 0
         )
+        if worker > 4 and (runtime is None or worker > runtime.capacity.workers):
+            continue
         job = _app_db.claim_next_review_job(
             prefer_history=prefer_history,
             current_only=current_only,
