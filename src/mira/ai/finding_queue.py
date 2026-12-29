@@ -49,6 +49,11 @@ CREATE TABLE IF NOT EXISTS ai_finding_pr_turns (
  turn_in_cycle INTEGER NOT NULL, PRIMARY KEY(repository,pr_number)
 );
 CREATE INDEX IF NOT EXISTS ai_finding_last_pr_turn ON ai_finding_pr_turns(last_turn);
+CREATE TABLE IF NOT EXISTS ai_finding_current_turns (
+ repository TEXT NOT NULL, pr_number INTEGER NOT NULL, last_turn BIGINT NOT NULL,
+ phase INTEGER NOT NULL, PRIMARY KEY(repository,pr_number)
+);
+CREATE INDEX IF NOT EXISTS ai_finding_last_current_turn ON ai_finding_current_turns(last_turn);
 CREATE TABLE IF NOT EXISTS ai_finding_candidates (
  manifest_id TEXT NOT NULL REFERENCES ai_finding_groups(manifest_id), candidate_key TEXT NOT NULL,
  position INTEGER NOT NULL, candidate_data TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
@@ -80,6 +85,11 @@ _IDENTITY_FIELDS = ("job_id", "repository", "pr_number", "base_sha", "head_sha")
 _PUBLICATION_INTERVAL = 30
 _PUBLICATION_LEASE = 300
 _HISTORY_TURN_INTERVAL = 5
+_RESUME_PRIORITY_SECONDS = 8 * 60
+_FINDING_COLUMNS = (
+    "c.manifest_id,g.job_id,g.context_data,c.candidate_key,c.candidate_data,"
+    "c.attempt,c.status,c.available_at,c.lease_until"
+)
 _FINDING_DUE = (
     "((c.status='queued' AND c.available_at<=?) OR (c.status='running' AND c.lease_until<=?))"
 )
@@ -573,7 +583,90 @@ class FindingVerificationQueue:
         with self.transaction() as cur:
             return self._other_waiting(cur, manifest_id, time.time())
 
+    def _record_finding_turn(self, cur, repository, number, next_turn):
+        cur.execute(
+            self.sql(
+                "INSERT INTO ai_finding_pr_turns(repository,pr_number,last_turn,turn_in_cycle) "
+                "VALUES(?,?,(SELECT COALESCE(MAX(last_turn),0)+1 FROM ai_finding_pr_turns),?) "
+                "ON CONFLICT(repository,pr_number) DO UPDATE SET last_turn=excluded.last_turn,"
+                "turn_in_cycle=excluded.turn_in_cycle"
+            ),
+            (repository, number, next_turn),
+        )
+
+    def _scaled_current_turn(self, cur, now: float) -> tuple | None:
+        """Reserve alternate live turns for the least recently served PR.
+
+        Only successful regular claims advance this clock. New-PR and history
+        workers cannot consume the fair turns, even across replicas or restarts.
+        The outer transaction serializes selection, counters and both leases.
+        """
+        # Phase 0 favors severity, 1 resumes, 2 unstarted work, 3 oldest due
+        # regardless of severity. Age from the first attempt, so releasing a
+        # turn cannot reset priority. Never take the protected first/old slots.
+        urgent = (
+            "COALESCE(s.phase,0) IN (0,1) AND c.attempt>0 AND EXISTS ("
+            "SELECT 1 FROM ai_finding_attempts a WHERE a.manifest_id=c.manifest_id "
+            "AND a.candidate_key=c.candidate_key AND a.attempt=1 AND a.started_at<=?)"
+        )
+        cutoff = now - _RESUME_PRIORITY_SECONDS
+        due = "CASE WHEN c.status='running' THEN c.lease_until ELSE c.available_at END"
+        # Rank manifests before decoding candidate JSON. Both selections
+        # share one snapshot. Only the selected candidate receives a lock.
+        cur.execute(
+            self.sql(
+                "WITH chosen AS (SELECT g.manifest_id,clock.turn,COALESCE(s.phase,0) AS phase,"
+                "COALESCE(t.turn_in_cycle,0) AS history_turn FROM ai_finding_groups g "
+                "CROSS JOIN (SELECT COALESCE(MAX(last_turn),0)+1 AS turn FROM ai_finding_current_turns) clock "
+                "LEFT JOIN ai_finding_pr_turns t ON t.repository=g.repository AND t.pr_number=g.pr_number "
+                "LEFT JOIN ai_finding_current_turns s ON s.repository=g.repository AND s.pr_number=g.pr_number "
+                f"WHERE g.finished_count<g.candidate_count AND {_NOT_CANCELLED} AND {_current_group()} "
+                "AND EXISTS (SELECT 1 FROM ai_finding_candidates c WHERE c.manifest_id=g.manifest_id "
+                f"AND {_FINDING_DUE}) ORDER BY CASE WHEN (clock.turn & 1)=0 THEN 0 "
+                "WHEN EXISTS (SELECT 1 FROM ai_finding_candidates c WHERE c.manifest_id=g.manifest_id "
+                f"AND {_FINDING_DUE} AND {urgent}) THEN 0 "
+                "WHEN g.candidate_count-g.finished_count=1 THEN 1 "
+                "WHEN g.candidate_count-g.finished_count=2 THEN 2 ELSE 3 END,"
+                "COALESCE(t.last_turn,0),COALESCE(NULLIF(g.last_claimed_at,0),g.created_at),"
+                "g.created_at,g.manifest_id LIMIT 1) "
+                f"SELECT {_FINDING_COLUMNS},g.repository,g.pr_number,s.history_turn,s.phase,s.turn "
+                "FROM chosen s JOIN ai_finding_groups g ON g.manifest_id=s.manifest_id "
+                "JOIN ai_finding_candidates c ON c.manifest_id=s.manifest_id "
+                f"WHERE {_FINDING_DUE} ORDER BY CASE WHEN s.phase=3 THEN {due} ELSE 0 END,"
+                f"CASE WHEN {urgent} THEN 0 WHEN s.phase=1 AND c.attempt=0 THEN 2 "
+                "WHEN s.phase=2 AND c.attempt>0 THEN 2 ELSE 1 END,"
+                + self._severity_rank()
+                + f"CASE WHEN c.status='running' THEN 0 ELSE 1 END,{due},c.position LIMIT 1"
+                + self._finding_lock(" OF c SKIP LOCKED")
+            ),
+            (now, now, now, now, cutoff, now, now, cutoff),
+        )
+        row = cur.fetchone()
+        if row is None:
+            return None
+        repository, number, history_turn, phase, turn = row[-5:]
+        self._record_finding_turn(cur, repository, number, history_turn)
+        cur.execute(
+            self.sql(
+                "INSERT INTO ai_finding_current_turns(repository,pr_number,last_turn,phase) "
+                "VALUES(?,?,?,?) ON CONFLICT(repository,pr_number) DO UPDATE SET "
+                "last_turn=excluded.last_turn,phase=excluded.phase"
+            ),
+            (repository, number, turn, (phase + 1) % 4),
+        )
+        return row[:-5]
+
+    def _severity_rank(self) -> str:
+        severity = (
+            "json_extract(c.candidate_data,'$.severity')"
+            if self.db._backend == "sqlite"
+            else "c.candidate_data::jsonb->>'severity'"
+        )
+        return f"CASE {severity} WHEN 'BLOCKER' THEN 0 WHEN 'WARNING' THEN 1 ELSE 2 END,"
+
     def _claim_finding_turn(self, cur: Any, now: float, *, lane: str) -> tuple | None:
+        if lane == "current" and review_limits.dynamic_scaling():
+            return self._scaled_current_turn(cur, now)
         current = _current_group()
         scope_filter = {
             "any": "",
@@ -638,16 +731,7 @@ class FindingVerificationQueue:
         head, base = version[:2] if version and version[2] else ("", "")
         next_turn = (turn_in_cycle + 1) % _HISTORY_TURN_INTERVAL if lane == "any" else turn_in_cycle
         current_rank = 1 if next_turn == 0 else -1
-        candidate_severity = (
-            "json_extract(c.candidate_data,'$.severity')"
-            if self.db._backend == "sqlite"
-            else "c.candidate_data::jsonb->>'severity'"
-        )
-        priority = (
-            f"CASE {candidate_severity} WHEN 'BLOCKER' THEN 0 WHEN 'WARNING' THEN 1 ELSE 2 END,"
-            if lane in {"current", "new_current"}
-            else ""
-        )
+        priority = self._severity_rank() if lane in {"current", "new_current"} else ""
         # Give a fresh investigation one immediate continuation. After that,
         # rotate by ready time within its severity so a long investigation
         # cannot prevent its peers from ever receiving a first page.
@@ -667,7 +751,7 @@ class FindingVerificationQueue:
         # Recheck both the revision and the active lease before assigning it.
         cur.execute(
             self.sql(
-                "SELECT c.manifest_id,g.job_id,g.context_data,c.candidate_key,c.candidate_data,c.attempt,c.status,c.available_at,c.lease_until "
+                f"SELECT {_FINDING_COLUMNS} "
                 "FROM ai_finding_candidates c JOIN ai_finding_groups g ON g.manifest_id=c.manifest_id "
                 "WHERE g.repository=? AND g.pr_number=? AND g.finished_count<g.candidate_count AND "
                 + _FINDING_DUE
@@ -697,15 +781,7 @@ class FindingVerificationQueue:
         )
         row = cur.fetchone()
         if row is not None:
-            cur.execute(
-                self.sql(
-                    "INSERT INTO ai_finding_pr_turns(repository,pr_number,last_turn,turn_in_cycle) "
-                    "VALUES(?,?,(SELECT COALESCE(MAX(last_turn),0)+1 FROM ai_finding_pr_turns),?) "
-                    "ON CONFLICT(repository,pr_number) DO UPDATE SET last_turn=excluded.last_turn,"
-                    "turn_in_cycle=excluded.turn_in_cycle"
-                ),
-                (repository, number, next_turn),
-            )
+            self._record_finding_turn(cur, repository, number, next_turn)
         return row
 
     def claim_finding_verification(
@@ -726,12 +802,18 @@ class FindingVerificationQueue:
             if row is None:
                 return None
             claim = self._lease_candidate(cur, row, now, duration)
+            # Scaled regular lanes can share a first pass under load. Keep
+            # the dedicated admission lane limited to one candidate per PR.
             if (
                 group_related
                 and review_limits.verify_fast()
                 and lane in {"current", "new_current"}
                 and claim["attempt"] == 1
-                and not self._other_waiting(cur, claim["manifest_id"], now)
+                and (
+                    lane == "current"
+                    if review_limits.dynamic_scaling()
+                    else not self._other_waiting(cur, claim["manifest_id"], now)
+                )
             ):
                 from mira.core.finding_batch import pairing_key
 
