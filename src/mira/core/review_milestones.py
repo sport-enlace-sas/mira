@@ -41,6 +41,9 @@ async def record_publication(
     if not dynamic_scaling() or not manifest.get("id"):
         return
     queue = manifest.get("finding_queue") or {}
+    if queue.get("threads_pending"):
+        # The thread outbox increments generation and republishes on settlement.
+        return
     counts = manifest["counts"]
     complete = bool(
         checks_complete
@@ -51,7 +54,6 @@ async def record_publication(
         and not counts.get("failed")
         and not manifest.get("verification_pending")
         and not manifest.get("related_pending")
-        and not queue.get("threads_pending")
         and not queue.get("technical_blocks")
     )
     receipt = {

@@ -1,5 +1,7 @@
 from unittest.mock import MagicMock
 
+import pytest
+
 from mira.ai.audit import ReviewTrace
 from mira.core.review_milestones import record_publication, service_window, target_seconds
 
@@ -61,3 +63,61 @@ async def test_first_delivery_receipt_is_immutable(tmp_path, monkeypatch):
         assert receipt["complete"] and receipt["check_id"] == 42
     finally:
         db._sqlite_conn.close()
+
+
+@pytest.mark.parametrize("completed", [False, True])
+async def test_historical_check_is_not_a_delivery_receipt(completed, monkeypatch):
+    import httpx
+
+    from mira.providers.github import GitHubProvider
+    from tests.test_finding_delivery import HEAD, PR
+
+    def reply(request):
+        if request.url.path.endswith("/pulls/14"):
+            return httpx.Response(200, json={"state": "closed", "merged": True})
+        return httpx.Response(
+            200,
+            json={
+                "id": 19,
+                "app": {"slug": "mira"},
+                "name": "Inlaze Advisory Reviewer",
+                "head_sha": HEAD,
+                "status": "completed" if completed else "in_progress",
+            },
+        )
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(reply), **kw)
+    )
+    outcome = await GitHubProvider("fixture").update_audit_check(
+        PR,
+        19,
+        expected_app="mira",
+        conclusion="success",
+        title="Verified",
+        summary="Verified",
+        details="",
+        finding_progress=True,
+    )
+    assert outcome == "historical"
+
+
+async def test_thread_pending_is_not_a_terminal_receipt(monkeypatch):
+    from mira.core import review_milestones
+
+    monkeypatch.setattr(review_milestones, "dynamic_scaling", lambda: True)
+    store = MagicMock()
+    await record_publication(
+        store,
+        {
+            "id": "example",
+            "finding_queue": {"threads_pending": 1},
+            "base_sha": "b",
+            "head_sha": "c",
+            "counts": {},
+        },
+        1,
+        "neutral",
+    )
+    store.execute.assert_not_called()

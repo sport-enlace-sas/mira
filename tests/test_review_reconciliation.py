@@ -401,3 +401,21 @@ async def test_observed_return_also_fences_stale_recovery_of_displaced_job(monit
     assert await scanner.poll() == 0
     auth.list_recent_pulls.assert_awaited_once()
     assert db.claim_next_review_job().head_sha == PR.head_sha
+
+
+async def test_displaced_completed_job_returns_to_verification_without_reopening_review(monitored):
+    db, auth, config, scanner = monitored
+    original = db.claim_next_review_job()
+    db.finish_review_job(original.id)
+    assert admission.enqueue(db, B, 101)
+    live = db.claim_next_review_job()
+    db.finish_review_job(live.id)
+    returned = pull(PR)
+    auth.list_recent_pulls.return_value = [returned]
+    auth.get_pull.return_value = returned
+    assert await scanner.poll() == 1
+    assert db._rows(
+        "SELECT id,status,attempts FROM mira_review_jobs WHERE pr_number=5 AND historical=0"
+    ) == [(original.id, "completed", 1)]
+    assert not db.claim_next_review_job()
+    assert await scanner.poll() == 0

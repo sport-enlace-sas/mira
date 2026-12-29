@@ -2244,7 +2244,9 @@ class AppDatabase:
             "(j.head_sha=c.head AND (j.base_sha=c.base OR j.base_sha='') AND NOT ("
             "j.historical=1 AND j.installation_id=r.installation_id AND ("
             "(j.error='revision_replaced' AND j.status IN ('superseded','cancelling')) OR "
-            "(j.publish_on_return=1 AND (j.status='completed' OR "
+            # A completed technical job may still have a delegated check.
+            # Reattach its exact SHA without restarting a completed audit.
+            "j.status='completed' OR (j.publish_on_return=1 AND ("
             "(j.status='failed' AND j.error='github_delivery_pending'))))))))"
         )
         params = (*[value for pair in pairs for value in pair], owner, repo, installation)

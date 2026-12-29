@@ -492,6 +492,7 @@ async def publish_finding_verification(
             if not expected_app and (comment_id or current.get("check_run_id")):
                 raise ValueError("audit_app_identity_unavailable")
             errors = []
+            exact_check = False
             if comment_id:
                 projected = {**projected, "_ci_status": await read_ci(provider, pr)}
 
@@ -536,16 +537,18 @@ async def publish_finding_verification(
                 if not await asyncio.to_thread(allowed):
                     raise ValueError("audit_cancelled_or_replaced")
                 output = finding_check(projected, verdict, baseline)
-                if not await provider.update_audit_check(
+                check_outcome = await provider.update_audit_check(
                     pr,
                     current["check_run_id"],
                     expected_app=expected_app,
                     can_publish=allowed,
                     finding_progress=True,
                     **output,
-                ):
+                )
+                if not check_outcome:
                     errors.append("audit_check_mismatch")
                 elif output["conclusion"] is not None:
+                    exact_check = check_outcome is True
                     await asyncio.to_thread(
                         store.settle_finding_check, manifest_id, current["check_run_id"]
                     )
@@ -570,7 +573,7 @@ async def publish_finding_verification(
                 delivered
                 and current.get("check_run_id")
                 and not current.get("check_cancelled")
-                and output["conclusion"] is not None
+                and exact_check
             ):
                 from mira.core.review_milestones import record_publication
 
