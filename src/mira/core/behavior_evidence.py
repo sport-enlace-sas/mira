@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
 from mira.core.evidence_sources import _NON_CODE, git_source_lines, source_imports, valid_pin
-from mira.core.finding_source_units import SourceUnit, Span, _spans
+from mira.core.finding_source_units import SourceUnit, Span, _spans, enclosing_method_class
 from mira.core.symbol_consumers import pinned_git
 
 TEST_PATH = re.compile(
@@ -79,6 +79,9 @@ _GENERIC = {
     "request",
     "validate",
     "mockresolvedvalue",
+    *"anything arrayContaining objectContaining stringContaining stringMatching".lower().split(),
+    *"toISOString toLocaleString toLocaleDateString getTime getDate getUTCDate".lower().split(),
+    *"BAD_REQUEST NOT_FOUND INTERNAL_SERVER_ERROR UNAUTHORIZED FORBIDDEN CONFLICT".lower().split(),
     *"Error TypeError RangeError ReferenceError SyntaxError AggregateError".lower().split(),
     *"mockReturnValue mockReturnValueOnce mockResolvedValueOnce mockRejectedValueOnce mockImplementation mockImplementationOnce mocked mock".lower().split(),
     *"renderHook getByRole findByRole getByText queryByRole getByTestId waitFor click each press goto toBeVisible toBeHidden toHaveURL toHaveBeenCalledOnce pushState replaceState".lower().split(),
@@ -103,6 +106,20 @@ def _direct_terms(unit, anchor, finding):
     names = []
     if unit and unit.span.kind in {"function", "schema"} and _specific(unit.span.name):
         names.append(unit.span.name)
+    if unit and unit.span.kind == "function" and not names:
+        owner = enclosing_method_class(unit, anchor)
+        if owner and _specific(owner):
+            names.append(owner)
+            method = "\n".join(lines[unit.span.start - 1 : unit.span.end])
+            # Retain direct collaborators from the entire method, including
+            # repository calls before the line that consumes their result.
+            names.extend(
+                name
+                for name in re.findall(
+                    r"\bthis\.\w+\.([a-zA-Z_$][\w$]*)\s*\(", _NON_CODE.sub(" ", method)
+                )
+                if _specific(name) and any(c.isupper() for c in name)
+            )
     if unit and unit.span.kind == "test":
         near = "\n".join(lines[unit.span.start - 1 : unit.span.end])
     # Fallback for incomplete JS/TS source without a parsed route boundary.
@@ -134,6 +151,9 @@ def _direct_terms(unit, anchor, finding):
         names.extend(calls)
     else:
         names.extend(s for s in calls if s in finding.body or s in finding.title)
+        # A generic method may call a private helper near the changed line.
+        if unit and not _specific(unit.span.name):
+            names.extend(calls)
     if unit and (unit.span.kind == "schema" or TEST_PATH.search(finding.path)):
         # A named subject takes precedence over incidental calls to clocks,
         # logging, currency formatting and other shared helpers in this test.
@@ -192,6 +212,8 @@ class BehaviorEvidence:
     wrappers: dict[str, set[str]] = field(default_factory=dict)
     incomplete: bool = False
     pages: int = 0
+    local_names: set[str] = field(default_factory=set)
+    field_hints: set[str] = field(default_factory=set)
 
     @classmethod
     def build(cls, trees, finding, request, discussions, unit, changed, requested_files):
@@ -223,6 +245,23 @@ class BehaviorEvidence:
             artifacts,
             hints={s for s in re.findall(r"\b[a-zA-Z_][\w]{3,70}\b", text) if _specific(s)},
         )
+        if re.search(r"\.[mc]?[jt]sx?$", finding.path):
+            # A file-private helper supplies local evidence but cannot be a
+            # dependency of an unrelated module with a homonymous fixture.
+            private = set(re.findall(r"^(?:async\s+)?function\s+([\w$]+)\s*\(", anchor, re.M))
+            exported = " ".join(re.findall(r"\bexport\s*(?:default\s+\w+|\{[^}]*\})", anchor))
+            if "module.exports" not in anchor and "exports." not in anchor:
+                context.local_names = private.intersection(context.names) - set(
+                    re.findall(r"[\w$]+", exported)
+                )
+        if TEST_PATH.search(finding.path):
+            # A field mentioned only in prose may belong to a sibling contract.
+            # It is not evidence that every fixture containing it exercises this test.
+            context.field_hints = {
+                name
+                for name in context.names
+                if name not in anchor and name.endswith(("Id", "Ids", "At"))
+            }
         if unit:
             if unit.span.kind == "file" and len(anchor) > 10000 and _CODE.search(unit.path):
                 # A file-scope pointer is not evidence of reading an entire large module.
@@ -242,6 +281,18 @@ class BehaviorEvidence:
         test = bool(TEST_PATH.search(path))
         names = self.wrappers if second else self.names
         hits = {s for s in names if s in source}
+        if not second and path != self.anchor and not named:
+            hits -= self.local_names
+            if hits and hits <= self.field_hints:
+                stem = PurePosixPath(self.anchor).name.split(".")[0]
+                same_module = (
+                    stem in PurePosixPath(path).parts
+                    or stem == PurePosixPath(path).name.split(".")[0]
+                )
+                if not same_module and not re.search(
+                    r"\b(?:import|from)\b[^\n]*\b" + re.escape(stem) + r"\b", source
+                ):
+                    return
         if not hits and not named:
             return
         # A common lower-case verb is meaningful in its module or an importer only.

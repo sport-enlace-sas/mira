@@ -164,6 +164,24 @@ def _js_spans(source, suffix):
             yield Span(kind, label, node.start_point.row + 1, node.end_point.row + 1)
 
 
+def enclosing_method_class(unit, source):
+    """Resolve a generic method (e.g. execute) to its actual JS/TS owner."""
+    suffix = PurePosixPath(unit.path).suffix.lower()
+    if suffix not in _JS | _TS | {".tsx"} or len(source) > _PARSE_CHARS:
+        return None
+    language, query = _js_grammar(suffix)
+    root = Parser(language).parse(source.encode()).root_node
+    for node in QueryCursor(query).captures(root).get("unit", ()):
+        if node.type != "method_definition" or node.start_point.row + 1 != unit.span.start:
+            continue
+        if node.end_point.row + 1 != unit.span.end or node.parent.type != "class_body":
+            continue
+        owner = node.parent.parent.child_by_field_name("name")
+        if owner:
+            return owner.text.decode()
+    return None
+
+
 def _spans(path, source):
     """Use syntax only for Python and JS/TS (including JSX/TSX). Other inputs can use file scope."""
     if len(source) > _PARSE_CHARS:

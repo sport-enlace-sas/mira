@@ -6,7 +6,10 @@ import asyncio
 import hashlib
 import json
 import logging
-from dataclasses import asdict
+import sys
+from collections import OrderedDict
+from dataclasses import asdict, replace
+from threading import Lock
 
 from mira.core.passes import _cited_source, _numbered_source_lines, _verdict_text
 from mira.core.pinned_finding_tree import redact_evidence
@@ -42,6 +45,50 @@ def relocate_quote(citation, refs):
 
 class FindingTurnYield(Exception):
     """A verified prefix is durable and another PR needs this lane."""
+
+
+class PreparedEvidence:
+    """Single-use in-process handoff of redacted input after a fair turn.
+
+    No Git handles, provider objects, tokens or verdicts. A miss always rebuilds
+    against the authorized tree. Durable checkpoints still contain only receipts.
+    """
+
+    def __init__(self, limit=12, ttl=1200):
+        self.limit = limit
+        self.ttl = ttl
+        self.entries = OrderedDict()
+        self.lock = Lock()
+
+    def save(self, key, prepared, *, now):
+        refs, limited, unit, behavior = prepared
+        if behavior is None or len(behavior.units) > 2048:
+            return
+        # A single reference may hold every line of its file. Count each
+        # distinct line list once, including separate reads of the same blob.
+        sources = {id(u.lines): u.lines for u in behavior.units.values()}
+        if unit:
+            sources[id(unit.lines)] = unit.lines
+        size = sum(sys.getsizeof(r.excerpt) for r in refs)
+        for lines in sources.values():
+            size += sys.getsizeof(lines) + sum(map(sys.getsizeof, lines))
+            if size > 3 * 1024 * 1024:
+                return
+        with self.lock:
+            self.entries[key] = (now + self.ttl, (refs, limited, unit, replace(behavior)))
+            self.entries.move_to_end(key)
+            while len(self.entries) > self.limit:
+                self.entries.popitem(last=False)
+
+    def take(self, key, *, now):
+        with self.lock:
+            entry = self.entries.pop(key, None)
+            if entry and entry[0] > now:
+                return entry[1]
+        return None
+
+
+prepared_evidence = PreparedEvidence()
 
 
 class CitationRecovery:

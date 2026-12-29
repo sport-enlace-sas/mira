@@ -480,7 +480,9 @@ async def _read_account(store: AIStore, provider: str, credential_id: str, reado
     }
 
 
-async def _provider_snapshot(store: AIStore, provider: str, credential: dict) -> dict:
+async def _provider_snapshot(
+    store: AIStore, provider: str, credential: dict, *, renew_before: int = 300
+) -> dict:
     credential_id = credential["id"]
     key = f"account-usage:{credential_id}"
     cached = store.state(key, {})
@@ -493,7 +495,8 @@ async def _provider_snapshot(store: AIStore, provider: str, credential: dict) ->
         if "plan" in cached and _fresh(cached, time.time()):
             return {"stale": False, **cached, "windows": _stored_windows(cached)}
         readonly = (
-            provider == "codex-cli" and (credential.get("expires_at") or 0) > time.time() + 300
+            provider == "codex-cli"
+            and (credential.get("expires_at") or 0) > time.time() + renew_before
         )
         async with AsyncExitStack() as lease:
             try:

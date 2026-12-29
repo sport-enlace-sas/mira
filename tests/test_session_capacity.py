@@ -522,3 +522,38 @@ def test_deleting_last_account_member_cleans_private_identity_and_quota(store):
     )
     with pytest.raises(CredentialNotFound, match="Credential not found"):
         store.credential_metadata(second)
+
+
+async def test_codex_renewal_precedes_the_review_admission_cutoff(store, monkeypatch):
+    from mira.ai.capacity_refresh import refresh_session_limits
+
+    cid = connection(store, "codex-cli")
+    sid = stage(store, cid, "session", session("workspace", "member", "original"))
+    Vault(store).activate(cid, sid, 1)
+    now = time.time()
+    monkeypatch.setattr(store, "assignments", lambda: {"self_critique": "reviews"})
+    monkeypatch.setattr(
+        store, "flow", lambda _: {"nodes": [{"connection_id": cid, "timeout": 900}]}
+    )
+    monkeypatch.setattr(usage.time, "time", lambda: now)
+    native = AsyncMock(
+        return_value={
+            "status": "ready",
+            "email": None,
+            "plan": "pro",
+            "windows": [],
+            "checked_at": now,
+        }
+    )
+    monkeypatch.setattr(usage, "_read_account", native)
+    for remaining, readonly in [(3600, True), (1500, False), (1100, False)]:
+        secret, rev = Vault(store).read(sid)
+        token = secret["auth"]["tokens"]["access_token"]
+        claims = json.loads(base64.urlsafe_b64decode(token.split(".")[1] + "==="))
+        claims["exp"] = int(now + remaining)
+        encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+        secret["auth"]["tokens"]["access_token"] = f"mock.{encoded}.test"
+        Vault(store).update(sid, rev, secret, {"renewable": True})
+        store.set_state(f"account-usage:{sid}", {})
+        await refresh_session_limits(store)
+        native.assert_awaited_with(store, "codex-cli", sid, readonly)

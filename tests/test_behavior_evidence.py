@@ -435,3 +435,81 @@ def test_auth_subject_does_not_expand_framework_calls(tmp_path, monkeypatch):
     )
     assert "AuthModal" in ctx.names
     assert "tests/cart.spec.ts" not in {u.path for u in ctx.ordered()}
+
+
+def test_report_test_does_not_follow_mock_matchers_or_another_local_harness(tmp_path, monkeypatch):
+    anchor = "reports/views.spec.ts"
+    files = {
+        anchor: """async function callerWith() { return getClient(); }
+it('checks ownership', async () => {
+ const caller = await callerWith();
+ expect(caller.savePersonalView({ownerAccountId: id})).toMatchObject(expect.anything());
+});""",
+        "reports/router.ts": "export function savePersonalView(input) { return save(input); }",
+        "unchanged/views.test.ts": "it('owner', () => client.savePersonalView({ownerAccountId: user}));",
+        "catalog/metadata.spec.ts": """async function callerWith() { return catalog(); }
+it('other', () => expect(callerWith()).toEqual(expect.anything()));""",
+        "promo/cards.spec.ts": "it('other', () => expect(cards).toEqual(expect.anything()));",
+    }
+    ctx = evidence_context(
+        tmp_path, monkeypatch, anchor, 4, "Check `BAD_REQUEST` for `ownerAccountId`.", files
+    )
+    assert {u.path for u in ctx.ordered()} == {
+        anchor,
+        "reports/router.ts",
+        "unchanged/views.test.ts",
+    }
+    assert "callerWith" in {u.span.name for u in ctx.ordered()}
+
+
+def test_generic_method_keeps_the_enclosing_use_case_and_local_helpers(tmp_path, monkeypatch):
+    anchor = "reports/read.ts"
+    files = {
+        anchor: """export class ConsolidatedReport {
+ async execute(input) {
+   const day = localDate(input.now);
+   return {day, stamp: input.now.toISOString()};
+ }
+}
+function localDate(now) { return now.getDate(); }""",
+        "checks/read.spec.ts": "it('uses the period', () => new ConsolidatedReport().execute(now));",
+        "catalog/date.spec.ts": "it('other', () => expect(new Date().toISOString()).toEqual(localDate(now)));",
+    }
+    ctx = evidence_context(tmp_path, monkeypatch, anchor, 4, "Check the period.", files)
+    assert {u.path for u in ctx.ordered()} == {anchor, "checks/read.spec.ts"}
+    assert "localDate" in {u.span.name for u in ctx.ordered()}
+
+
+def test_quoted_field_from_a_sibling_schema_does_not_connect_unrelated_test_fixtures(
+    tmp_path, monkeypatch
+):
+    anchor = "routers/reports.spec.ts"
+    files = {
+        anchor: "it('owner', () => client.savePersonalView({ownerAccountId: user}));",
+        "schemas/reports.spec.ts": "it('owner', () => view.parse({ownerId: user}));",
+        "catalog/metadata.spec.ts": "it('reports an error', () => publish({ownerId: user}));",
+    }
+    ctx = evidence_context(
+        tmp_path,
+        monkeypatch,
+        anchor,
+        1,
+        "The schema checks `ownerId` instead of `ownerAccountId`.",
+        files,
+    )
+    assert {u.path for u in ctx.ordered()} == {anchor, "schemas/reports.spec.ts"}
+
+
+def test_use_case_follows_specific_repository_calls_outside_the_changed_lines(
+    tmp_path, monkeypatch
+):
+    anchor = "reports/read.ts"
+    files = {
+        anchor: "export class ConsolidatedReport {\n async execute(input) {\n const balances = await this.wallets.getClosings(input);\n"
+        + "// unchanged\n" * 10
+        + " return balances.map(row => row.currency);\n }\n}",
+        "wallets/repository.ts": "export class Wallets { async getClosings(query) { return query; } }",
+        "checks/accounts.test.ts": "it('reads', () => repo.getClosings(input));",
+    }
+    ctx = evidence_context(tmp_path, monkeypatch, anchor, 14, "Check currencies.", files)
+    assert {u.path for u in ctx.ordered()} == set(files)
