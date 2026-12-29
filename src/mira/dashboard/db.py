@@ -2193,12 +2193,17 @@ class AppDatabase:
     # The installation inventory may include repositories that have never
     # received automatic reviews. Never enable reviews just because the app
     # has access, or carry authorization across an uninstall/reinstall.
+    # Historical jobs have no origin flag. Require two distinct PRs with
+    # second-precision GitHub event times. Manual review-rest can also have
+    # force_full_review=false, but uses the local fractional receipt time.
     _REVIEWED_REPO = (
         "r.platform='github' AND r.installation_id>0 "
         "AND NOT EXISTS (SELECT 1 FROM pending_uninstalls u WHERE u.installation_id=r.installation_id) "
         "AND EXISTS (SELECT 1 FROM mira_review_jobs j WHERE j.platform=r.platform "
         "AND j.owner=r.owner AND j.repo=r.repo AND j.installation_id=r.installation_id "
-        "AND j.snapshot_data<>'' AND NOT j.force_full_review)"
+        "AND j.snapshot_data<>'' AND NOT j.force_full_review AND j.audit_generation=0 "
+        "AND j.version_time>0 AND j.version_time=CAST(j.version_time AS BIGINT) "
+        "GROUP BY j.pr_number LIMIT 1 OFFSET 1)"
     )
 
     def reviewed_github_repositories(self) -> list[tuple[str, str, int]]:
@@ -2226,7 +2231,7 @@ class AppDatabase:
             "SELECT c.number,c.branch,prior.snapshot_data FROM candidates c CROSS JOIN repos r "
             "LEFT JOIN mira_review_jobs prior ON prior.platform=r.platform "
             "AND prior.owner=r.owner AND prior.repo=r.repo AND prior.pr_number=c.number "
-            "AND prior.historical=0 AND prior.head_sha=c.head AND prior.version_time>=c.updated "
+            "AND prior.historical=0 AND prior.head_sha=c.head "
             "WHERE "
             f"{self._REVIEWED_REPO} AND r.owner=? AND r.repo=? AND r.installation_id=? "
             "AND NOT EXISTS (SELECT 1 FROM mira_merged_review_pauses p WHERE "
@@ -2237,8 +2242,10 @@ class AppDatabase:
             # have subsecond precision. Reject stale reads of an older event.
             "(j.historical=0 AND (j.error='cancelled_by_user' OR j.version_time>=c.updated+1)) OR "
             "(j.head_sha=c.head AND (j.base_sha=c.base OR j.base_sha='') AND NOT ("
-            "j.historical=1 AND j.installation_id=r.installation_id AND j.error='revision_replaced' "
-            "AND j.status IN ('superseded','cancelling')))))"
+            "j.historical=1 AND j.installation_id=r.installation_id AND ("
+            "(j.error='revision_replaced' AND j.status IN ('superseded','cancelling')) OR "
+            "(j.publish_on_return=1 AND (j.status='completed' OR "
+            "(j.status='failed' AND j.error='github_delivery_pending'))))))))"
         )
         params = (*[value for pair in pairs for value in pair], owner, repo, installation)
         if cursor is None:
@@ -2246,8 +2253,8 @@ class AppDatabase:
         else:
             cursor.execute(sql if self._backend == "sqlite" else sql.replace("?", "%s"), params)
             rows = cursor.fetchall()
-        # The target branch can advance without a PR event. For an unchanged
-        # head and timestamp, only a real branch retarget warrants a new job.
+        # A comment also advances updated_at. For an unchanged head only
+        # an actual branch retarget warrants another automatic review.
         return {
             number
             for number, branch, prior in rows
@@ -2377,11 +2384,27 @@ class AppDatabase:
                     "AND (status='completed' OR (status='failed' AND error='github_delivery_pending'))",
                     (time.time(), time.time(), *key, head, base),
                 )
+            # On A -> B -> A keep the original job and its progress. Only the
+            # historical -> current transition advances its event high-water
+            # mark, fencing delayed reads of B without changing created_at.
+            restored_at = (recovery_time or checked_at) if review_limits.dynamic_scaling() else 0.0
             execute(
-                "UPDATE mira_review_jobs SET historical=CASE WHEN ?=1 AND head_sha=? AND base_sha=? THEN 0 ELSE 1 END "
+                "UPDATE mira_review_jobs SET "
+                "version_time=CASE WHEN historical=1 AND version_time<? THEN ? ELSE version_time END, "
+                "historical=CASE WHEN ?=1 AND head_sha=? AND base_sha=? THEN 0 ELSE 1 END "
                 "WHERE platform=? AND owner=? AND repo=? AND pr_number=? AND snapshot_data<>'' "
                 "AND historical<>CASE WHEN ?=1 AND head_sha=? AND base_sha=? THEN 0 ELSE 1 END",
-                (int(eligible), head, base, *key, int(eligible), head, base),
+                (
+                    restored_at,
+                    restored_at,
+                    int(eligible),
+                    head,
+                    base,
+                    *key,
+                    int(eligible),
+                    head,
+                    base,
+                ),
             )
             self._retire_replaced_reviews(cur, key)
             if not eligible and legacy_cancel_reason == "pr_merged":

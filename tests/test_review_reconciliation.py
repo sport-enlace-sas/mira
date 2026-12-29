@@ -9,7 +9,6 @@ from unittest.mock import AsyncMock
 import pytest
 
 from mira.config import MiraConfig, ReviewConfig
-from mira.core import review_limits
 from mira.platforms.github import webhook
 from tests import test_review_admission as admission
 
@@ -37,6 +36,10 @@ def pull(info, **changes):
     }
 
 
+def jobs_under_test(db):
+    return [job for job in db.list_review_jobs() if job.pr_number != 900]
+
+
 @pytest.fixture
 def monitored(version_db, monkeypatch):
     from mira.platforms.github import reconciliation
@@ -44,10 +47,14 @@ def monitored(version_db, monkeypatch):
     db = version_db
     monkeypatch.setenv("MIRA_LATEST_ONLY", "1")
     monkeypatch.delenv("MIRA_LIVE_TRIAL_ID", raising=False)
-    monkeypatch.setattr(review_limits, "dynamic_scaling", lambda: True, raising=False)
+    monkeypatch.setenv("MIRA_DYNAMIC_SCALING", "1")
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
     config = MiraConfig(review=ReviewConfig(exact_coverage=True, exact_review_strategy="v4"))
     monkeypatch.setattr(webhook, "load_config", lambda: config)
     db.register_repo("acme", "repo", 20)
+    # Seed an unrelated completed automatic review from this installation.
+    assert admission.enqueue(db, replace(PR, number=900))
+    db.finish_review_job(db.claim_next_review_job().id)
     assert admission.enqueue(db, PR)
     auth = SimpleNamespace(
         list_recent_pulls=AsyncMock(return_value=[pull(B)]),
@@ -70,7 +77,7 @@ async def test_recovers_missing_head_and_base_once_without_resetting_progress(mo
     db.finish_review_job(live.id)
     assert await scanner.poll() == 0
     auth.get_pull.assert_awaited_once_with(20, "acme", "repo", PR.number)
-    moved = pull(replace(B, base_sha=admission.BASE_B))
+    moved = pull(replace(B, base_sha=admission.BASE_B, base_branch="release"))
     auth.list_recent_pulls.return_value = [moved]
     auth.get_pull.return_value = moved
     assert await scanner.poll() == 1
@@ -108,12 +115,11 @@ async def test_rechecks_live_head_and_rejects_a_stale_read_racing_a_webhook(moni
     auth.get_pull.side_effect = delivered
     assert await scanner.poll() == 0
     assert db.claim_next_review_job().head_sha == C.head_sha
-    assert len(db.list_review_jobs()) == 2
+    assert len(jobs_under_test(db)) == 2
 
 
 async def test_rechecks_pause_draft_author_fork_and_age_without_touching_queue(monitored):
     db, auth, config, scanner = monitored
-    config.filter.blocked_authors = ["blocked"]
     stale = (datetime.now(UTC) - timedelta(days=3)).isoformat()
     for change in (
         {"state": "closed"},
@@ -124,7 +130,6 @@ async def test_rechecks_pause_draft_author_fork_and_age_without_touching_queue(m
         {"body": "@Mira ignore"},
         {"labels": [{"name": "mira-paused"}]},
         {"labels": None},
-        {"user": {"login": "blocked"}},
         {"user": {"login": "mira[bot]"}},
         {"updated_at": stale},
         {"updated_at": ""},
@@ -153,7 +158,7 @@ async def test_cancellation_and_uninstall_during_lookup_are_authoritative(monito
     auth.get_pull.side_effect = None
     assert await scanner.poll() == 0
     assert db.get_review_job(original.id).error == "cancelled_by_user"
-    assert len(db.list_review_jobs()) == 1
+    assert len(jobs_under_test(db)) == 1
 
     first = pull(replace(B, number=1554))
     auth.list_recent_pulls.return_value = [first]
@@ -164,7 +169,7 @@ async def test_cancellation_and_uninstall_during_lookup_are_authoritative(monito
 
     auth.get_pull.side_effect = remove
     assert await scanner.poll() == 0
-    assert len(db.list_review_jobs()) == 1
+    assert len(jobs_under_test(db)) == 1
 
 
 async def test_no_discovery_when_scaling_or_automatic_review_is_disabled(monitored, monkeypatch):
@@ -172,7 +177,7 @@ async def test_no_discovery_when_scaling_or_automatic_review_is_disabled(monitor
     config.review.review_on_synchronize = False
     assert await scanner.poll() == 0
     config.review.review_on_synchronize = True
-    monkeypatch.setattr(review_limits, "dynamic_scaling", lambda: False)
+    monkeypatch.setenv("MIRA_DYNAMIC_SCALING", "0")
     assert await scanner.poll() == 0
     auth.list_recent_pulls.assert_not_awaited()
 
@@ -191,7 +196,7 @@ async def test_bounded_poll_checks_later_candidates_even_after_repeated_misses(m
     assert await scanner.poll() == 0
     assert await scanner.poll() == 1
     assert auth.get_pull.await_count <= 12
-    assert {j.pr_number for j in db.list_review_jobs()} == {PR.number, 19}
+    assert {j.pr_number for j in jobs_under_test(db)} == {PR.number, 19}
 
 
 async def test_rate_limits_pause_polls_and_mark_github_unhealthy(monitored, monkeypatch):
@@ -224,7 +229,7 @@ async def test_recovery_live_response_is_authoritative_and_can_skip_a_listed_hea
     auth.get_pull.return_value = pull(C)
     assert await scanner.poll() == 1
     assert db.claim_next_review_job().head_sha == C.head_sha
-    assert {j.head_sha for j in db.list_review_jobs()} == {PR.head_sha, C.head_sha}
+    assert {j.head_sha for j in jobs_under_test(db)} == {PR.head_sha, C.head_sha}
 
 
 async def test_live_return_to_a_displaced_pair_resumes_original_job_only(monitored):
@@ -241,7 +246,7 @@ async def test_live_return_to_a_displaced_pair_resumes_original_job_only(monitor
     assert restored.id == original.id
     assert restored.snapshot_data == original.snapshot_data
     assert restored.audit_generation == original.audit_generation
-    assert len(db.list_review_jobs()) == 2
+    assert len(jobs_under_test(db)) == 2
     assert db.claim_next_review_job() is None
 
 
@@ -255,7 +260,7 @@ async def test_a_webhook_during_the_list_read_wins_over_stale_github_data(monito
     auth.list_recent_pulls.side_effect = delivered
     assert await scanner.poll() == 0
     assert db.claim_next_review_job().head_sha == C.head_sha
-    assert len(db.list_review_jobs()) == 2
+    assert len(jobs_under_test(db)) == 2
 
 
 async def test_list_recent_pulls_never_follows_links_or_discovers_installations(monkeypatch):
@@ -308,12 +313,12 @@ async def test_recent_event_beyond_first_page_and_old_six_hour_window_recovers(m
 async def test_passive_base_movement_does_not_loop_but_retarget_is_recovered(monitored):
     db, auth, config, scanner = monitored
     assert await scanner.poll() == 1
-    updated = auth.get_pull.return_value["updated_at"]
+    updated = (datetime.now(UTC) + timedelta(seconds=25)).isoformat()
     same = pull(replace(B, base_sha=admission.BASE_B), updated_at=updated)
     auth.list_recent_pulls.return_value = [same]
     auth.get_pull.return_value = same
     assert await scanner.poll() == 0
-    assert len(db.list_review_jobs()) == 2
+    assert len(jobs_under_test(db)) == 2
     same["base"]["ref"] = "release"
     assert await scanner.poll() == 1
     assert db.claim_next_review_job().base_sha == admission.BASE_B
@@ -329,4 +334,70 @@ async def test_stale_github_response_cannot_replace_a_newer_durable_event(monito
     auth.get_pull.return_value = delayed
     assert await scanner.poll() == 0
     assert db.claim_next_review_job().head_sha == C.head_sha
-    assert len(db.list_review_jobs()) == 2
+    assert len(jobs_under_test(db)) == 2
+
+
+async def test_sender_filters_disable_polling_even_for_allowed_pr_author(monitored):
+    db, auth, config, scanner = monitored
+    config.filter.allowed_authors = ["dev"]
+    assert await scanner.poll() == 0
+    config.filter.allowed_authors = []
+    config.filter.blocked_authors = ["other"]
+    assert await scanner.poll() == 0
+    auth.list_recent_pulls.assert_not_awaited()
+
+
+@pytest.mark.parametrize("status,error", [("completed", ""), ("failed", "github_delivery_pending")])
+async def test_restore_private_delivery_keeps_progress_and_rejects_stale_followup(
+    monitored, status, error
+):
+    db, auth, config, scanner = monitored
+    original = db.claim_next_review_job()
+    (created,) = db._rows("SELECT created_at FROM mira_review_jobs WHERE id=?", (original.id,))[0]
+    db._exec(
+        "UPDATE mira_review_jobs SET status=?,error=?,publish_on_return=1 WHERE id=?",
+        (status, error, original.id),
+    )
+    timestamp = datetime.now(UTC).replace(microsecond=0)
+    previous = timestamp - timedelta(minutes=2)
+    assert admission.enqueue(db, B, previous.timestamp())
+    returned = pull(PR, updated_at=timestamp.isoformat())
+    auth.list_recent_pulls.return_value = [returned]
+    auth.get_pull.return_value = returned
+    assert await scanner.poll() == 1
+    assert db._rows(
+        "SELECT id, created_at, version_time, publish_on_return FROM mira_review_jobs WHERE historical=0 AND pr_number=5"
+    ) == [(original.id, created, timestamp.timestamp(), 1)]
+    stale = pull(B, updated_at=previous.isoformat())
+    auth.list_recent_pulls.return_value = [stale]
+    auth.get_pull.return_value = stale
+    assert await scanner.poll() == 0
+    assert auth.list_recent_pulls.await_count == 2
+    claimed = db.claim_next_review_job()
+    assert claimed.id == original.id and claimed.publish_on_return
+    assert claimed.snapshot_data == original.snapshot_data
+    assert len(jobs_under_test(db)) == 2
+
+
+async def test_manual_review_rest_does_not_enable_automatic_discovery(monitored):
+    db, auth, config, scanner = monitored
+    db.register_repo("acme", "manual", 20)
+    assert admission.enqueue(db, replace(PR, repo="manual"), manual_since=100, resume=True)
+    assert admission.enqueue(
+        db, replace(PR, repo="manual", number=6), 101.25, manual_since=101.25, resume=True
+    )
+    assert db.reviewed_github_repositories() == [("acme", "repo", 20)]
+
+
+async def test_observed_return_also_fences_stale_recovery_of_displaced_job(monitored):
+    db, auth, config, scanner = monitored
+    previous = datetime.now(UTC).replace(microsecond=0) - timedelta(minutes=2)
+    assert admission.enqueue(db, B, previous.timestamp())
+    returned = datetime.now(UTC)
+    assert admission.observe(db, PR, returned.timestamp())
+    stale = pull(B, updated_at=previous.isoformat())
+    auth.list_recent_pulls.return_value = [stale]
+    auth.get_pull.return_value = stale
+    assert await scanner.poll() == 0
+    auth.list_recent_pulls.assert_awaited_once()
+    assert db.claim_next_review_job().head_sha == PR.head_sha

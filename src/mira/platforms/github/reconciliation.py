@@ -114,8 +114,11 @@ class ReviewReconciler:
             raise
 
     async def _poll_repository(self) -> int:
-        policy = (await asyncio.to_thread(webhook.load_config)).review
-        if not policy.review_on_synchronize or not policy.retains_review_versions():
+        config = await asyncio.to_thread(webhook.load_config)
+        # Pull metadata identifies the PR author, not the event sender.
+        if config.filter.allowed_authors or config.filter.blocked_authors:
+            return 0
+        if not config.review.review_on_synchronize or not config.review.retains_review_versions():
             return 0
         repos = await asyncio.to_thread(self.db.reviewed_github_repositories)
         if not repos:
@@ -175,6 +178,9 @@ class ReviewReconciler:
         # Apply the webhook's author, repository, fork and review policy to
         # the live response, never the potentially stale list row.
         owner, repo, installation = key
+        filters = webhook.load_config().filter
+        if filters.allowed_authors or filters.blocked_authors:
+            return False
         number = live["number"]
         successor = webhook._observed_successor(
             {"installation": {"id": installation}}, live, owner, repo, number, self.bot_name
