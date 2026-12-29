@@ -739,3 +739,40 @@ def test_recovered_claim_is_scoped_to_the_interrupted_attempt(persistent_queue):
     assert db.retry_review_job(interrupted.id)
     explicit = db.claim_next_review_job()
     assert explicit.id == interrupted.id and explicit.interrupted_attempt == 0
+
+
+async def test_shutdown_coinciding_with_live_response_cannot_leave_monitor_polling(
+    queue_db, monkeypatch
+):
+    enqueue(queue_db)
+    job = queue_db.claim_next_review_job()
+    released = asyncio.Event()
+    reads = 0
+
+    async def review(*args, **kwargs):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            released.set()
+
+    async def live(url):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            # Schedule shutdown in exactly the loop turn that delivers the
+            # response to the monitor. A third read means it lost cancellation.
+            asyncio.get_running_loop().call_soon(worker.cancel)
+        if reads >= 3:
+            await asyncio.sleep(10)
+        return info(job)
+
+    monkeypatch.setattr("mira.platforms.handlers.run_pr_review", review)
+    monkeypatch.setattr(server, "_REVIEW_CANCEL_POLL_SECONDS", 0.005)
+    monkeypatch.setattr(server, "_REVIEW_PR_POLL_SECONDS", 0.001)
+    provider = SimpleNamespace(get_pr_info=live)
+    worker = asyncio.create_task(server._run_cancellable_review(queue_db, job, provider, "mira"))
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(worker, 1)
+    assert reads == 2
+    assert released.is_set()
+    assert queue_db.get_review_job(job.id).status == "running"
