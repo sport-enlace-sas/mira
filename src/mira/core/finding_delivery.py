@@ -112,6 +112,7 @@ def project_finding_verification(
             "basis",
             "evidence",
             "inspected_sources",
+            "dependency_evidence",
             "historical_sources",
             "delivery_scope",
             "question",
