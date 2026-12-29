@@ -468,7 +468,6 @@ async def test_progressive_budget_stops_a_stalled_provider_and_repeated_yields(m
 
     from mira.core import finding_work as work
 
-    monkeypatch.setattr(work, "_INVESTIGATION_SECONDS", 0.1)
     store = MagicMock()
     claim = {
         "manifest_id": "m",
@@ -487,14 +486,24 @@ async def test_progressive_budget_stops_a_stalled_provider_and_repeated_yields(m
         finally:
             cancelled.set()
 
-    await asyncio.wait_for(work.process_claim(store, claim, hang), timeout=1)
+    # A deliberately short timeout applies only to the hung provider.
+    with monkeypatch.context() as stalled:
+        stalled.setattr(work, "_INVESTIGATION_SECONDS", 0.1)
+        claim["progressive_since"] = time.time()
+        await asyncio.wait_for(work.process_claim(store, claim, hang), timeout=1)
     assert cancelled.is_set()
     result = store.finish_finding_verification.call_args.args[3]
     assert (
         result["disposition"] == "inconclusive" and result["metrics"]["budget_stop"] == "deadline"
     )
+    # Test the final turn with the ordinary work budget. A slow runner must
+    # not turn this into a second test of the artificial 100 ms deadline.
+    yield_turn = AsyncMock(side_effect=work.FindingTurnYield())
+    store.finish_finding_verification.reset_mock()
     claim.update(progressive_since=time.time(), progressive_turn=3)
-    await work.process_claim(store, claim, AsyncMock(side_effect=work.FindingTurnYield()))
+    await work.process_claim(store, claim, yield_turn)
+    yield_turn.assert_awaited_once()
+    store.finish_finding_verification.assert_called_once()
     assert store.finish_finding_verification.call_args.args[3]["metrics"]["budget_stop"] == "turns"
     store.yield_finding_verification.assert_not_called()
     store.retry_finding_verification.assert_not_called()
