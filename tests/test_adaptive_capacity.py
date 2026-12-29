@@ -155,3 +155,20 @@ def test_current_worker_without_a_number_can_restore_a_frozen_version(monkeypatc
 
     monkeypatch.delenv("MIRA_LATEST_ONLY", raising=False)
     assert not _current_only(ReviewConfig(queue_workers=8), None)
+
+
+def test_waiting_route_set_counted_once_even_when_codex_is_second():
+    c = Capacity(8, 8)
+    step = {
+        "provider": "claude-cli",
+        "waiting_providers": ["claude-cli", "codex-cli"],
+        "waiting_elapsed_ms": 65000,
+        "result": "running",
+        "phase": "waiting_for_session",
+    }
+    run = {"scenario": "review", "id": "live", "status": "running", "steps": [step]}
+    c.observe(run, 70)
+    assert c.delays(75) == [70]
+    step["waiting_providers"] = ["claude-cli"]
+    c.observe(run, 80)
+    assert not c.delays(90)

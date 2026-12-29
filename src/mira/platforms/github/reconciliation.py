@@ -93,7 +93,7 @@ def _candidate(pr: dict, names: list[str]) -> tuple[int, str, str, str, float] |
         )
     ):
         return None
-    return number, head, base, branch, updated
+    return number, str(head), str(base), branch, updated
 
 
 class ReviewReconciler:
