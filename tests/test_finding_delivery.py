@@ -1500,3 +1500,23 @@ def test_technical_marker_does_not_survive_a_completed_recheck():
     assert current["finding_queue"]["technical_blocks"] == 0
     assert "technical_block" not in current["finding_verification"]["verdicts"][0]
     assert "Verification blocked" not in finding_check(current, verdict, {})["title"]
+
+
+def test_historical_attempt_limits_do_not_become_review_questions():
+    from mira.core.finding_delivery import finding_check, project_finding_verification
+
+    manifest, detail, _ = sample(["inconclusive"] * 12, new_format=True)
+    for item, cause in zip(detail["items"][:8], ["deadline"] * 6 + ["turns"] * 2, strict=True):
+        item["verdict"].update(
+            metrics={"budget_stop": cause}, question="Which line?", delivery_scope="summary"
+        )
+    manifest["finding_verification"]["verdicts"][0].update(error="Old error", next_attempt_at=1)
+    projected, verdict = project_finding_verification(manifest, detail)
+    rows = projected["finding_verification"]["verdicts"]
+    assert projected["finding_queue"]["technical_blocks"] == 8
+    assert [r.get("technical_block") for r in rows] == ["deadline"] * 6 + ["turns"] * 2 + [None] * 4
+    assert "error" not in rows[0] and "next_attempt_at" not in rows[0]
+    assert all(not r["question"] and "thread_delivery" not in r for r in rows[:8])
+    check = finding_check(projected, verdict, {})
+    assert "4 need human review" in check["summary"] and "8 technically blocked" in check["summary"]
+    assert check["conclusion"] == "neutral"

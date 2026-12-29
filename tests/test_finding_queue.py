@@ -1065,3 +1065,46 @@ def test_summary_counts_technical_blocks_and_excludes_voluntary_yields(
     summary = FindingVerificationSummary(**store.finding_verification_summaries(["work"])["work"])
     assert summary.counts.inconclusive == summary.technical_blocks == 1
     assert not store.finding_thread_deliveries("work")
+
+
+def test_dynamic_supersession_retains_active_work_without_failure(stores, monkeypatch):
+    from mira.core import review_limits
+
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
+    monkeypatch.setattr(review_limits, "dynamic_scaling", lambda: True, raising=False)
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    store = stores[0]
+    completed_job(store, "work", job=97, number=31, head="a", candidates=("busy",))
+    store.attach_finding_delivery("work", comment_id=98)
+    claim = store.claim_finding_verification(lane="current")
+    clock[0] += 90
+    assert store.release_superseded_finding(
+        "work",
+        "busy",
+        claim["claim_token"],
+        metrics={"progressive_since": 1000, "session_elapsed_ms": 30000},
+    )
+    clock[0] += 60
+    resumed = store.claim_finding_verification(lane="current")
+    assert resumed["progressive_spent_ms"] == 60000
+    assert resumed["progressive_since"] == 1000 and resumed["interruptions"] == 1
+    assert not resumed["recovery_used"] and resumed["progressive_turn"] == 1
+
+
+def test_summary_recognizes_historical_budget_stops_without_rewriting(stores):
+    store = stores[0]
+    completed_job(store, "work", job=97, number=31, head="a", candidates=("one", "two"))
+    store.attach_finding_delivery("work", comment_id=98)
+    for metrics in ({"budget_stop": "deadline"}, {}):
+        claim = store.claim_finding_verification(lane="current")
+        assert store.finish_finding_verification(
+            "work",
+            claim["candidate_key"],
+            claim["claim_token"],
+            {"disposition": "inconclusive", "delivery_scope": "summary", "metrics": metrics},
+        )
+    before = store.finding_verification_detail("work")
+    summary = store.finding_verification_summaries(["work"])["work"]
+    assert summary["counts"]["inconclusive"] == 2 and summary["technical_blocks"] == 1
+    assert before == store.finding_verification_detail("work")

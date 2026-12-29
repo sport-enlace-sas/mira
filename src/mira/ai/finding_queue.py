@@ -870,11 +870,9 @@ class FindingVerificationQueue:
                 if "progressive_since" not in metrics:
                     continue
                 if dynamic:
-                    # A displaced revision returning to the queue must not reset its wall clock.
-                    since = min(since, started)
                     checkpoint_pages += metrics.get("saved_pages", 0)
                     recovery_used |= bool(metrics.get("recovery_scheduled") or outcome == "retry")
-                if outcome != "superseded":
+                if dynamic or outcome != "superseded":
                     elapsed = max(0, (finished or now) - started)
                     if dynamic:
                         # A grouped run bills half the tokens to each candidate, but both
@@ -883,7 +881,8 @@ class FindingVerificationQueue:
                         elapsed = max(0, elapsed - max(0, wait) / 1000)
                     spent += elapsed
                     since = min(since, started)
-                    turn += 1
+                    # Interrupted work consumed time but did not finish a turn.
+                    turn += int(outcome != "superseded")
         budget = (
             {
                 "progressive_since": since,
@@ -1178,9 +1177,9 @@ class FindingVerificationQueue:
             return {}
         placeholders = ",".join("?" for _ in manifest_ids)
         block = (
-            "json_extract(c.verdict,'$.technical_block')"
+            "COALESCE(json_extract(c.verdict,'$.technical_block'),json_extract(c.verdict,'$.metrics.budget_stop'))"
             if self.db._backend == "sqlite"
-            else "CAST(c.verdict AS jsonb)->>'technical_block'"
+            else "COALESCE(CAST(c.verdict AS jsonb)->>'technical_block',CAST(c.verdict AS jsonb)->'metrics'->>'budget_stop')"
         )
         rows = self.rows(
             "SELECT g.manifest_id,g.generation,g.published_generation,g.publication_error,c.status,COUNT(c.candidate_key),"

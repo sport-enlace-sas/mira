@@ -43,6 +43,10 @@ def relocate_quote(citation, refs):
     return None
 
 
+class FindingCheckpointUnavailable(RuntimeError):
+    """A failed durable read must not silently restart an investigation."""
+
+
 class FindingTurnYield(Exception):
     """A verified prefix is durable and another PR needs this lane."""
 
@@ -164,6 +168,12 @@ class CitationRecovery:
                 if prior.get("retry") in pages:
                     prior.pop("retry")
         except Exception:
+            from mira.core import review_limits
+
+            if review_limits.dynamic_scaling():
+                raise FindingCheckpointUnavailable(
+                    "Pinned verification checkpoints could not be loaded."
+                ) from None
             logger.warning("Citation recovery unavailable. Checking pinned pages directly.")
             return None
         return cls(store, key, prior if isinstance(prior, dict) else {})

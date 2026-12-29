@@ -165,15 +165,19 @@ def project_finding_verification(
         historical = next((ref for ref in anchors_read if ref["sha"] == manifest["base_sha"]), None)
         if location := primary or historical:
             row["anchor"] = {key: location[key] for key in ("repository", "sha", "path", "line")}
-        if status == "inconclusive" and decision.get("technical_block"):
-            row.update(
-                technical_block=decision["technical_block"], question="", delivery_scope="summary"
-            )
+        # Before explicit block codes, the worker recorded limits only in the receipt.
+        block = decision.get("technical_block") or (decision.get("metrics") or {}).get(
+            "budget_stop"
+        )
+        if status == "inconclusive" and block:
+            row.pop("thread_delivery", None)
+            row.update(technical_block=block, question="", delivery_scope="summary")
         elif status == "inconclusive" and not row.get("question"):
             row["question"] = (
                 f"Which source, test or example verifies the behavior at {candidate['path']}:{candidate['line']}?"
             )
         for key in ("started_at", "finished_at", "next_attempt_at", "error"):
+            row.pop(key, None)
             if item.get(key):
                 row[key] = item[key]
         if history := item.get("history"):
@@ -223,9 +227,7 @@ def project_finding_verification(
                 for attempt in history
             ]
         if status == "confirmed" or (
-            status == "inconclusive"
-            and not decision.get("technical_block")
-            and decision.get("delivery_scope") != "summary"
+            status == "inconclusive" and not block and decision.get("delivery_scope") != "summary"
         ):
             receipt = threads.get(item["candidate_key"]) or {"status": "queued"}
             thread = {

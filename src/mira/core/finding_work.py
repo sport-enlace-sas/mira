@@ -13,7 +13,7 @@ from functools import partial
 
 from mira.config import load_config
 from mira.core import review_limits
-from mira.core.citation_recovery import FindingTurnYield
+from mira.core.citation_recovery import FindingCheckpointUnavailable, FindingTurnYield
 from mira.core.passes import _verdict_text
 from mira.core.pinned_finding_tree import redact_evidence
 from mira.exceptions import ReviewSnapshotChanged
@@ -340,7 +340,7 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
     async def stop(cause, *, reason="", evidence=None):
         receipt = metrics()
         if dynamic and (
-            cause not in {"turns", "pages", "wall_deadline"}
+            cause not in {"turns", "pages", "lookups", "wall_deadline", "checkpoint_unavailable"}
             and not recovered
             and turn < max_turns
             and wall_left - (time.monotonic() - start) > 30
@@ -366,6 +366,7 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
                 "wall_deadline": "elapsed time",
                 "turns": "turn",
                 "pages": "page",
+                "lookups": "source lookup",
             }.get(cause, cause)
             if dynamic
             else cause
@@ -441,11 +442,17 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
             # Provider exception messages can contain tool input or credentials.
             from mira.core.saved_finding_verifier import (
                 FindingCitationMismatch,
+                FindingOperationTimeout,
                 FindingVerificationUnavailable,
             )
 
             citation_mismatch = type(exc) is FindingCitationMismatch
-            if citation_mismatch or type(exc) is FindingVerificationUnavailable:
+            if type(exc) in {
+                FindingCheckpointUnavailable,
+                FindingCitationMismatch,
+                FindingOperationTimeout,
+                FindingVerificationUnavailable,
+            }:
                 reason = _verdict_text(str(exc))
             elif isinstance(exc, TimeoutError):
                 reason = "The evidence check reached its time limit."
@@ -453,8 +460,10 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
                 reason = f"Verification attempt failed ({type(exc).__name__})."
             if dynamic:
                 failure = "citation_mismatch" if citation_mismatch else "verification_error"
-                if isinstance(exc, TimeoutError):
+                if isinstance(exc, (TimeoutError, FindingOperationTimeout)):
                     failure = "operation_timeout"
+                elif isinstance(exc, FindingCheckpointUnavailable):
+                    failure = "checkpoint_unavailable"
                 await stop(failure, reason=reason)
                 return
             attempt = claim["attempt"] - claim.get("interruptions", 0)
