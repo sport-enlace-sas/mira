@@ -176,11 +176,18 @@ async def test_busy_reprobe_preserves_the_visible_wait(monkeypatch):
         capacity_key="shared",
         account_key="single",
         credential_id="active",
+        credential={"revision": 3},
+        selected_effort=None,
         connection={"id": "one", "name": "primary", "provider": "codex-cli"},
     )
 
     async def probes():
-        yield (0, 0, SimpleNamespace(model="astra", id="first", name="primary"), route)
+        yield (
+            0,
+            0,
+            SimpleNamespace(model="astra", id="first", name="primary", reasoning_effort="xhigh"),
+            route,
+        )
 
     monkeypatch.setattr(routes, "_claim", granted)
     stamp = [10.0]
@@ -220,6 +227,9 @@ async def test_busy_reprobe_preserves_the_visible_wait(monkeypatch):
         step = update["steps"][-1]
         assert step["provider"] == "codex-cli" and step["model"] == "astra"
         assert step["credential_id"] == "active"
+        assert step["usage"] == {} and step["duration_ms"] == 0
+        assert step["reasoning_effort"] == "xhigh" and step["credential_revision"] == 3
+        assert step["attempt"] == 1 and step["refresh_attempted"] is False
         capacity.observe(update, 70.0)
     assert capacity.delays(140.0) == [70.0]
     assert run["steps"][-1]["provider"] == "claude-cli"
