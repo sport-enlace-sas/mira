@@ -1,9 +1,9 @@
-ARG CODEX_VERSION=0.170.0
+ARG CODEX_VERSION=0.180.0
 
 # ── Stage 1: build the React UI ───────────────────────────────────
 FROM mirror.gcr.io/library/node:20-slim AS ui-builder
 ARG CODEX_VERSION
-ARG CLAUDE_CODE_VERSION=2.1.282
+ARG CLAUDE_CODE_VERSION=2.1.358
 WORKDIR /ui
 COPY ui/mira/package.json ui/mira/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -33,7 +33,14 @@ WORKDIR /app
 COPY . /app
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates bubblewrap tini \
  && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir "/app[serve,bedrock]"
+# Install the same locked runtime tested in CI. Keep build tooling outside the image.
+RUN pip install --no-cache-dir --target /tmp/uv uv==0.14.0 \
+ && /tmp/uv/bin/uv export --locked --no-cache --no-dev --extra serve --extra bedrock \
+      --no-emit-project --output-file /tmp/runtime.txt > /dev/null \
+ && pip install --no-cache-dir --require-hashes -r /tmp/runtime.txt \
+ && pip install --no-cache-dir --no-deps "/app[serve,bedrock]" \
+ && pip check \
+ && rm -rf /tmp/uv /tmp/runtime.txt
 
 # Codex CLI is bundled for the optional codex-cli backend. Keep the version
 # pinned above so image rebuilds do not silently change the review runtime.
