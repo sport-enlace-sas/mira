@@ -111,3 +111,8 @@ def spend_row(run: dict) -> tuple | None:
         )
         total += max(0, tokens)
     return (run["id"], lane, int(run["created_at"] // 86400), total) if total else None
+
+
+def dynamic_scaling() -> bool:
+    """Only the current-version scheduler may open the additional lanes."""
+    return latest_only() and verify_fast() and os.getenv("MIRA_DYNAMIC_SCALING") == "1"

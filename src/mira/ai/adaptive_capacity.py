@@ -1,0 +1,257 @@
+"""Independent limits for evidence preparation and real Codex calls.
+
+Only the queue supervisor can raise limits. A new process starts at the
+baseline and takes no capacity assumptions from a previous deployment.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import time
+from collections import deque
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from mira.ai.inference_slots import AccountBusy
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Pressure:
+    pending: int
+    busy: float
+    ready: int
+    p90: float
+    quota: float | None
+    healthy: bool = True
+
+
+class Capacity:
+    def __init__(self, max_workers: int, max_slots: int):
+        self.worker_limit = max_workers
+        self.slot_limit = max_slots
+        self.workers = min(4, max_workers)
+        self.slots = min(4, max_slots)
+        self.frozen_until = 0.0
+        self._previous = ""
+        self._admitted = 0
+        self._changed = asyncio.Event()
+        self._active: dict[object, float] = {}
+        self._intervals: deque[tuple[float, float, bool]] = deque()
+        self._waits: deque[tuple[float, float]] = deque()
+        self._checked = time.monotonic()
+
+    def _resize(self, count: int) -> None:
+        self.slots = min(self.slot_limit, max(4, count))
+        self._changed.set()
+
+    def limit(self, now: float) -> None:
+        # The router enforces the actual per-account Retry-After. This extra
+        # hold only suppresses probes of higher concurrency after a reset.
+        self.frozen_until = now + 900
+        self._resize(4)
+        self.workers = min(self.worker_limit, 4)
+        self._previous = ""
+
+    @asynccontextmanager
+    async def admit(self, *, wait: bool) -> AsyncIterator[None]:
+        # Final aggregate guard across credential aliases and scenarios.
+        # Hold through native auth retries but never across model fallback.
+        while self._admitted >= self.slots:
+            if not wait:
+                raise AccountBusy
+            self._changed.clear()
+            await self._changed.wait()
+        self._admitted += 1
+        try:
+            yield
+        finally:
+            self._admitted -= 1
+            self._changed.set()
+
+    def start(self, now: float, wait_ms: int) -> object:
+        token = object()
+        self._active[token] = now
+        self._waits.append((now, wait_ms / 1000))
+        return token
+
+    def finish(self, token: object, now: float, failed: bool) -> None:
+        self._intervals.append((self._active.pop(token), now, failed))
+
+    def sample(
+        self, now: float, waiting: list[float], pending: int, quota: float | None, healthy: bool
+    ) -> Pressure:
+        since = max(self._checked, now - 60)
+        elapsed = max(0.001, now - since)
+        self._checked = now
+        while self._intervals and self._intervals[0][1] <= now - 900:
+            self._intervals.popleft()
+        while self._waits and self._waits[0][0] < since:
+            self._waits.popleft()
+        seconds = sum(max(0, end - max(start, since)) for start, end, _ in self._intervals)
+        seconds += sum(now - max(start, since) for start in self._active.values())
+        ordered = sorted([*waiting, *(v for _, v in self._waits)])
+        p90 = ordered[math.ceil(0.9 * len(ordered)) - 1] if ordered else 0.0
+        recent = list(self._intervals)[-10:]
+        errors = sum(failed for _, _, failed in recent)
+        return Pressure(
+            pending,
+            min(1.0, seconds / (elapsed * self.slots)),
+            len(waiting),
+            p90,
+            quota,
+            healthy and errors < 3,
+        )
+
+    def update(self, pressure: Pressure, now: float) -> str:
+        if not pressure.healthy or (pressure.quota is not None and pressure.quota <= 5):
+            self.limit(now)
+            return "guard"
+        if now < self.frozen_until:
+            return "cooldown"
+        if pressure.quota is None:
+            action = "unobserved"
+        elif pressure.busy > 0.85 and pressure.p90 > 60 and pressure.ready:
+            action = "inference"
+        elif pressure.pending and not pressure.ready and pressure.busy < 0.85:
+            action = "prepare"
+        elif not pressure.pending and not pressure.ready and pressure.busy < 0.55:
+            action = "idle"
+        else:
+            action = "hold"
+        if self._previous != action:
+            self._previous = action
+            return "observe_" + action
+        self._previous = ""
+        if action == "inference":
+            self._resize(self.slots + 2)
+        elif action == "prepare":
+            self.workers = min(self.worker_limit, self.workers + 2)
+        elif action in {"idle", "unobserved"}:
+            self.workers = min(self.worker_limit, max(4, self.workers - 2))
+            self._resize(self.slots - 2)
+        return action
+
+
+def _resources_available(root: Path = Path("/sys/fs/cgroup")) -> bool:
+    try:
+        maximum = (root / "memory.max").read_text().strip()
+        if maximum != "max" and int((root / "memory.current").read_text()) >= int(maximum) * 0.85:
+            return False
+        for line in (root / "cpu.pressure").read_text().splitlines():
+            if line.startswith("some ") and any(
+                float(item[6:]) > 25 for item in line.split() if item.startswith("avg60=")
+            ):
+                return False
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _signals(store) -> tuple[int, float | None, bool]:
+    from mira.ai.finding_queue import _active_group
+    from mira.core.review_limits import job_scope
+
+    now = time.time()
+    started = time.monotonic()
+    review = store.rows(
+        "SELECT COUNT(*) FROM mira_review_jobs WHERE status='pending' AND next_attempt_at<=? AND blocked_coverage_stages=0 "
+        + job_scope(True),
+        (now,),
+    )[0][0]
+    waiting = store.rows(
+        "SELECT COUNT(*) FROM ai_finding_candidates c JOIN ai_finding_groups g ON g.manifest_id=c.manifest_id WHERE c.status='queued' AND c.available_at<=? AND "
+        + _active_group(),
+        (now,),
+    )[0][0]
+    healthy = True
+    if store.db._backend == "postgres":
+        healthy = (
+            store.rows(
+                "SELECT count(*)*1.0/current_setting('max_connections')::int FROM pg_stat_activity"
+            )[0][0]
+            < 0.8
+        )
+    # Compare recent technical interruptions, not unresolved product questions.
+    outcomes = store.rows(
+        "SELECT c.finished_at,c.verdict FROM ai_finding_candidates c JOIN ai_finding_groups g ON g.manifest_id=c.manifest_id WHERE c.finished_at>=? AND "
+        + _active_group(),
+        (now - 1800,),
+    )
+    recent = [
+        bool(json.loads(data or "{}").get("technical_block"))
+        for end, data in outcomes
+        if end >= now - 900
+    ]
+    previous = [
+        bool(json.loads(data or "{}").get("technical_block"))
+        for end, data in outcomes
+        if end < now - 900
+    ]
+    if len(recent) >= 5 and sum(recent) / len(recent) > max(
+        0.25, sum(previous) / max(len(previous), 1)
+    ):
+        healthy = False
+    # Query the same fresh native account observations as routing. A missing
+    # snapshot must not be interpreted as unlimited quota.
+    ids = [c["id"] for c in store.connections() if c["provider"] == "codex-cli" and c["enabled"]]
+    accounts = {
+        c["account_key"]
+        for group in store.routing_credentials_for(ids).values()
+        for c in group
+        if not c.get("paused") and c["status"] == "ready" and c["auth_mode"] == "session"
+    }
+    readings = [
+        s["remaining_percent"] for s in store.account_capacities(accounts, "", now=now).values()
+    ]
+    quota = min(readings) if readings and None not in readings else None
+    return (
+        review + waiting,
+        quota,
+        healthy and time.monotonic() - started < 2 and _resources_available(),
+    )
+
+
+async def supervise_capacity() -> None:
+    from mira.ai.runtime import current
+    from mira.platforms.github.reconciliation import github_healthy
+
+    while True:
+        await asyncio.sleep(60)
+        runtime = current()
+        if runtime is None or not runtime.scaling:
+            continue
+        controller = runtime.capacity
+        try:
+            pending, quota, healthy = await asyncio.wait_for(
+                asyncio.to_thread(_signals, runtime.store), 10
+            )
+            delays = [
+                seconds
+                for turns in runtime._review_turns.values()
+                if turns.capacity > 1
+                for seconds in turns.waiting_seconds()
+            ]
+            now = time.monotonic()
+            pressure = controller.sample(now, delays, pending, quota, healthy and github_healthy())
+            action = controller.update(pressure, now)
+            runtime.apply_capacity()
+            snapshot = dict(
+                asdict(pressure),
+                action=action,
+                workers=controller.workers,
+                slots=controller.slots,
+                ts=time.time(),
+            )
+            logger.info("Adaptive review capacity %s", snapshot)
+            await asyncio.to_thread(runtime.store.set_state, "review-capacity", snapshot)
+        except Exception as error:
+            controller.limit(time.monotonic())
+            runtime.apply_capacity()
+            logger.warning("Capacity read failed, using baseline (%s)", type(error).__name__)

@@ -1,0 +1,137 @@
+import asyncio
+from contextlib import AsyncExitStack
+from unittest.mock import Mock
+
+import pytest
+
+from mira.ai.adaptive_capacity import Capacity, Pressure
+from mira.ai.review_turns import ReviewTurns
+from mira.ai.runtime import AIRuntime
+from mira.core.review_limits import dynamic_scaling
+
+
+@pytest.fixture
+def enabled(monkeypatch):
+    for name in ("MIRA_LATEST_ONLY", "MIRA_VERIFY_FAST", "MIRA_DYNAMIC_SCALING"):
+        monkeypatch.setenv(name, "1")
+
+
+def test_scaling_requires_latest_fast_policy(enabled, monkeypatch):
+    assert dynamic_scaling()
+    monkeypatch.setenv("MIRA_LATEST_ONLY", "0")
+    assert not dynamic_scaling()
+
+
+def test_workers_and_account_scale_independently_and_reduce_on_limits():
+    c = Capacity(8, 8)
+    cold = Pressure(pending=9, busy=0.42, ready=0, p90=5, quota=58)
+    hot = Pressure(pending=9, busy=0.97, ready=3, p90=66, quota=58)
+    assert (c.workers, c.slots) == (4, 4)
+    for i in range(4):
+        c.update(cold, 60 * i)
+    assert (c.workers, c.slots) == (8, 4)
+    c.update(hot, 240)
+    assert c.slots == 4
+    c.update(hot, 300)
+    assert c.slots == 6
+    c.update(hot, 360)
+    c.update(hot, 420)
+    assert c.slots == 8
+    c.limit(430)
+    assert c.slots == 4
+    for i in range(2):
+        c.update(hot, 480 + 60 * i)
+    assert c.slots == 4
+
+
+def test_no_expansion_without_quota_or_with_degraded_results():
+    c = Capacity(8, 8)
+    for i in range(4):
+        c.update(Pressure(13, 0.99, 3, 78, None), 60 * i)
+    assert (c.workers, c.slots) == (4, 4)
+    for i in range(2):
+        c.update(Pressure(13, 0.99, 3, 78, 43), 240 + 60 * i)
+    assert c.slots == 6
+    c.update(Pressure(13, 0.99, 3, 78, 43, healthy=False), 360)
+    assert c.slots == 4
+
+
+async def test_draining_keeps_active_tickets_and_wakes_waiters_on_growth():
+    turns = ReviewTurns(capacity=8)
+    async with AsyncExitStack() as leases:
+        entered = [
+            turns.acquire(str(i), background=False, verification=bool(i % 2)) for i in range(8)
+        ]
+        for i, ctx in enumerate(entered):
+            assert await ctx.__aenter__() == i + 1
+        turns.resize(4)
+        next_turn = asyncio.create_task(
+            leases.enter_async_context(turns.acquire("other", background=False))
+        )
+        await asyncio.sleep(0)
+        for ctx in entered[:4]:
+            await ctx.__aexit__(None, None, None)
+        await asyncio.sleep(0)
+        assert not next_turn.done()
+        turns.resize(6)
+        assert await asyncio.wait_for(next_turn, 1) == 1
+        for ctx in entered[4:]:
+            await ctx.__aexit__(None, None, None)
+    assert turns.owner is None
+
+
+def test_runtime_resizes_codex_only_and_preserves_leases(enabled):
+    runtime = AIRuntime(Mock(), codex_parallel_requests=8, queue_workers=8)
+    assert runtime.inference_capacity({"provider": "codex-cli"}) == 4
+    turns = runtime._review_turns["id"] = ReviewTurns(capacity=4)
+    runtime._review_turns["claude"] = ReviewTurns(capacity=1)
+    for i in range(2):
+        runtime.capacity.update(Pressure(4, 0.96, 2, 90, 35), 60 * i)
+    runtime.apply_capacity()
+    assert turns is runtime._review_turns["id"]
+    assert (
+        turns.capacity == runtime.account_router.codex_slots == runtime.codex_parallel_requests == 6
+    )
+    assert runtime._review_turns["claude"].capacity == 1
+    assert runtime.inference_capacity({"provider": "claude-cli"}) == 1
+
+
+async def test_one_limit_for_all_scenarios_when_shrinking():
+    from mira.ai.inference_slots import AccountBusy
+
+    c = Capacity(8, 8)
+    for i in range(4):
+        c.update(Pressure(1, 0.9, 2, 71, 33), 60 * i)
+    async with AsyncExitStack() as stack:
+        for _ in range(8):
+            await stack.enter_async_context(c.admit(wait=True))
+        c.limit(250)
+        with pytest.raises(AccountBusy):
+            await stack.enter_async_context(c.admit(wait=False))
+    async with c.admit(wait=False):
+        assert c.slots == 4
+
+
+def test_occupancy_accounts_for_inflight_and_waiting_not_internal_turns():
+    c = Capacity(8, 8)
+    now = c._checked
+    active = [c.start(now, 1000) for _ in range(4)]
+    c.finish(active[0], now + 30, False)
+    sample = c.sample(now + 60, [72], 14, 68, True)
+    assert sample.busy == pytest.approx(0.875)
+    assert sample.p90 == 72
+    assert c.sample(now + 120, [], 0, 68, True).busy == 0.75
+
+
+def test_pressure_uses_only_ready_work_and_real_quota(tmp_path, monkeypatch, enabled):
+    from mira.ai.adaptive_capacity import _signals
+    from mira.ai.store import AIStore
+    from mira.dashboard.db import AppDatabase
+
+    db = AppDatabase(str(tmp_path / "app.db"), admin_password="sample-password")
+    store = AIStore(db, tmp_path / "private")
+    monkeypatch.setattr("mira.ai.adaptive_capacity._resources_available", lambda: True)
+    try:
+        assert _signals(store) == (0, None, True)
+    finally:
+        db._sqlite_conn.close()

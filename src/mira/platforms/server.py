@@ -30,7 +30,7 @@ from fastapi.staticfiles import StaticFiles
 from mira.ai.audit import ReviewTrace
 from mira.config import MiraConfig, ReviewConfig, load_config
 from mira.core.live_trial import Assignment, assigned_job, configured_trial, start_trial
-from mira.core.review_limits import latest_only
+from mira.core.review_limits import dynamic_scaling, latest_only
 from mira.exceptions import ReviewBatchHandoff, ReviewCoverageRetry, ReviewSnapshotChanged
 from mira.models import PRInfo
 from mira.platforms.github.auth import GitHubAppAuth
@@ -160,7 +160,7 @@ def _review_job_can_continue(
 
 
 def _current_only(policy: ReviewConfig, worker: int | None) -> bool:
-    return latest_only() or (policy.queue_workers == 4 and worker in (1, 2, 3))
+    return latest_only() or (policy.queue_workers >= 4 and worker < min(4, policy.queue_workers))
 
 
 def _recover_manual_branch(captured: PRInfo, live: PRInfo) -> PRInfo:
@@ -430,7 +430,7 @@ async def _run_cancellable_review(
                     or db.history_should_yield(job.id)
                 )
             )
-            if captured and policy.queue_workers == 4
+            if captured and policy.queue_workers >= 4
             else None,
             installation_id=job.installation_id,
             admitted_strategy=(getattr(job, "review_strategy", "") or "v1") if captured else None,
@@ -498,6 +498,13 @@ async def _run_review_worker(
             config.review.codex_parallel_requests,
         )
         async with asyncio.TaskGroup() as tasks:
+            if (
+                dynamic_scaling()
+                and max(config.review.queue_workers, config.review.codex_parallel_requests) > 4
+            ):
+                from mira.ai.adaptive_capacity import supervise_capacity
+
+                tasks.create_task(supervise_capacity())
             for worker in range(1, config.review.queue_workers + 1):
                 tasks.create_task(
                     _consume_review_jobs(app_auth, bot_name, config, worker=worker, on_poll=on_poll)
@@ -522,6 +529,11 @@ async def _consume_review_jobs(
     trial = configured_trial()
     current_only = _current_only(config.review, worker)
     while True:
+        if worker > 4:
+            active = current()
+            if active is None or not active.scaling or worker > active.capacity.workers:
+                await asyncio.sleep(3)
+                continue
         if worker > 1 and not _app_db.has_claimable_review_jobs(current_only=current_only):
             await asyncio.sleep(1)
             continue
@@ -558,7 +570,7 @@ async def _consume_review_jobs(
         # In the four-worker pool only the last consumer may borrow either lane.
         prefer_history = (
             worker == 4
-            if config.review.queue_workers == 4
+            if config.review.queue_workers >= 4
             else bool(
                 config.review.retains_review_versions() or config.review.adaptive_audit or trial
             )

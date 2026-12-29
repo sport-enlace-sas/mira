@@ -51,6 +51,16 @@ class ReviewTurns:
         self._credit = 0.0
         self._last_background = False
 
+    def resize(self, capacity: int) -> None:
+        if capacity not in CODEX_CAPACITIES:
+            raise ValueError("Unsupported inference capacity")
+        self.capacity = capacity
+        self._grant()
+
+    def waiting_seconds(self) -> list[float]:
+        now = self._clock()
+        return [now - started for ticket, started in self._queued.items() if not ticket.done()]
+
     @property
     def owner(self) -> asyncio.Future | None:
         return next(iter(self._active), None)

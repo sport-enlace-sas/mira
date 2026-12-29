@@ -25,6 +25,7 @@ from mira.ai.account_routing import (
 from mira.ai.account_routing import (
     quota_key as quota_key,
 )
+from mira.ai.adaptive_capacity import Capacity
 from mira.ai.audit import AuditWriter
 from mira.ai.catalog import catalog_ttl
 from mira.ai.credentials import CredentialBroker
@@ -35,7 +36,7 @@ from mira.ai.review_turns import ReviewTurns
 from mira.ai.store import AIStore, ConflictError, CredentialNotFound, new_id
 from mira.config import LLMConfig, load_config
 from mira.core.batch_checkpoints import mark_inference_started, waiting_batch
-from mira.core.review_limits import latest_only, verify_fast
+from mira.core.review_limits import dynamic_scaling, latest_only, verify_fast
 from mira.exceptions import CoverageStage, LLMError, ReviewBatchHandoff, ReviewSnapshotChanged
 from mira.llm.utils import OUTPUT_LANGUAGE
 
@@ -88,7 +89,9 @@ def configure(store: AIStore) -> AIRuntime:
     global _runtime
     if _runtime is None or _runtime.store.db is not store.db:
         _runtime = AIRuntime(
-            store, codex_parallel_requests=load_config().review.codex_parallel_requests
+            store,
+            codex_parallel_requests=load_config().review.codex_parallel_requests,
+            queue_workers=load_config().review.queue_workers,
         )
     return _runtime
 
@@ -226,15 +229,32 @@ def record_acquisition(run: dict, step: dict, acquired_at: float) -> None:
 
 
 class AIRuntime:
-    def __init__(self, store: AIStore, *, codex_parallel_requests: int = 1) -> None:
+    def __init__(
+        self, store: AIStore, *, codex_parallel_requests: int = 1, queue_workers: int = 1
+    ) -> None:
         self.store = store
         self.owner_id = new_id()
-        self.codex_parallel_requests = codex_parallel_requests
-        self.account_router = AccountRouter(store, codex_parallel_requests)
+        self.scaling = dynamic_scaling() and max(queue_workers, codex_parallel_requests) > 4
+        self.capacity = Capacity(queue_workers, codex_parallel_requests)
+        self.codex_parallel_requests = self.capacity.slots
+        self.account_router = AccountRouter(store, self.codex_parallel_requests)
         self.broker = CredentialBroker(store)
         self.audit_writer = AuditWriter(store)
         self._worker_sessions: dict[str, _WorkerSession] = {}
         self._review_turns: dict[str, ReviewTurns] = {}
+
+    def apply_capacity(self) -> None:
+        limit = self.capacity.slots
+        self.codex_parallel_requests = self.account_router.codex_slots = limit
+        for turns in self._review_turns.values():
+            # Only native Codex credentials have numbered concurrent slots.
+            if turns.capacity > 1 and turns.capacity != limit:
+                turns.resize(limit)
+        for session in self._worker_sessions.values():
+            if 1 < session.capacity < limit:
+                for _ in range(limit - session.capacity):
+                    session.slots.release()
+                session.capacity = limit
 
     def inference_capacity(self, connection: dict) -> int:
         return self.codex_parallel_requests if connection["provider"] == "codex-cli" else 1
@@ -716,6 +736,11 @@ class FlowProvider:
         session_remaining = inference_remaining = float(node.timeout)
         # Keep the reservation on auth retry, but retry with the exclusive broker.
         capacity = self.runtime.inference_capacity(connection)
+        control = (
+            self.runtime.capacity
+            if self.runtime.scaling and connection["provider"] == "codex-cli"
+            else None
+        )
         pr_key = self.shared.get("pr_key")
         historical = None
         archived = False
@@ -830,6 +855,13 @@ class FlowProvider:
                                 step["session_slot"] = slot
                                 step["session_capacity"] = capacity
                                 step["turn_wait_ms"] = int((time.monotonic() - wait_started) * 1000)
+                            if control:
+                                await reservation.enter_async_context(
+                                    control.admit(wait=not route.adaptive or route.wait_for_slot)
+                                )
+                                capacity = control.slots
+                                step["session_capacity"] = capacity
+                                step["turn_wait_ms"] = int((time.monotonic() - wait_started) * 1000)
                             if route.account_key:
                                 slot = await reservation.enter_async_context(
                                     self.runtime.account_router.inference_slot(route, slot)
@@ -928,16 +960,28 @@ class FlowProvider:
                             )
                         self._publish_run(run)
                         inference_started = time.monotonic()
+                        token = (
+                            control.start(inference_started, step["session_wait_ms"])
+                            if control
+                            else None
+                        )
+                        failed = False
                         try:
                             if inference_remaining <= 0:
                                 raise TimeoutError()
                             async with asyncio.timeout(inference_remaining):
                                 result = await getattr(provider, method)(messages, **kwargs)
                         except Exception as error:
+                            failed = True
+                            if control and classify(error)[0] == "quota":
+                                control.limit(time.monotonic())
+                                self.runtime.apply_capacity()
                             if route.adaptive and classify(error)[0] == "quota":
                                 self._record_provider_limit(route, node, error, step)
                             raise
                         finally:
+                            if control and token is not None:
+                                control.finish(token, time.monotonic(), failed)
                             inference_remaining -= time.monotonic() - inference_started
                             step["inference_finished_at"] = time.time()
                             step["inference_ms"] = int((node.timeout - inference_remaining) * 1000)

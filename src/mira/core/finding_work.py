@@ -474,7 +474,8 @@ async def _consume_finding(store, app_auth, claim):
                 verification_batch=claim.get("verification_batch"),
                 force_full_review=context.get("force_full_review", True),
                 verification_policy=context.get("verification_policy"),
-                worker=_LAST_REVIEW_WORKER_ID + verifier_worker
+                worker=(8 if review_limits.dynamic_scaling() else _LAST_REVIEW_WORKER_ID)
+                + verifier_worker
                 if verifier_worker is not None
                 else None,
                 live_trial=context.get("trial_arm"),
@@ -549,6 +550,8 @@ async def _consume_turn(store, app_auth, claim):
 async def supervise_finding_verification(store, app_auth):
     from mira.ai.runtime import current
 
+    dynamic = review_limits.dynamic_scaling()
+    max_regular = 8 if dynamic else _MAX_VERIFICATION_LANES
     capacity_gate = asyncio.Lock()
     capacity_checked = -_CAPACITY_REFRESH_SECONDS
     lane_counts = (load_config().review.codex_parallel_requests, 0)
@@ -556,11 +559,16 @@ async def supervise_finding_verification(store, app_auth):
     def capacity() -> tuple[int, int]:
         runtime = current()
         if runtime is None or not runtime.managed():
-            return load_config().review.codex_parallel_requests, 0
-        available = min(_MAX_VERIFICATION_LANES, runtime.finding_verification_capacity())
+            return min(4, load_config().review.codex_parallel_requests), 0
+        available = min(max_regular, runtime.finding_verification_capacity())
+        if dynamic and runtime.scaling and available:
+            # Prepare a bounded number of candidates independently of inference.
+            # Reserve one lane for first service when possible.
+            total = min(max_regular, max(available, runtime.capacity.workers))
+            return total, 0
         # These lanes admit evidence work for newly arrived PRs. Managed
         # inference still uses the existing account leases and fair turns.
-        return available, _NEW_PR_VERIFICATION_LANES if available else 0
+        return available, _NEW_PR_VERIFICATION_LANES if available and not dynamic else 0
 
     async def available_lanes() -> tuple[int, int]:
         nonlocal capacity_checked, lane_counts
@@ -572,20 +580,29 @@ async def supervise_finding_verification(store, app_auth):
 
     async def lane(slot):
         turns = 0
-        new_pr_lane = slot >= _MAX_VERIFICATION_LANES
+        new_pr_lane = slot >= max_regular
         while True:
             try:
                 # Database session locks bound verification concurrency across replicas.
                 async with store.session_lock(f"finding-verification-lane-{slot}"):
                     while True:
                         regular, new_pr = await available_lanes()
-                        if slot >= (new_pr + _MAX_VERIFICATION_LANES if new_pr_lane else regular):
+                        if slot >= (new_pr + max_regular if new_pr_lane else regular):
                             await asyncio.sleep(3)
                             continue
                         # Additional lanes serve the currently published versions. One
                         # lane gives history a turn and borrows idle time for its backlog.
                         claim = None
-                        if slot == 0 and (turns + 1) % 5 == 0:
+                        if dynamic and slot == regular - 1:
+                            # Lend the first-service slot when no new PR is due.
+                            claim = await asyncio.to_thread(
+                                store.claim_finding_verification,
+                                lease_seconds=_LEASE_SECONDS,
+                                lane="new_current",
+                            )
+                            if claim:
+                                claim["foreground"] = True
+                        if not dynamic and slot == 0 and (turns + 1) % 5 == 0:
                             claim = await asyncio.to_thread(
                                 store.claim_finding_verification,
                                 lease_seconds=_LEASE_SECONDS,
@@ -600,7 +617,7 @@ async def supervise_finding_verification(store, app_auth):
                             )
                             if claim:
                                 claim["foreground"] = True
-                        if claim is None and slot == 0:
+                        if not dynamic and claim is None and slot == 0:
                             claim = await asyncio.to_thread(
                                 store.claim_finding_verification,
                                 lease_seconds=_LEASE_SECONDS,
@@ -617,5 +634,5 @@ async def supervise_finding_verification(store, app_auth):
                 await asyncio.sleep(5)
 
     async with asyncio.TaskGroup() as workers:
-        for slot in range(_MAX_VERIFICATION_LANES + _NEW_PR_VERIFICATION_LANES):
+        for slot in range(max_regular + (0 if dynamic else _NEW_PR_VERIFICATION_LANES)):
             workers.create_task(lane(slot))
