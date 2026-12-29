@@ -107,7 +107,7 @@ def _owning_file(tree, path, names):
     for directory in PurePosixPath(path).parents:
         for name in names:
             candidate = str(directory / name)
-            if candidate in tree.blobs:
+            if candidate in tree.blobs or candidate in getattr(tree, "dependency_locks", {}):
                 return candidate
     return None
 
@@ -128,7 +128,7 @@ def _pin(tree, manifest, name):
     kind, spec = _declaration(json.loads(tree.read(manifest)), name)
     if not isinstance(spec, str) or ":" in spec:
         return None
-    text = tree.read(lock)
+    text = getattr(tree, "read_dependency_lock", tree.read)(lock)
     if not text:
         return None
     if lock.endswith(".yaml"):
