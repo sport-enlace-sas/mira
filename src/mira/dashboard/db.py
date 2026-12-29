@@ -2190,6 +2190,70 @@ class AppDatabase:
             )
             self._retire_replaced_reviews(cur, key)
 
+    # The installation inventory may include repositories that have never
+    # received automatic reviews. Never enable reviews just because the app
+    # has access, or carry authorization across an uninstall/reinstall.
+    _REVIEWED_REPO = (
+        "r.platform='github' AND r.installation_id>0 "
+        "AND NOT EXISTS (SELECT 1 FROM pending_uninstalls u WHERE u.installation_id=r.installation_id) "
+        "AND EXISTS (SELECT 1 FROM mira_review_jobs j WHERE j.platform=r.platform "
+        "AND j.owner=r.owner AND j.repo=r.repo AND j.installation_id=r.installation_id "
+        "AND j.snapshot_data<>'' AND NOT j.force_full_review)"
+    )
+
+    def reviewed_github_repositories(self) -> list[tuple[str, str, int]]:
+        return self._rows(
+            "SELECT r.owner,r.repo,r.installation_id FROM repos r WHERE "
+            + self._REVIEWED_REPO
+            + " ORDER BY r.owner,r.repo"
+        )
+
+    def recoverable_review_numbers(
+        self,
+        owner: str,
+        repo: str,
+        installation: int,
+        pairs: list[tuple[int, str, str, str, float]],
+        *,
+        cursor: Any = None,
+    ) -> set[int]:
+        """Filter a page in one read. Repeat under the PR lock before admission."""
+        if not pairs:
+            return set()
+        values = ",".join("(?,?,?,?,?)" for _ in pairs)
+        sql = (
+            f"WITH candidates(number,head,base,branch,updated) AS (VALUES {values}) "
+            "SELECT c.number,c.branch,prior.snapshot_data FROM candidates c CROSS JOIN repos r "
+            "LEFT JOIN mira_review_jobs prior ON prior.platform=r.platform "
+            "AND prior.owner=r.owner AND prior.repo=r.repo AND prior.pr_number=c.number "
+            "AND prior.historical=0 AND prior.head_sha=c.head AND prior.version_time>=c.updated "
+            "WHERE "
+            f"{self._REVIEWED_REPO} AND r.owner=? AND r.repo=? AND r.installation_id=? "
+            "AND NOT EXISTS (SELECT 1 FROM mira_merged_review_pauses p WHERE "
+            "p.repository=r.owner || '/' || r.repo AND p.pr_number=c.number) "
+            "AND NOT EXISTS (SELECT 1 FROM mira_review_jobs j WHERE j.platform=r.platform "
+            "AND j.owner=r.owner AND j.repo=r.repo AND j.pr_number=c.number AND ("
+            # GitHub timestamps have second precision, local observations
+            # have subsecond precision. Reject stale reads of an older event.
+            "(j.historical=0 AND (j.error='cancelled_by_user' OR j.version_time>=c.updated+1)) OR "
+            "(j.head_sha=c.head AND (j.base_sha=c.base OR j.base_sha='') AND NOT ("
+            "j.historical=1 AND j.installation_id=r.installation_id AND j.error='revision_replaced' "
+            "AND j.status IN ('superseded','cancelling')))))"
+        )
+        params = (*[value for pair in pairs for value in pair], owner, repo, installation)
+        if cursor is None:
+            rows = self._rows(sql, params)
+        else:
+            cursor.execute(sql if self._backend == "sqlite" else sql.replace("?", "%s"), params)
+            rows = cursor.fetchall()
+        # The target branch can advance without a PR event. For an unchanged
+        # head and timestamp, only a real branch retarget warrants a new job.
+        return {
+            number
+            for number, branch, prior in rows
+            if not prior or (branch and json.loads(prior).get("base_branch") != branch)
+        }
+
     def observe_review_version(
         self,
         owner: str,
@@ -2203,6 +2267,7 @@ class AppDatabase:
         legacy_cancel_reason: str = "",
         successor: dict[str, Any] | None = None,
         allow_restore: bool = True,
+        recovery_time: float | None = None,
     ) -> bool:
         """Apply the live pair without mutating any immutable snapshot or manual cancellation."""
         key = ("github", owner, repo, number)
@@ -2213,6 +2278,28 @@ class AppDatabase:
 
             def execute(query: str, args: tuple) -> None:
                 cur.execute(query if sqlite else query.replace("?", "%s"), args)
+
+            if recovery_time is not None and not (
+                eligible
+                and successor
+                and review_limits.latest_only()
+                and self.recoverable_review_numbers(
+                    owner,
+                    repo,
+                    successor["installation_id"],
+                    [
+                        (
+                            number,
+                            head,
+                            base,
+                            json.loads(successor["snapshot_data"])["base_branch"],
+                            recovery_time,
+                        )
+                    ],
+                    cursor=cur,
+                )
+            ):
+                return False
 
             if eligible and not allow_restore:
                 # Opt-outs prevent automatic reactivation, but an already
@@ -2247,11 +2334,19 @@ class AppDatabase:
                 # synchronize delivery. Admit it under the same lock as retirement.
                 if successor and review_limits.latest_only():
                     execute(
-                        "SELECT 1 FROM mira_review_jobs WHERE platform=? AND owner=? AND repo=? AND pr_number=? "
-                        "AND installation_id=? AND snapshot_data<>'' AND error<>'cancelled_by_user' "
+                        "SELECT 1 WHERE (?=1 OR EXISTS (SELECT 1 FROM mira_review_jobs WHERE "
+                        "platform=? AND owner=? AND repo=? AND pr_number=? "
+                        "AND installation_id=? AND snapshot_data<>'' AND error<>'cancelled_by_user')) "
                         "AND NOT EXISTS (SELECT 1 FROM mira_review_jobs WHERE platform=? AND owner=? AND repo=? "
-                        "AND pr_number=? AND head_sha=? AND base_sha=?) LIMIT 1",
-                        (*key, successor["installation_id"], *key, head, base),
+                        "AND pr_number=? AND head_sha=? AND base_sha=?)",
+                        (
+                            int(recovery_time is not None),
+                            *key,
+                            successor["installation_id"],
+                            *key,
+                            head,
+                            base,
+                        ),
                     )
                     if cur.fetchone():
                         self.enqueue_review_job(
@@ -2260,7 +2355,7 @@ class AppDatabase:
                             pr_number=number,
                             head_sha=head,
                             base_sha=base,
-                            version_time=checked_at,
+                            version_time=checked_at if recovery_time is None else recovery_time,
                             _observation_cursor=cur,
                             **successor,
                         )

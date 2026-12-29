@@ -115,6 +115,26 @@ class GitHubAppAuth:
         response.raise_for_status()
         return int(response.json()["id"])
 
+    async def list_recent_pulls(
+        self, installation: int, owner: str, repo: str, *, page: int = 1
+    ) -> list[dict]:
+        """Read one page only, using the repository's known installation."""
+        token = await self.get_installation_token(installation)
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(
+                f"{_GITHUB_API_URL}/repos/{owner}/{repo}/pulls",
+                params={
+                    "state": "open",
+                    "sort": "updated",
+                    "direction": "desc",
+                    "per_page": 100,
+                    "page": page,
+                },
+                headers={"Authorization": f"Bearer {token}"},
+            )
+        response.raise_for_status()
+        return response.json()
+
     async def get_pull(self, installation: int, owner: str, repo: str, number: int) -> dict | None:
         token = await self.get_installation_token(installation)
         async with httpx.AsyncClient(timeout=10.0) as client:

@@ -498,13 +498,13 @@ async def _run_review_worker(
             config.review.codex_parallel_requests,
         )
         async with asyncio.TaskGroup() as tasks:
-            if (
-                dynamic_scaling()
-                and max(config.review.queue_workers, config.review.codex_parallel_requests) > 4
-            ):
+            if dynamic_scaling():
                 from mira.ai.adaptive_capacity import supervise_capacity
+                from mira.platforms.github.reconciliation import ReviewReconciler
 
-                tasks.create_task(supervise_capacity())
+                if max(config.review.queue_workers, config.review.codex_parallel_requests) > 4:
+                    tasks.create_task(supervise_capacity())
+                tasks.create_task(ReviewReconciler(_app_db, app_auth, bot_name).run())
             for worker in range(1, config.review.queue_workers + 1):
                 tasks.create_task(
                     _consume_review_jobs(app_auth, bot_name, config, worker=worker, on_poll=on_poll)
