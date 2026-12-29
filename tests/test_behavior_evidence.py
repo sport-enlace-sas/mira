@@ -513,3 +513,161 @@ def test_use_case_follows_specific_repository_calls_outside_the_changed_lines(
     }
     ctx = evidence_context(tmp_path, monkeypatch, anchor, 14, "Check currencies.", files)
     assert {u.path for u in ctx.ordered()} == set(files)
+
+
+def test_contract_windows_link_the_unchanged_picker_and_tests_without_other_domains(
+    tmp_path, monkeypatch
+):
+    path = "api/reports/usecases/statement.ts"
+    consumer = "web/reports/filters/picker.tsx"
+    test = "web/reports/filters/picker.spec.ts"
+    behavior = evidence_context(
+        tmp_path,
+        monkeypatch,
+        path,
+        2,
+        "The picker never shows returned currencies.",
+        {
+            path: "export function buildResult(rows) {\n return {originalCurrencies: rows.map(r => r.name)};\n}",
+            consumer: "const options = new Set([...query.data?.originalCurrencies, ...filters.originalCurrencies]);\nshow(options);",
+            test: "expect(query.data.originalCurrencies).toEqual(['USD']);",
+            "api/orders/picker.ts": "return order.originalCurrencies;",
+            "web/reports/notes.ts": "// response.originalCurrencies",
+            **{f"web/reports/test{i}.ts": "return new Date().toISOString();" for i in range(40)},
+        },
+    )
+    assert {u.path for u in behavior.units.values() if u.span.kind == "contract_window"} == {
+        consumer,
+        test,
+    }
+    assert behavior.summary(OWN, [])["progressive"]["windows"] == 2
+    assert not behavior.summary(OWN, [])["complete"]
+
+
+async def test_progressive_limit_does_not_certify_unread_source(monkeypatch):
+    from types import SimpleNamespace
+
+    from mira.core import saved_finding_verifier as verifier
+    from mira.core.behavior_evidence import BehaviorEvidence
+    from mira.core.finding_source_units import SourceUnit, Span
+
+    behavior = BehaviorEvidence("billing.py", ["calculate"], False, False, {}, set(), [])
+    for i in range(9):
+        u = SourceUnit(
+            OWN, "a" * 40, f"billing{i}.py", ["x" * 30000], Span("function", "calculate", 1, 1)
+        )
+        behavior.units[u.key] = u
+    row = {
+        "disposition": "accepted",
+        "carry": [],
+        "sources": [],
+        "reason": "supported",
+        "basis": "local",
+    }
+    grade = AsyncMock(side_effect=lambda *a, **k: dict(row))
+    monkeypatch.setattr(verifier, "_grade", grade)
+    result, receipts, limited = await verifier._follow_up(
+        None,
+        None,
+        [(None, SimpleNamespace(repository=OWN), None)],
+        candidate(),
+        row,
+        "",
+        [],
+        [],
+        None,
+        recovery=SimpleNamespace(),
+        behavior=behavior,
+    )
+    assert limited and result["disposition"] == "pending" and result["budget_stop"] == "pages"
+    assert grade.await_count == 5
+    assert sum(r["complete"] for r in receipts) == 5
+    assert not behavior.summary(OWN, receipts)["complete"]
+
+
+def test_progressive_selection_prefers_data_mapping_and_rendering_to_repeated_request_fields(
+    tmp_path, monkeypatch
+):
+    producer = "api/reports/usecases/picker.ts"
+    ui = "web/reports/page.tsx"
+    repeated = "send(filters.originalCurrencies);\n" + "// spacer\n" * 13
+    source = (
+        repeated * 5
+        + "const originalCurrencies = [...new Set(query.data?.originalCurrencies)];\n"
+        + "// spacer\n" * 17
+        + "<Picker options={originalCurrencies.map(mapItem)} />"
+    )
+    evidence = evidence_context(
+        tmp_path,
+        monkeypatch,
+        producer,
+        1,
+        "Verify filter choices.",
+        {producer: "return {originalCurrencies: entries};", ui: source},
+    )
+    windows = [
+        u for u in evidence.units.values() if u.path == ui and u.span.kind == "contract_window"
+    ]
+    assert len(windows) == 2
+    text = " ".join(" ".join(u.lines[u.span.start - 1 : u.span.end]) for u in windows)
+    assert "new Set" in text and "<Picker" in text
+
+
+def test_multi_line_contract_and_framework_hook_are_scoped_to_their_real_subject(
+    tmp_path, monkeypatch
+):
+    api = "api/reports/schema.ts"
+    page = "web/reports/statement-page.tsx"
+    test = "web/reports/statement-page.spec.tsx"
+    sources = {
+        api: "export const statementInput = z\n .object({\n columns: z.array(z.string()).min(1)\n })\n .strict();",
+        page: "export function StatementPage(){\n const choices=useMutation();\n return <List props={choices}/>;\n}",
+        test: "const mutation = (arg) => ({\n useMutation: () => ({arg}),\n});\nit('renders',()=>{render(<StatementPage/>);});",
+        "api/reports/router.ts": "export const route = {statement: staffProcedure.input(statementInput).query(handler)};",
+        **{
+            f"web/flow{i}/page.spec.tsx": "it('other',()=>{useMutation(new URLSearchParams());});"
+            for i in range(35)
+        },
+    }
+    (tmp_path / "schema").mkdir()
+    (tmp_path / "ui").mkdir()
+    schema = evidence_context(
+        tmp_path / "schema", monkeypatch, api, 3, "Missing column guard.", sources
+    )
+    assert any(
+        u.path == api and u.span.kind == "schema" and u.span.end == 5 for u in schema.units.values()
+    )
+    assert "statementInput" in schema.names
+    context = evidence_context(
+        tmp_path / "ui",
+        monkeypatch,
+        test,
+        2,
+        "The \x60useMutation\x60 mock skips callbacks.",
+        sources,
+    )
+    assert {u.path for u in context.units.values()} == {test, page}
+
+
+def test_shared_transaction_lookup_keeps_implementation_but_not_unrelated_sibling_calls(
+    tmp_path, monkeypatch
+):
+    path = "reports/save.ts"
+    sources = {
+        path: "export class SaveStatement {\n async execute(){\n return this.tx.runOrJoin(() => this.repo.getFigures());\n }\n}",
+        "lib/database.ts": "export class Transaction {\n runOrJoin(fn){ return fn(); }\n}",
+        "reports/figures.ts": "export function getFigures(){return 42;}",
+        "web/daily.spec.ts": "it('saves',()=>new SaveStatement().execute());",
+        "orders/checkout.ts": "export function confirmPayment(){return this.tx.runOrJoin(pay);}",
+        "orders/checkout.spec.ts": "it('charges',()=>confirmPayment());",
+        "catalog/grid.spec.ts": "it('loads',()=>tx.runOrJoin(loadGrid));",
+    }
+    context = evidence_context(
+        tmp_path, monkeypatch, path, 3, "Verify shared transaction.", sources
+    )
+    assert {u.path for u in context.units.values()} == {
+        path,
+        "lib/database.ts",
+        "reports/figures.ts",
+        "web/daily.spec.ts",
+    }

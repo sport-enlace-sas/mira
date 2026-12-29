@@ -460,3 +460,41 @@ def test_finding_scenario_uses_the_stronger_flow_for_blockers_and_security(
     from mira.core.finding_work import _finding_scenario
 
     assert _finding_scenario(severity, source) == expected
+
+
+@pytest.mark.asyncio
+async def test_progressive_budget_stops_a_stalled_provider_and_repeated_yields(monkeypatch):
+    import time
+
+    from mira.core import finding_work as work
+
+    monkeypatch.setattr(work, "_INVESTIGATION_SECONDS", 0.1)
+    store = MagicMock()
+    claim = {
+        "manifest_id": "m",
+        "candidate_key": "k",
+        "claim_token": "t",
+        "attempt": 19,
+        "interruptions": 18,
+        "progressive_turn": 1,
+        "progressive_since": time.time(),
+    }
+    cancelled = asyncio.Event()
+
+    async def hang():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    await asyncio.wait_for(work.process_claim(store, claim, hang), timeout=1)
+    assert cancelled.is_set()
+    result = store.finish_finding_verification.call_args.args[3]
+    assert (
+        result["disposition"] == "inconclusive" and result["metrics"]["budget_stop"] == "deadline"
+    )
+    claim.update(progressive_since=time.time(), progressive_turn=3)
+    await work.process_claim(store, claim, AsyncMock(side_effect=work.FindingTurnYield()))
+    assert store.finish_finding_verification.call_args.args[3]["metrics"]["budget_stop"] == "turns"
+    store.yield_finding_verification.assert_not_called()
+    store.retry_finding_verification.assert_not_called()

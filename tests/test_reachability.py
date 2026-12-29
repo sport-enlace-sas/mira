@@ -143,3 +143,28 @@ def test_citation_retry_preserves_both_roles_without_source_text():
     restored = CitationRecovery(None, "case", {"pages": page.pages})
     recovered, _ = restored.begin_page(refs, "rules")
     assert recovered["reachability"] == grade["reachability"]
+
+
+def test_only_real_cleanup_in_the_affected_test_can_prove_a_harness_leak():
+    from mira.core.reachability import verify_path
+
+    path = "reports/database.pg.spec.ts"
+    finding = candidate(path, 37)
+    finding.title = "Release the client when rollback fails"
+    finding.body = "If ROLLBACK rejects the client is not released."
+    finding.category = "resource-leak"
+
+    def loc(n):
+        return {"path": path, "repository": OWN, "sha": PIN, "line": n}
+
+    lines = [(loc(37), "await client.query('ROLLBACK');"), (loc(38), "client.release();")]
+    grade = {"reachability": scenario("transport"), "reason": "The only client leaks."}
+    assert verify_path(finding, grade, lines)["status"] == "verified"
+    for fake in [
+        (loc(37), "await mock.query('ROLLBACK');"),
+        (loc(37), "await client.query('ROLLBACK'); // mock()"),
+        ({**loc(37), "sha": "b" * 40}, lines[0][1]),
+    ]:
+        assert verify_path(finding, grade, [fake, lines[1]])["status"] == "unverified"
+    finding.title = "Missing test coverage"
+    assert verify_path(finding, grade, lines)["status"] == "unverified"

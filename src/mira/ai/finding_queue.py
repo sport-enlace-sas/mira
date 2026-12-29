@@ -752,15 +752,27 @@ class FindingVerificationQueue:
         token = uuid4().hex
         attempt += 1
         interruptions = 0
+        since = now
+        turn = 1
         if attempt > 1:
             cur.execute(
                 self.sql(
-                    "SELECT COUNT(*) FROM ai_finding_attempts WHERE manifest_id=? "
-                    "AND candidate_key=? AND outcome IN ('superseded','yielded','lease_expired')"
+                    "SELECT outcome,started_at,metrics FROM ai_finding_attempts WHERE manifest_id=? AND candidate_key=? "
                 ),
                 (manifest_id, key),
             )
-            interruptions = cur.fetchone()[0]
+            for outcome, started, raw in cur.fetchall():
+                interruptions += int(outcome in ("superseded", "yielded", "lease_expired"))
+                # Grandfather work from previous policies. An expired lease
+                # still counts even if the worker died before recording costs.
+                if outcome != "superseded" and "progressive_since" in json.loads(raw):
+                    since = min(since, started)
+                    turn += 1
+        budget = (
+            {"progressive_since": since, "progressive_turn": turn}
+            if review_limits.verify_fast()
+            else {}
+        )
         cur.execute(
             self.sql(
                 "UPDATE ai_finding_candidates SET status='running',attempt=?,claim_token=?,lease_until=?,"
@@ -770,10 +782,10 @@ class FindingVerificationQueue:
         )
         cur.execute(
             self.sql(
-                "INSERT INTO ai_finding_attempts(manifest_id,candidate_key,attempt,started_at,outcome) "
-                "VALUES(?,?,?,?,'running')"
+                "INSERT INTO ai_finding_attempts(manifest_id,candidate_key,attempt,started_at,outcome,metrics) "
+                "VALUES(?,?,?,?,'running',?)"
             ),
-            (manifest_id, key, attempt, now),
+            (manifest_id, key, attempt, now, json.dumps(budget)),
         )
         cur.execute(
             self.sql(
@@ -789,6 +801,7 @@ class FindingVerificationQueue:
             "candidate": json.loads(candidate),
             "attempt": attempt,
             "interruptions": interruptions,
+            **budget,
             "queue_wait_ms": max(
                 0, round(1000 * (now - (lease_until if status == "running" else available)))
             ),

@@ -954,3 +954,22 @@ def test_expired_continuation_recovers_before_unstarted_peer_then_rotates(stores
     )
     assert restarted.yield_finding_verification("active", "long", claim["claim_token"], metrics={})
     assert restarted.claim_finding_verification(lane="current")["candidate_key"] == "other"
+
+
+def test_progressive_clock_survives_yield_and_worker_loss(stores, monkeypatch):
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
+    store = stores[0]
+    completed_job(store, "progress", job=83, number=11, head="a", candidates=("one",))
+    store.attach_finding_delivery("progress", comment_id=85)
+    first = store.claim_finding_verification(lane="current")
+    assert first["progressive_turn"] == 1
+    metrics = {"progressive_since": first["progressive_since"]}
+    assert store.yield_finding_verification(
+        "progress", "one", first["claim_token"], metrics=metrics
+    )
+    second = store.claim_finding_verification(lane="current", lease_seconds=1)
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 2)
+    third = stores[1].claim_finding_verification(lane="current")
+    assert first["progressive_since"] == second["progressive_since"] == third["progressive_since"]
+    assert third["progressive_turn"] == 3 and third["interruptions"] == 2
