@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 import sys
 from collections import OrderedDict
 from dataclasses import asdict, replace
@@ -28,18 +29,23 @@ def relocate_quote(citation, refs):
     quote = citation.get("quote")
     if not isinstance(quote, str) or not 8 <= len(quote.strip()) <= 400 or "[redacted]" in quote:
         return None
+    # Match the same literal fragments as _cited_source. A full-line match
+    # is still ambiguous if the fragment appears on another visible line.
+    fragment = quote.strip()
     locations = {
-        (ref.sha, n)
+        (ref.sha, n, code)
         for ref in refs
         if ref.repository == citation.get("repository")
         and ref.path == citation.get("path")
         and citation.get("sha", ref.sha) == ref.sha
         for n, code in _numbered_source_lines(ref)
-        if code.strip() == quote.strip()
+        if fragment in code
     }
     if len(locations) == 1:
-        sha, line = locations.pop()
-        return {**citation, "line": line, "sha": sha}
+        sha, line, code = locations.pop()
+        # A wrong line cannot turn e.g. unpublish(invoice) into publish(invoice).
+        if re.search(r"(?<![\w$])" + re.escape(fragment) + r"(?![\w$])", code):
+            return {**citation, "line": line, "sha": sha}
     return None
 
 

@@ -32,6 +32,7 @@ from mira.core.evidence_sources import (
 from mira.core.file_types import language_from_path
 from mira.core.finding_context import _URL, _requested_names, symbol_hints
 from mira.core.finding_source_units import UnitPage, select_units, unit_pages
+from mira.core.investigation_budget import InvestigationBudget
 from mira.core.passes import (
     _ADMITTED_EVIDENCE_GAP,
     _cited_source,
@@ -1131,6 +1132,8 @@ async def _follow_up(
     recovery=None,
     behavior=None,
 ):
+    from mira.core import review_limits
+
     original = list(inspected)
     lookups = {}
     alternatives_tried = set()
@@ -1142,14 +1145,37 @@ async def _follow_up(
     guidance = behavior.guidance(trees[0][1].repository) if behavior else ""
     # Replayed pages count too. A yield or process restart must not turn
     # the next question into a fresh allowance. Leave one dependency check.
-    remaining = _MAX_FOLLOW_UP_PAGES if recovery else None
+    budget = InvestigationBudget(
+        _MAX_FOLLOW_UP_PAGES if recovery else None,
+        _MAX_LOOKUP_QUESTIONS,
+        bool(recovery) and review_limits.dynamic_scaling(),
+    )
+
+    def report_progress():
+        progress = getattr(recovery, "progress", None)
+        if budget.dynamic and progress is not None:
+            progress.update(
+                followup_pages=budget.pages,
+                page_limit=budget.page_limit,
+                source_lookups=len(lookups),
+                lookup_limit=budget.lookup_limit,
+            )
+
+    def would_exceed_limit(dossier):
+        # Overlapping units may end on a page entirely covered by a prior
+        # read. Never mark unseen lines as covered just to check the limit.
+        return budget.exhausted and any(
+            n not in covered[ref.repository, ref.sha, ref.path]
+            for ref in dossier
+            for n, _ in _numbered_source_lines(ref)
+        )
 
     def exhausted():
         return {
             **row,
             "disposition": "pending",
             "budget_stop": "pages",
-            "reason": "Which additional caller, guard or test resolves this claim after the six-page verification limit?",
+            "reason": "Which additional caller, guard or test resolves this claim after the verification page limit?",
         }
 
     def pages_for(source_units):
@@ -1173,15 +1199,13 @@ async def _follow_up(
                 u for u in direct if not u.receipt(covered[u.repository, u.sha, u.path])["complete"]
             ]
         for page in pages_for(direct):
-            if remaining == 0:
+            dossier = bounded_sources([*page.refs, *carry, *original], dossier_budget)
+            if would_exceed_limit(dossier):
                 row = exhausted()
                 limited = True
                 break
-            dossier = bounded_sources([*page.refs, *carry, *original], dossier_budget)
             if not page.record(dossier, covered, offsets):
                 continue
-            if remaining is not None:
-                remaining -= 1
             behavior.pages += 1
             row = await _grade(
                 llm,
@@ -1196,6 +1220,8 @@ async def _follow_up(
                 discussions,
                 recovery=recovery,
             )
+            budget.record_page(len(direct))
+            report_progress()
             inspected.extend(dossier)
             carry = bounded_sources([*row["carry"], *carry], 3000)
             if row["disposition"] != "pending":
@@ -1206,7 +1232,7 @@ async def _follow_up(
                 reason="Which caller or test resolves the conflicting evidence for this behavior?",
             )
     while row["disposition"] == "pending" and not row.get("budget_stop"):
-        if remaining == 0:
+        if budget.exhausted:
             # All direct units fit. A precise outstanding dependency question
             # may still use the final, separately bounded package pass.
             row["deferred_limit"] = "pages"
@@ -1221,7 +1247,7 @@ async def _follow_up(
                 break
             alternatives_tried.add(question)
         else:
-            if len(lookups) == _MAX_LOOKUP_QUESTIONS:
+            if len(lookups) >= budget.lookup_limit:
                 if recovery:
                     row["deferred_limit"] = "lookups"
                 limited = True
@@ -1231,6 +1257,7 @@ async def _follow_up(
                 _inspect, trees, finding, question, history
             )
             lookups[question] = bounded_sources([*more, *original], _SOURCE_BUDGET)
+            report_progress()
             limited |= more_limited
         supplement = lookups[question]
         found, selection_limited = await asyncio.to_thread(
@@ -1258,15 +1285,13 @@ async def _follow_up(
                 "lines or verbatim portions accompany later pages. Only supplied text is evidence. "
             )
         for page in pages_for(new_units) if new_units else [UnitPage([])]:
-            if remaining == 0:
+            dossier = bounded_sources([*page.refs, *carry, *supplement], dossier_budget)
+            if would_exceed_limit(dossier):
                 row = exhausted()
                 limited = True
                 break
-            dossier = bounded_sources([*page.refs, *carry, *supplement], dossier_budget)
             if not page.record(dossier, covered, offsets, supplement):
                 continue
-            if remaining is not None:
-                remaining -= 1
             row = await _grade(
                 llm,
                 indexing_llm,
@@ -1278,6 +1303,8 @@ async def _follow_up(
                 discussions,
                 recovery=recovery,
             )
+            budget.record_page(len(new_units), lookup=0 if repeated else len(lookups))
+            report_progress()
             inspected.extend(dossier)
             carry = bounded_sources([*row["carry"], *carry], 3000)
     if anchor:
