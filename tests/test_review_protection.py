@@ -505,3 +505,40 @@ def test_current_verification_and_report_keep_priority_after_diff(
     assert store.claim_finding_verification(lane="history") is None
     assert db.claim_next_review_job(prefer_history=True) is None
     assert store.claim_finding_verification(lane="current")["manifest_id"] == "head"
+
+
+def test_capacity_sample_uses_one_read_only_transaction(version_db, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from mira.ai.adaptive_capacity import _signals
+    from mira.db import postgres
+    from tests.test_ai_vault_flows import chain, connection
+
+    store = AIStore(version_db, tmp_path / "private")
+    cid, credential = connection(store, "codex-cli")
+    chain(store, cid, models=("primary", "secondary"))
+    monkeypatch.setattr("mira.ai.adaptive_capacity._resources_available", lambda: True)
+    connect = Mock(wraps=postgres.connect)
+    monkeypatch.setattr(postgres, "connect", connect)
+    observed = []
+    original = AIStore.assignments
+
+    def check(reader):
+        if version_db._backend == "postgres":
+            observed.append(reader.rows("SHOW transaction_read_only")[0][0])
+        return original(reader)
+
+    monkeypatch.setattr(AIStore, "assignments", check)
+    assert _signals(store) == (0, None, True)
+    if version_db._backend == "postgres":
+        assert observed == ["on"]
+        assert connect.call_count == 1
+        assert store.rows("SHOW transaction_read_only") == [("off",)]
+        assert connect.call_count == 2
+        store.execute("DELETE FROM ai_credential_routing WHERE credential_id=?", (credential,))
+        backfill = Mock(side_effect=AssertionError("Sampling cannot trigger a vault read"))
+        monkeypatch.setattr("mira.ai.store.Vault.backfill_routing", backfill)
+        assert _signals(store) == (0, None, True)
+        backfill.assert_not_called()
+    else:
+        connect.assert_not_called()

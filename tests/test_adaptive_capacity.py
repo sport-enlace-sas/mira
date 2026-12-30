@@ -288,3 +288,24 @@ def test_unavailable_telemetry_never_clears_real_cooldown():
     assert c.update(good, 1061) == "observe_prepare"
     assert c.update(good, 1121) == "prepare"
     assert (c.workers, c.slots) == (6, 4)
+
+
+@pytest.mark.parametrize("resources", [True, False])
+def test_stale_measurements_do_not_manufacture_a_capacity_incident(monkeypatch, resources):
+    from mira.ai import adaptive_capacity as adaptive
+
+    store = Mock()
+    store.db._backend = "sqlite"
+    store.connections.return_value = []
+    store.assignments.return_value = {}
+    store.routing_credentials_for.return_value = {}
+    store.rows.side_effect = [[(0,)], [(240,)], []]
+    monkeypatch.setattr(adaptive, "_resources_available", lambda: resources)
+    monkeypatch.setattr(
+        adaptive, "time", Mock(time=lambda: 5000, monotonic=Mock(side_effect=[0, 3]))
+    )
+    if resources:
+        with pytest.raises(TimeoutError):
+            adaptive._signals(store)
+    else:
+        assert adaptive._signals(store) == (240, None, False)
