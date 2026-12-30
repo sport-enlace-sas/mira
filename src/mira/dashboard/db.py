@@ -643,6 +643,7 @@ _FEEDBACK_HINTS = (
     ("reply_group", "TEXT"),
     ("revision_group", "TEXT NOT NULL DEFAULT ''"),
     ("evidenced_dismissal", "INTEGER NOT NULL DEFAULT 0"),
+    ("explicit_decision", "INTEGER"),
 )
 
 THREAD_FEEDBACK_MAX_ATTEMPTS = 4
@@ -2650,14 +2651,15 @@ class AppDatabase:
         reply_group: str | None = None,
         revision_group: str = "",
         evidenced_dismissal: bool = False,
+        explicit_decision: bool | None = None,
     ) -> bool:
         now = time.time()
         return bool(
             self._update_review_jobs(
                 "INSERT INTO mira_thread_feedback_jobs "
                 "(owner,repo,pr_number,installation_id,finding_comment_id,reply_comment_id,"
-                "recovery_id,reply_group,revision_group,evidenced_dismissal,next_attempt_at,created_at,updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                "recovery_id,reply_group,revision_group,evidenced_dismissal,explicit_decision,"
+                "next_attempt_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT (owner,repo,reply_comment_id) DO UPDATE SET recovery_id=excluded.recovery_id "
                 "WHERE excluded.recovery_id>0 AND mira_thread_feedback_jobs.recovery_id=0 "
                 "AND mira_thread_feedback_jobs.status='pending'",
@@ -2672,6 +2674,7 @@ class AppDatabase:
                     reply_group,
                     revision_group,
                     int(evidenced_dismissal),
+                    int(explicit_decision) if explicit_decision is not None else None,
                     now,
                     now,
                     now,
@@ -2723,6 +2726,14 @@ class AppDatabase:
             )
             extra: tuple
             order = ""
+            dynamic = review_limits.dynamic_scaling()
+            # Legacy rows can carry a cited dismissal but no explicit decision flag.
+            recent = (
+                "CASE WHEN COALESCE(j.explicit_decision,j.evidenced_dismissal)=1 "
+                "THEN j.created_at ELSE 0 END DESC, "
+                if dynamic
+                else ""
+            )
             if sibling is None:
                 turn_lock = " FOR UPDATE" if postgres else ""
                 execute("SELECT turn FROM mira_thread_feedback_turn WHERE id=1" + turn_lock)
@@ -2742,7 +2753,7 @@ class AppDatabase:
                 # retries, recoveries and legacy work without a grouping hint.
                 if turn != 2:
                     order = (
-                        "j.evidenced_dismissal DESC, "
+                        f"{recent}j.evidenced_dismissal DESC, "
                         f"(j.attempts=0 AND j.recovery_id=0 AND {repeated}) DESC, "
                     )
                     extra += (now,)
@@ -2760,7 +2771,7 @@ class AppDatabase:
                     "AND p.attempts=1 AND p.recovery_id=0 AND p.lease_until>?) "
                     f"AND ({rank}<2 OR NOT {repeated}) "
                 )
-                order = f"{rank}, j.evidenced_dismissal DESC, "
+                order = f"{rank}, {recent}j.evidenced_dismissal DESC, "
                 group = (sibling.reply_group, sibling.finding_comment_id)
                 extra = (
                     sibling.owner,
@@ -2774,6 +2785,16 @@ class AppDatabase:
                     now,
                     *group,
                 )
+            if dynamic:
+                # A rate limit on one reply also applies to its backlog. The
+                # AI flow is shared, GitHub limits belong to the installation.
+                where = (
+                    "AND NOT EXISTS (SELECT 1 FROM mira_thread_feedback_jobs w "
+                    "WHERE w.status='pending' AND w.next_attempt_at>? AND "
+                    "(w.last_error='ai_quota' OR (w.last_error='github_rate_limit' "
+                    "AND w.installation_id=j.installation_id))) "
+                ) + where
+                extra = (now, *extra)
             lock = " FOR UPDATE SKIP LOCKED" if postgres else ""
             execute(
                 "WITH next_job AS (SELECT owner,repo,reply_comment_id FROM mira_thread_feedback_jobs j "
@@ -2812,15 +2833,27 @@ class AppDatabase:
         retry_at: float = 0,
     ) -> bool:
         now = time.time()
-        if error == "daily_learning_budget":
-            # A concurrent inference can close the daily gate between claim and
-            # dispatch. Undo this claim only. The budget predicate gates re-entry.
+        throttled = (
+            retry and error in {"ai_quota", "github_rate_limit"} and review_limits.dynamic_scaling()
+        )
+        if error == "daily_learning_budget" or throttled:
+            # Quota and budget waits never consume the technical retry budget.
+            # Only the current lease holder may establish a new cooldown.
             return bool(
                 self._update_review_jobs(
                     "UPDATE mira_thread_feedback_jobs SET status='pending', attempts=attempts-1, "
+                    "next_attempt_at=COALESCE(?,next_attempt_at), last_error=COALESCE(?,last_error), "
                     "lease_until=0, lease_token='', updated_at=? "
                     "WHERE owner=? AND repo=? AND reply_comment_id=? AND status='running' AND lease_token=?",
-                    (now, job.owner, job.repo, job.reply_comment_id, job.lease_token),
+                    (
+                        max(now + 60, retry_at) if throttled else None,
+                        error if throttled else None,
+                        now,
+                        job.owner,
+                        job.repo,
+                        job.reply_comment_id,
+                        job.lease_token,
+                    ),
                 )
             )
         if error and retry and job.attempts < THREAD_FEEDBACK_MAX_ATTEMPTS:

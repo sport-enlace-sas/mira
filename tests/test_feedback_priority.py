@@ -245,3 +245,226 @@ def test_prioritize_cited_scope_dismissals_in_both_languages():
         assert not feedback_hints(body, "a")["evidenced_dismissal"]
     for body in ("Rechazado por el banco.", "Rejected requests.", "Rejected. Is this fixed?"):
         assert not feedback_hints(body + " See guard.py:3", "a")["evidenced_dismissal"]
+
+
+def enable_dynamic_learning(monkeypatch):
+    for name in ("MIRA_DYNAMIC_SCALING", "MIRA_LATEST_ONLY", "MIRA_VERIFY_FAST"):
+        monkeypatch.setenv(name, "1")
+    monkeypatch.delenv("MIRA_LEARNING_DAILY_TOKENS", raising=False)
+
+
+def test_dynamic_learning_recovers_expired_leases_without_overriding_explicit_caps(
+    persistent_queue, monkeypatch
+):
+    db, _ = persistent_queue
+    enable_dynamic_learning(monkeypatch)
+    now = [10000.0]
+    monkeypatch.setattr("mira.dashboard.db.time.time", lambda: now[0])
+    assert enqueue(db, 3, 1, "Fixed.")
+    stale = db.claim_next_thread_feedback()
+    now[0] += 2000
+    store = get_store(db)
+    store.save_run(
+        {
+            "id": "prior-learning",
+            "created_at": now[0],
+            "budget_lane": "learning",
+            "steps": [{"usage": {"total_tokens": 261335}}],
+        }
+    )
+    for limit in ("0", "250000", "invalid"):
+        monkeypatch.setenv("MIRA_LEARNING_DAILY_TOKENS", limit)
+        assert not store.learning_budget_available()
+        assert db.claim_next_thread_feedback() is None
+    monkeypatch.delenv("MIRA_LEARNING_DAILY_TOKENS")
+    monkeypatch.setenv("MIRA_DYNAMIC_SCALING", "0")
+    assert not store.learning_budget_available()
+    assert db.claim_next_thread_feedback() is None
+    monkeypatch.setenv("MIRA_DYNAMIC_SCALING", "1")
+    assert store.learning_budget_available()
+    current = db.claim_next_thread_feedback()
+    assert current.reply_comment_id == 1 and current.attempts == 2
+    assert not db.finish_thread_feedback(stale)
+    monkeypatch.setenv("MIRA_LEARNING_DAILY_TOKENS", "0")
+    assert db.finish_thread_feedback(current, error="daily_learning_budget")
+    assert db.claim_next_thread_feedback() is None
+    monkeypatch.setenv("MIRA_LEARNING_DAILY_TOKENS", "261336")
+    resumed = db.claim_next_thread_feedback()
+    assert resumed.attempts == 2 and db.finish_thread_feedback(resumed)
+    assert store.rows("SELECT lane,tokens FROM mira_review_spend") == [("learning", 261335)]
+
+
+def test_dynamic_learning_prefers_recent_decisions_and_reserves_oldest_turn(
+    persistent_queue, monkeypatch
+):
+    db, url = persistent_queue
+    enable_dynamic_learning(monkeypatch)
+    now = [10000.0]
+    monkeypatch.setattr("mira.dashboard.db.time.time", lambda: now[0])
+    assert enqueue(db, 1, 1, "Thanks")
+    for reply in (2, 3):
+        assert enqueue(db, 2, reply, "False positive. See api.py:19")
+    now[0] += 3600
+    # Pre-migration rows retain only the cited dismissal hint.
+    assert db.enqueue_thread_feedback("acme", "gannar", 12, 10, 1200, 12, evidenced_dismissal=True)
+    now[0] += 60
+    assert enqueue(db, 3, 4, "Corregido en src/guard.py:30")
+    now[0] += 60
+    assert enqueue(db, 4, 5, "Dismissed. PrivateExample")
+    now[0] += 60
+    for reply, text in enumerate(("Not fixed.", "Fixed?", "> Fixed.", "Thanks!"), 6):
+        assert enqueue(db, reply, reply, text)
+    now[0] += 61
+    for reply in (5, 4, 1, 12, 2):
+        with closing(AppDatabase(url)) as worker:
+            job = worker.claim_next_thread_feedback(collect_seconds=60)
+            assert job.reply_comment_id == reply
+            if reply == 2:
+                sibling = worker.claim_next_thread_feedback(sibling=job)
+                assert sibling.reply_comment_id == 3 and worker.finish_thread_feedback(sibling)
+            assert worker.finish_thread_feedback(job)
+    assert "PrivateExample" not in repr(
+        get_store(db).rows("SELECT * FROM mira_thread_feedback_jobs")
+    )
+
+
+def test_dynamic_quota_wait_preserves_retries_and_pauses_the_backlog(persistent_queue, monkeypatch):
+    from mira.ai.runtime import FlowExhaustedError
+
+    db, _ = persistent_queue
+    enable_dynamic_learning(monkeypatch)
+    now = [10000.0]
+    monkeypatch.setattr("mira.dashboard.db.time.time", lambda: now[0])
+    for i in (1, 2):
+        assert enqueue(db, i, i, "Thanks")
+    job = db.claim_next_thread_feedback()
+    error = thread_learning._technical_failure(
+        FlowExhaustedError(
+            {"id": "quota", "steps": [{"node_id": "test", "cause": "quota", "action": "wait"}]}
+        ),
+        "ai",
+    )
+    assert db.finish_thread_feedback(
+        job, error=error.code, retry=error.retry, retry_at=error.retry_at
+    )
+    assert db.claim_next_thread_feedback() is None
+    assert all(row["attempts"] == 0 for row in db.list_thread_feedback())
+    now[0] += 61
+    for reply in (2, 1):
+        resumed = db.claim_next_thread_feedback()
+        assert (resumed.reply_comment_id, resumed.attempts) == (reply, 1)
+        assert db.finish_thread_feedback(resumed)
+
+
+def test_dynamic_github_backoff_is_scoped_to_the_installation(persistent_queue, monkeypatch):
+    db, _ = persistent_queue
+    enable_dynamic_learning(monkeypatch)
+    now = [10000.0]
+    monkeypatch.setattr("mira.dashboard.db.time.time", lambda: now[0])
+    for i in (1, 2, 3):
+        assert enqueue(db, i, i, "Thanks", installation=10 if i < 3 else 11)
+    job = db.claim_next_thread_feedback()
+    assert db.finish_thread_feedback(job, error="github_rate_limit", retry=True, retry_at=11000)
+    assert db.claim_next_thread_feedback().reply_comment_id == 3
+    assert db.claim_next_thread_feedback() is None
+    now[0] += 1000
+    assert db.claim_next_thread_feedback().reply_comment_id == 2
+
+
+async def test_dynamic_spare_capacity_only_lends_one_turn_to_learning(monkeypatch):
+    import asyncio
+
+    import pytest
+
+    from mira.ai.inference_slots import AccountBusy
+    from mira.ai.review_turns import ReviewTurns
+
+    enable_dynamic_learning(monkeypatch)
+    monkeypatch.setenv("MIRA_CURRENT_FIRST", "1")
+    turns = ReviewTurns(capacity=4)
+    async with asyncio.timeout(3), turns.acquire("live", background=False, phase="review"):
+        monkeypatch.setenv("MIRA_DYNAMIC_SCALING", "0")
+        with pytest.raises(AccountBusy):
+            async with turns.acquire("old", background=True, phase="learning", wait=False):
+                pytest.fail("A legacy grant took a live slot")
+        monkeypatch.setenv("MIRA_DYNAMIC_SCALING", "1")
+        with pytest.raises(AccountBusy):
+            async with turns.acquire("report", background=True, phase="summary", wait=False):
+                pytest.fail("A report took a live slot")
+        async with turns.acquire("first", background=True, phase="learning", wait=False) as slot:
+            assert slot == 2
+            with pytest.raises(AccountBusy):
+                async with turns.acquire("extra", background=True, phase="learning", wait=False):
+                    pytest.fail("A second learning call took a live slot")
+            async with turns.acquire("next", background=False, verification=True, wait=False):
+                pass
+    assert turns.owner is None and not turns.background
+
+
+async def test_aged_learning_yields_to_unserved_pr_before_repeated_live_work(monkeypatch):
+    import asyncio
+
+    from mira.ai.review_turns import ReviewTurns
+
+    enable_dynamic_learning(monkeypatch)
+    monkeypatch.setenv("MIRA_CURRENT_FIRST", "1")
+    now = [0.0]
+    turns = ReviewTurns(lambda: now[0], capacity=2)
+    order = []
+
+    async def run(pr, phase):
+        async with turns.acquire(pr, background=phase in {"learning", "summary"}, phase=phase):
+            order.append(pr)
+            await asyncio.sleep(0)
+
+    async with (
+        asyncio.timeout(3),
+        turns.acquire("ongoing", background=False),
+        asyncio.TaskGroup() as tasks,
+        turns.acquire("busy", background=False),
+    ):
+        tasks.create_task(run("learning", "learning"))
+        tasks.create_task(run("new", "review"))
+        tasks.create_task(run("ongoing", "review"))
+        await asyncio.sleep(0)
+        now[0] = 601
+    assert order == ["new", "learning", "ongoing"]
+    assert turns.owner is None and not turns.background
+
+
+def test_explicit_feedback_decisions_exclude_negation_questions_and_unrelated_wording():
+    from mira.analysis.feedback_scheduling import feedback_hints
+
+    for text in (
+        "I fixed this in src/guard.py:5.",
+        "Ya lo corregí.",
+        "Rechazado, fuera del alcance.",
+        "This is a false positive.",
+        "**Dismissed**. The guard already exists.",
+    ):
+        assert feedback_hints(text, "a")["explicit_decision"]
+    for text in (
+        "Please do not dismiss this.",
+        "Is this a false positive? See src/guard.py:5.",
+        "No es un falso positivo.",
+        "Rejected requests should be retried.",
+        "Resolved addresses must be validated.",
+    ):
+        assert not feedback_hints(text, "a")["explicit_decision"]
+
+
+def test_quota_on_one_route_does_not_hide_an_invalid_assessment(monkeypatch):
+    from mira.ai.runtime import FlowExhaustedError
+
+    enable_dynamic_learning(monkeypatch)
+    failure = FlowExhaustedError(
+        {
+            "id": "mixed",
+            "steps": [
+                {"node_id": "first", "cause": "quota", "action": "wait"},
+                {"node_id": "second", "cause": "invalid", "action": "retry"},
+            ],
+        }
+    )
+    error = thread_learning._technical_failure(failure, "ai")
+    assert error.retry and error.code == "ai_flow_temporarily_unavailable"
