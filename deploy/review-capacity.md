@@ -11,7 +11,7 @@ The queue uses two configurable daily admission limits in UTC.
 | Work | Environment variable | Default tokens per day |
 | --- | --- | ---: |
 | Historical versions and their verification | `MIRA_HISTORY_DAILY_TOKENS` | 1,000,000 |
-| Learning from review discussions | `MIRA_LEARNING_DAILY_TOKENS` | 250,000 |
+| Learning from review discussions | `MIRA_LEARNING_DAILY_TOKENS` | Uncapped with dynamic scaling, otherwise 250,000 |
 
 Zero prevents admission for that lane. An active PR keeps its normal provider
 limits. These are admission thresholds. Already admitted work can finish and
@@ -20,6 +20,22 @@ reported by the provider and do not estimate the subscription reset date.
 Inspect `mira_review_spend` by UTC day and lane. Each inference run contributes
 once even when the audit queue redelivers an event. Queued work becomes
 eligible again after the UTC day changes.
+
+With dynamic scaling, leave the learning limit unset to keep processing the
+backlog across the UTC day. Explicit limits still apply at claim and inference
+time. Invalid values retain the 250,000-token fallback. Spend remains recorded.
+Two of every three batches favor the most recent explicit correction or
+dismissal. The third takes the oldest eligible reply, including expired
+leases and retries. GitHub throttling pauses the affected installation.
+Model quota exhaustion pauses learning across the shared flow. Both waits
+preserve retry attempts. Each reply still requires independent authorization,
+source assessment and human approval before a lesson can become active.
+
+With current-first scheduling and dynamic scaling enabled, a single learning
+call can borrow a spare parallel slot alongside live work. Under contention
+it must wait ten minutes and earn background credit. Every waiting PR must
+already have a slot in its requested live lane. A single-slot credential
+continues to give live work priority.
 
 Claude and Codex native session usage is refreshed under the credential lock.
 If a provider requires interactive login, reconnect that specific session.

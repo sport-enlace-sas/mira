@@ -16,6 +16,11 @@ _DISMISSAL = re.compile(
 _NEGATION = re.compile(
     r"\b(?:not (?:a )?|no (?:es )?(?:un )?)(?:false[ -]positive|falso positivo|by design|por dise[ñn]o|intentional|intencional)\b"
 )
+_DECISION = re.compile(
+    r"^(?:(?:i |we )?(?:already )?(?:fixed|addressed|corrected)|"
+    r"(?:ya )?(?:(?:lo |la )?correg[ií]|corregid[oa]|resuelt[oa]|solucionad[oa])|"
+    r"dismissed|descartad[oa]|resolved(?=[*.,:;!]|$))\b"
+)
 _CITATION = re.compile(rf"([\w@.\[\]/+-]{{1,400}}\.{CODE_EXTENSIONS})(?::|#l)([1-9]\d{{0,6}})\b")
 
 
@@ -24,13 +29,19 @@ def _digest(*values) -> str:
 
 
 def feedback_hints(text: str, original: str, reply: str = "") -> dict:
-    """Favor claims citing code. Only digests and a flag enter the queue."""
+    """Favor explicit replies. Only digests and scheduling flags enter the queue."""
     text = " ".join(text[:2500].casefold().split())
     citations = sorted(set(_CITATION.findall(text)))
+    rejected = explicit_rejection(text)
     dismissal = bool(
-        citations
-        and (_DISMISSAL.search(text) or explicit_rejection(text))
-        and not _NEGATION.search(text)
+        citations and (_DISMISSAL.search(text) or rejected) and not _NEGATION.search(text)
+    )
+    statement = text.lstrip("* ")
+    claim = re.sub(r"^(?:this is (?:a )?|es (?:un )?)", "", statement)
+    decision = bool(
+        (rejected or _DECISION.match(statement) or _DISMISSAL.match(claim))
+        and "?" not in text
+        and "¿" not in text
     )
     # Different wording may cite the same guard. Generic acknowledgements are
     # too weak to link distinct findings, even when their text is identical.
@@ -39,6 +50,7 @@ def feedback_hints(text: str, original: str, reply: str = "") -> dict:
         "reply_group": _digest(identity) if identity else "",
         "revision_group": _digest(original, reply) if original or reply else "",
         "evidenced_dismissal": dismissal,
+        "explicit_decision": decision,
     }
 
 
