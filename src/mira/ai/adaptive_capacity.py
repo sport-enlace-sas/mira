@@ -188,11 +188,50 @@ def _resources_available(root: Path = Path("/sys/fs/cgroup")) -> bool:
 
 
 def _signals(store) -> tuple[int, float | None, bool]:
+    started = time.monotonic()
+    if store.db._backend == "postgres":
+        from mira.ai.store import AIStore
+
+        class Snapshot(AIStore):
+            """Query the existing routing projections without initializing a second store."""
+
+            def __init__(self, db, cursor):
+                self.db = db
+                self.cursor = cursor
+                self.missing_route = False
+
+            def rows(self, statement, args=()):
+                self.cursor.execute(self.sql(statement), args)
+                return self.cursor.fetchall()
+
+            def _routing_info(self, credential_id):
+                # Only the router can backfill a legacy projection. The
+                # capacity sampler must never read the secret or assume quota.
+                self.missing_route = True
+                raise ValueError("Missing account projection")
+
+        with store.transaction() as cur:
+            cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            cur.execute("SET LOCAL statement_timeout = '2s'")
+            reader = Snapshot(store.db, cur)
+            pending, quota, healthy = _read_signals(reader)
+            if reader.missing_route and quota is not None and quota > 5:
+                quota = None
+    else:
+        pending, quota, healthy = _read_signals(store)
+
+    # A stale sample must stop growth. Genuine host, database or quota
+    # pressure still takes precedence and keeps the longer protection.
+    if time.monotonic() - started >= 2 and healthy and (quota is None or quota > 5):
+        raise TimeoutError("Stale capacity observations")
+    return pending, quota, healthy
+
+
+def _read_signals(store) -> tuple[int, float | None, bool]:
     from mira.ai.finding_queue import _active_group
     from mira.core.review_limits import job_scope
 
     now = time.time()
-    started = time.monotonic()
     review = store.rows(
         "SELECT COUNT(*) FROM mira_review_jobs WHERE status='pending' AND next_attempt_at<=? AND blocked_coverage_stages=0 "
         + job_scope(True),
@@ -261,7 +300,7 @@ def _signals(store) -> tuple[int, float | None, bool]:
     return (
         review + waiting,
         quota,
-        healthy and time.monotonic() - started < 2 and _resources_available(),
+        healthy and _resources_available(),
     )
 
 
@@ -288,6 +327,7 @@ async def supervise_capacity() -> None:
             continue
         controller = runtime.capacity
         stage = "read"
+        started = time.monotonic()
         try:
             pending, quota, healthy = await asyncio.wait_for(
                 asyncio.to_thread(_signals, runtime.store), 10
@@ -301,6 +341,7 @@ async def supervise_capacity() -> None:
             snapshot = dict(
                 asdict(pressure),
                 action=action,
+                sample_ms=round(1000 * (now - started)),
                 workers=controller.workers,
                 slots=controller.slots,
                 ts=time.time(),

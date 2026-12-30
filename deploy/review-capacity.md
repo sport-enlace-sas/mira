@@ -142,6 +142,10 @@ host/database headroom restore the baseline and inhibit growth for 15 minutes.
 A rising rate of operation timeouts or unavailable checkpoints above 25% in at
 least five recent decisions also trips this guard. Evidence limits and missing
 citations still prevent approval but do not throttle unrelated reviews.
+The sampler uses one read-only PostgreSQL snapshot for queue depth, health,
+routing and quota. The log includes sample_ms. A stale reading (two seconds
+or more) triggers the same baseline reset as a timeout unless a stronger
+guard applies. Unprojected credentials cannot authorize growth.
 A timeout reading or publishing capacity telemetry returns both limits to the
 baseline. It preserves any existing cooldown and requires two fresh, matching
 healthy observations for growth. The warning records the stage and remaining
