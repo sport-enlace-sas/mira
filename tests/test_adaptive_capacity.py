@@ -172,3 +172,64 @@ def test_waiting_route_set_counted_once_even_when_codex_is_second():
     step["waiting_providers"] = ["claude-cli"]
     c.observe(run, 80)
     assert not c.delays(90)
+
+
+@pytest.mark.parametrize(
+    "cause,healthy",
+    [
+        ("pages", True),
+        ("lookups", True),
+        ("wall_deadline", True),
+        ("deadline", True),
+        ("citation_mismatch", True),
+        ("checkpoint_unavailable", False),
+        ("operation_timeout", False),
+    ],
+)
+def test_policy_stops_are_not_infrastructure_failures(monkeypatch, enabled, cause, healthy):
+    import json
+    import time
+
+    from mira.ai.adaptive_capacity import _signals
+
+    store = Mock()
+    store.db._backend = "sqlite"
+    store.connections.return_value = []
+    store.assignments.return_value = {}
+    store.routing_credentials_for.return_value = {}
+    now = time.time()
+
+    def rows(query, *args):
+        if "c.finished_at,c.verdict" in query:
+            return [(now - 10, json.dumps({"technical_block": cause}))] * 6 + [(now - 15, "{}")] * 2
+        return [(25,)]
+
+    store.rows.side_effect = rows
+    monkeypatch.setattr("mira.ai.adaptive_capacity._resources_available", lambda: True)
+    assert _signals(store) == (50, None, healthy)
+
+
+def test_backlog_fills_preparation_and_inference_without_one_starving_the_other():
+    c = Capacity(8, 8)
+    # No calls queued when all four preparation lanes are in inference.
+    ready = Pressure(160, 0.94, 0, 3, 84)
+    for i in range(2):
+        c.update(ready, i * 60)
+    assert (c.workers, c.slots) == (6, 4)
+    for i in range(2):
+        c.update(Pressure(160, 0.95, 2, 21, 84), 120 + i * 60)
+    assert (c.workers, c.slots) == (6, 6)
+    # Provider health and quota still override a deep backlog.
+    c.update(Pressure(160, 0.96, 2, 21, 5), 240)
+    assert (c.workers, c.slots) == (4, 4)
+    assert c.update(ready, 300) == "cooldown"
+
+
+def test_sustained_shorter_wait_releases_additional_slots_without_a_backlog():
+    c = Capacity(8, 8)
+    for i in range(4):
+        c.update(Pressure(0, 0.95, 3, 36, 62), 60 * i)
+    assert c.slots == 8
+    for i in range(2):
+        c.update(Pressure(0, 0.1, 0, 0, 62), 240 + 60 * i)
+    assert c.slots == 6

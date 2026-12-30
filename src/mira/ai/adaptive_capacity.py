@@ -135,11 +135,19 @@ class Capacity:
             return "guard"
         if now < self.frozen_until:
             return "cooldown"
+        # Backlogged verifiers may all be in inference, with no additional
+        # tickets visible until preparation gets a turn. Grow one pool per
+        # decision, waiting for the next samples before filling the other.
+        backlog = pressure.pending >= self.workers
         if pressure.quota is None:
             action = "unobserved"
-        elif pressure.busy > 0.85 and pressure.p90 > 60 and pressure.ready:
+        elif pressure.busy > 0.85 and pressure.ready and pressure.p90 > (15 if backlog else 30):
             action = "inference"
-        elif pressure.pending and not pressure.ready and pressure.busy < 0.85:
+        elif (
+            pressure.pending
+            and not pressure.ready
+            and (pressure.busy < 0.85 or (backlog and self.workers <= self.slots))
+        ):
             action = "prepare"
         elif not pressure.pending and not pressure.ready and pressure.busy < 0.55:
             action = "idle"
@@ -198,19 +206,22 @@ def _signals(store) -> tuple[int, float | None, bool]:
             )[0][0]
             < 0.8
         )
-    # Compare recent technical interruptions, not unresolved product questions.
+    # Only availability failures belong in the capacity circuit breaker.
+    # Exhausting a search budget, a queue timer or citation checks must not
+    # decrease throughput. Those outcomes remain visible and block approval.
+    availability_failures = {"checkpoint_unavailable", "operation_timeout"}
     outcomes = store.rows(
         "SELECT c.finished_at,c.verdict FROM ai_finding_candidates c JOIN ai_finding_groups g ON g.manifest_id=c.manifest_id WHERE c.finished_at>=? AND "
         + _active_group(),
         (now - 1800,),
     )
     recent = [
-        bool(json.loads(data or "{}").get("technical_block"))
+        json.loads(data or "{}").get("technical_block") in availability_failures
         for end, data in outcomes
         if end >= now - 900
     ]
     previous = [
-        bool(json.loads(data or "{}").get("technical_block"))
+        json.loads(data or "{}").get("technical_block") in availability_failures
         for end, data in outcomes
         if end < now - 900
     ]

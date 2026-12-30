@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import heapq
-import json
 import re
 import time
 from collections import defaultdict
-from dataclasses import asdict, replace
+from dataclasses import replace
 
 from mira.core.behavior_evidence import COVERAGE_GAP, TEST_PATH, BehaviorEvidence, unchanged_heads
 from mira.core.citation_recovery import (
@@ -32,6 +30,7 @@ from mira.core.evidence_sources import (
 from mira.core.file_types import language_from_path
 from mira.core.finding_context import _URL, _requested_names, symbol_hints
 from mira.core.finding_source_units import UnitPage, select_units, unit_pages
+from mira.core.investigation_budget import InvestigationBudget
 from mira.core.passes import (
     _ADMITTED_EVIDENCE_GAP,
     _cited_source,
@@ -44,6 +43,7 @@ from mira.core.pinned_finding_tree import PinnedFindingTree, redact_evidence
 from mira.core.reachability import indices
 from mira.core.related_review_context import RelatedContext
 from mira.core.symbol_consumers import _calls_in_file
+from mira.core.verified_finding_cache import VerifiedFindingCache
 from mira.exceptions import ReviewSnapshotChanged
 from mira.index.extract import extract_symbols
 from mira.models import PRInfo, ReviewComment
@@ -836,24 +836,6 @@ def _contextual_proof(finding, basis, cites, refs):
     return False
 
 
-def _evidence_key(tree, scope, finding, refs, directions):
-    # The lookup itself always runs on the new pin. Require the ENTIRE blob of
-    # every input, not just the cited line or a matching candidate title.
-    if scope.get("force_full_review"):
-        return None
-    sources = []
-    for ref in refs:
-        if ref.repository != tree.repository or ref.sha != tree.sha or ref.path not in tree.blobs:
-            return None
-        sources.append(({**asdict(ref), "sha": ""}, tree.blobs[ref.path][0].hex()))
-    if not sources:
-        return None
-    data = [_EVIDENCE_POLICY, scope, asdict(finding), directions, sources]
-    return (
-        "local-verdict-v1:" + hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
-    )
-
-
 async def _grade(
     llm,
     indexing_llm,
@@ -912,17 +894,11 @@ async def _grade(
     # deadlines. A direct provider gets a fresh deadline for this single page.
     critic = indexing_llm or llm
     grade, repair = recovery.begin_page(refs, directions) if recovery else (None, False)
-    key = cached = None
     if reuse and not history and not discussions and not grade and not repair:
-        store, tree, scope = reuse
-        key = _evidence_key(tree, scope, finding, refs, directions)
-        if key:
-            cached = await asyncio.to_thread(store.get_review_checkpoint, key)
-    if cached:
-        grade = dict(cached["grade"])
-        # Revalidate each citation below and derive the current SHA from refs.
-        grade["citations"] = [{**c, "sha": tree.sha} for c in grade["citations"]]
-    elif not grade:
+        grade = await asyncio.to_thread(reuse.lookup, finding, refs, directions)
+        if grade and reuse.pair:
+            reuse.pair.decline()
+    if not grade:
         if recovery:
             await recovery.rotate_if_needed()
         if repair:
@@ -1028,17 +1004,8 @@ async def _grade(
         )
     if discussions:
         row["comparison"] = grade.get("comparison")
-    if cached:
-        row["reused_from_sha"] = cached["head_sha"]
-    elif key and grade["basis"] == "local" and row["disposition"] in {"accepted", "discarded"}:
-        clean = {
-            k: grade[k] for k in ("basis", "relation", "evidence", "citations", "reachability")
-        }
-        clean["reason"] = row["reason"]
-        if tree.sha[:7] not in clean["reason"]:
-            await asyncio.to_thread(
-                store.save_review_checkpoint, key, {"head_sha": tree.sha, "grade": clean}
-            )
+    if reuse and row["disposition"] in {"accepted", "discarded"}:
+        reuse.remember(grade, refs)
     if recovery:
         recovery.remember(grade, refs)
         await recovery.checkpoint()
@@ -1131,6 +1098,8 @@ async def _follow_up(
     recovery=None,
     behavior=None,
 ):
+    from mira.core import review_limits
+
     original = list(inspected)
     lookups = {}
     alternatives_tried = set()
@@ -1142,14 +1111,37 @@ async def _follow_up(
     guidance = behavior.guidance(trees[0][1].repository) if behavior else ""
     # Replayed pages count too. A yield or process restart must not turn
     # the next question into a fresh allowance. Leave one dependency check.
-    remaining = _MAX_FOLLOW_UP_PAGES if recovery else None
+    budget = InvestigationBudget(
+        _MAX_FOLLOW_UP_PAGES if recovery else None,
+        _MAX_LOOKUP_QUESTIONS,
+        bool(recovery) and review_limits.dynamic_scaling(),
+    )
+
+    def report_progress():
+        progress = getattr(recovery, "progress", None)
+        if budget.dynamic and progress is not None:
+            progress.update(
+                followup_pages=budget.pages,
+                page_limit=budget.page_limit,
+                source_lookups=len(lookups),
+                lookup_limit=budget.lookup_limit,
+            )
+
+    def would_exceed_limit(dossier):
+        # Overlapping units may end on a page entirely covered by a prior
+        # read. Never mark unseen lines as covered just to check the limit.
+        return budget.exhausted and any(
+            n not in covered[ref.repository, ref.sha, ref.path]
+            for ref in dossier
+            for n, _ in _numbered_source_lines(ref)
+        )
 
     def exhausted():
         return {
             **row,
             "disposition": "pending",
             "budget_stop": "pages",
-            "reason": "Which additional caller, guard or test resolves this claim after the six-page verification limit?",
+            "reason": "Which additional caller, guard or test resolves this claim after the verification page limit?",
         }
 
     def pages_for(source_units):
@@ -1173,15 +1165,13 @@ async def _follow_up(
                 u for u in direct if not u.receipt(covered[u.repository, u.sha, u.path])["complete"]
             ]
         for page in pages_for(direct):
-            if remaining == 0:
+            dossier = bounded_sources([*page.refs, *carry, *original], dossier_budget)
+            if would_exceed_limit(dossier):
                 row = exhausted()
                 limited = True
                 break
-            dossier = bounded_sources([*page.refs, *carry, *original], dossier_budget)
             if not page.record(dossier, covered, offsets):
                 continue
-            if remaining is not None:
-                remaining -= 1
             behavior.pages += 1
             row = await _grade(
                 llm,
@@ -1196,6 +1186,8 @@ async def _follow_up(
                 discussions,
                 recovery=recovery,
             )
+            budget.record_page(len(direct))
+            report_progress()
             inspected.extend(dossier)
             carry = bounded_sources([*row["carry"], *carry], 3000)
             if row["disposition"] != "pending":
@@ -1206,7 +1198,7 @@ async def _follow_up(
                 reason="Which caller or test resolves the conflicting evidence for this behavior?",
             )
     while row["disposition"] == "pending" and not row.get("budget_stop"):
-        if remaining == 0:
+        if budget.exhausted:
             # All direct units fit. A precise outstanding dependency question
             # may still use the final, separately bounded package pass.
             row["deferred_limit"] = "pages"
@@ -1221,7 +1213,7 @@ async def _follow_up(
                 break
             alternatives_tried.add(question)
         else:
-            if len(lookups) == _MAX_LOOKUP_QUESTIONS:
+            if len(lookups) >= budget.lookup_limit:
                 if recovery:
                     row["deferred_limit"] = "lookups"
                 limited = True
@@ -1231,6 +1223,7 @@ async def _follow_up(
                 _inspect, trees, finding, question, history
             )
             lookups[question] = bounded_sources([*more, *original], _SOURCE_BUDGET)
+            report_progress()
             limited |= more_limited
         supplement = lookups[question]
         found, selection_limited = await asyncio.to_thread(
@@ -1258,15 +1251,13 @@ async def _follow_up(
                 "lines or verbatim portions accompany later pages. Only supplied text is evidence. "
             )
         for page in pages_for(new_units) if new_units else [UnitPage([])]:
-            if remaining == 0:
+            dossier = bounded_sources([*page.refs, *carry, *supplement], dossier_budget)
+            if would_exceed_limit(dossier):
                 row = exhausted()
                 limited = True
                 break
-            dossier = bounded_sources([*page.refs, *carry, *supplement], dossier_budget)
             if not page.record(dossier, covered, offsets, supplement):
                 continue
-            if remaining is not None:
-                remaining -= 1
             row = await _grade(
                 llm,
                 indexing_llm,
@@ -1278,6 +1269,8 @@ async def _follow_up(
                 discussions,
                 recovery=recovery,
             )
+            budget.record_page(len(new_units), lookup=0 if repeated else len(lookups))
+            report_progress()
             inspected.extend(dossier)
             carry = bounded_sources([*row["carry"], *carry], 3000)
     if anchor:
@@ -1535,7 +1528,7 @@ async def verify_saved_finding(
         existing_code="",
     )  # The authoritative citation is re-read from the commit.
     request = _verdict_text(redact_evidence(reason or ""), 1200)
-    resume_key = prepared = None
+    resume_key = prepared = reuse = None
     try:
         # Pin creation can wait on repository initialization. Later tree reads
         # already bound each Git command, independently of the number of pages.
@@ -1634,30 +1627,23 @@ async def verify_saved_finding(
                     "Compare the interaction and assertions with the implementation before "
                     "claiming either is missing. A matching ID alone cannot prove coverage. "
                 )
-            reuse = None
             if (
                 complete
+                and anchored
+                and behavior
                 and not limited
                 and not history
                 and not thread_history
                 and len(trees) == 1
                 and not scope.get("missing_consumer_evidence")
                 and isinstance(llm, FlowProvider)
+                and (indexing_llm is None or indexing_llm is llm)
+                and llm.scenario in {"self_critique", "fix_verification"}
                 and llm.shared.get("finding_verification")
-                and llm.shared.get("verification_policy")
+                and llm.shared.get("force_full_review") is False
             ):
-                reuse = (
-                    llm.runtime.store,
-                    trees[0][1],
-                    {
-                        "pr": [own, pr.number, pr.base_sha],
-                        "scope": scope,
-                        "strategy": llm.shared.get("review_strategy"),
-                        "policy": llm.shared["verification_policy"],
-                        "force_full_review": llm.shared.get("force_full_review", True),
-                        "scenario": llm.scenario,
-                        "flow": llm.snapshot.get(llm.scenario),
-                    },
+                reuse = VerifiedFindingCache(
+                    llm, pr, scope, trees[0][1], behavior, _shown_lines(refs), _EVIDENCE_POLICY
                 )
             row = await _grade(
                 llm,
@@ -1788,8 +1774,8 @@ async def verify_saved_finding(
             result["artifact_evidence"] = behavior.artifacts
     if recovery and any(recovery.metrics.values()):
         result["citation_recovery"] = recovery.metrics
-    if row.get("reused_from_sha"):
-        result["reused_from_sha"] = row["reused_from_sha"]
+    if reuse and inspected == refs:
+        await reuse.finish(result)
     if thread_history:
         from mira.core.thread_history import assess_history
 

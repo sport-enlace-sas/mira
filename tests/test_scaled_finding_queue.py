@@ -171,3 +171,48 @@ def test_concurrent_scaled_claims_skip_stale_and_paused_groups_and_fence_expiry(
         "4", "0", claim["claim_token"], {"status": "confirmed"}
     )
     assert store.claim_finding_verification(lane="current") is None
+
+
+def test_resume_before_fresh_blocker_after_short_wait(stores, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    store, restarted, *_ = stores
+    review(store, 1, 4)
+    claim = store.claim_finding_verification(lane="current", lease_seconds=300)
+    assert claim["candidate_key"] == "0"
+    clock[0] += 30
+    assert store.yield_finding_verification(
+        "1", "0", claim["claim_token"], metrics={"progressive_since": 1000, "saved_pages": 2}
+    )
+    store.execute(
+        "UPDATE ai_finding_candidates SET candidate_data=? WHERE position=1",
+        (json.dumps({"severity": "BLOCKER"}),),
+    )
+    clock[0] += 100
+    store.execute("UPDATE ai_finding_current_turns SET phase=0 WHERE pr_number=1")
+    resumed = restarted.claim_finding_verification(lane="current")
+    assert resumed["candidate_key"] == "0"
+    # A fresh, high-severity candidate still gets its protected turn.
+    assert store.claim_finding_verification(lane="current")["candidate_key"] == "1"
+
+
+def test_parked_investigation_keeps_its_active_allowance(stores, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    store, restarted, *_ = stores
+    review(store, 1, 1)
+    first = store.claim_finding_verification(lane="current", lease_seconds=600)
+    clock[0] += 298
+    assert store.yield_finding_verification(
+        "1",
+        "0",
+        first["claim_token"],
+        metrics={"progressive_since": 1000, "session_elapsed_ms": 22000, "saved_pages": 2},
+    )
+    # Real 1546 timeline: 1,358 seconds between turns, 298 on a worker.
+    clock[0] += 1358
+    next_claim = restarted.claim_finding_verification(lane="current")
+    assert next_claim["progressive_spent_ms"] == 276000
+    assert next_claim["progressive_leased_ms"] == 298000
+    assert next_claim["progressive_queue_ms"] == 1358000
+    assert next_claim["progressive_since"] == 1000

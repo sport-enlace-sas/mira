@@ -11,7 +11,7 @@ The queue uses two configurable daily admission limits in UTC.
 | Work | Environment variable | Default tokens per day |
 | --- | --- | ---: |
 | Historical versions and their verification | `MIRA_HISTORY_DAILY_TOKENS` | 1,000,000 |
-| Learning from review discussions | `MIRA_LEARNING_DAILY_TOKENS` | 250,000 |
+| Learning from review discussions | `MIRA_LEARNING_DAILY_TOKENS` | Uncapped with dynamic scaling, otherwise 250,000 |
 
 Zero prevents admission for that lane. An active PR keeps its normal provider
 limits. These are admission thresholds. Already admitted work can finish and
@@ -20,6 +20,22 @@ reported by the provider and do not estimate the subscription reset date.
 Inspect `mira_review_spend` by UTC day and lane. Each inference run contributes
 once even when the audit queue redelivers an event. Queued work becomes
 eligible again after the UTC day changes.
+
+With dynamic scaling, leave the learning limit unset to keep processing the
+backlog across the UTC day. Explicit limits still apply at claim and inference
+time. Invalid values retain the 250,000-token fallback. Spend remains recorded.
+Two of every three batches favor the most recent explicit correction or
+dismissal. The third takes the oldest eligible reply, including expired
+leases and retries. GitHub throttling pauses the affected installation.
+Model quota exhaustion pauses learning across the shared flow. Both waits
+preserve retry attempts. Each reply still requires independent authorization,
+source assessment and human approval before a lesson can become active.
+
+With current-first scheduling and dynamic scaling enabled, a single learning
+call can borrow a spare parallel slot alongside live work. Under contention
+it must wait ten minutes and earn background credit. Every waiting PR must
+already have a slot in its requested live lane. A single-slot credential
+continues to give live work priority.
 
 Claude and Codex native session usage is refreshed under the credential lock.
 If a provider requires interactive login, reconnect that specific session.
@@ -115,23 +131,32 @@ at four review workers and four shared Codex calls. Verification has an
 independent set of preparation lanes and uses the same Codex pool.
 
 The supervisor samples every minute. Two consecutive samples with work
-waiting for preparation, no ready calls, and less than 85% occupancy add
-two workers. Two samples over 85% with ready calls and P90 session wait
-above 60 seconds add two Codex slots. The higher levels are six and eight.
+waiting for preparation and no ready calls add two workers if occupancy is
+below 85% or the backlog reaches the worker count and workers do not outnumber
+slots. Two samples above 85% with ready calls and P90 session wait above 30
+seconds add two Codex slots. The threshold drops to 15 seconds if the backlog
+reaches the worker count. The higher levels are six and eight.
 An idle pool or missing quota readings decrease the limits in steps.
-A quota response, repeated failures, technical blocks increasing above
-25% with at least five recent decisions, GitHub throttling or insufficient
+A quota response, repeated provider failures, GitHub throttling or insufficient
 host/database headroom restore the baseline and inhibit growth for 15 minutes.
+A rising rate of operation timeouts or unavailable checkpoints above 25% in at
+least five recent decisions also trips this guard. Evidence limits and missing
+citations still prevent approval but do not throttle unrelated reviews.
 Provider cooldowns remain authoritative. Active calls drain without revocation.
 Read the current sample in `ai_state` under `review-capacity` or search for
 `Adaptive review capacity` in the service log.
 
 The active queue alternates priority and rotation, with a separate first-service
 opportunity lent back to regular work when idle. Unfinished verifications keep
-their page receipts. The investigation can spend 480 seconds on work and
-one extra 120-second recovery after evidence was saved. Waiting for sessions
-does not consume active time. An absolute 960-second cap starts with the
-candidate's first turn. Technical blocks require follow-up and prevent approval.
+their page receipts and receive resume priority after 90 seconds on two of
+every four turns. The investigation can spend 480 seconds on work and
+one extra 120-second recovery after evidence was saved. Waiting for a session
+counts only toward a cumulative 960-second limit on worker ownership. Parked
+time between turns consumes neither allowance. Attempt metrics record previous
+worker and queue time separately in progressive_leased_ms and progressive_queue_ms.
+Investigations making progress can read up to 24 additional evidence pages and
+12 source lookups, within 14 turns including recovery. Ambiguous quotations
+require more evidence. Technical blocks require follow-up and prevent approval.
 The main review checks progress independently of status edits. After 15 minutes
 without progress it can recover once, allowing a bounded grace period for a
 running inference. Latest-version checks and immutable receipts still apply.

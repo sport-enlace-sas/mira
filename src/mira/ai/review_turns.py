@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 from mira.ai.inference_slots import AccountBusy
 from mira.config import CODEX_CAPACITIES
-from mira.core.review_limits import current_first
+from mira.core.review_limits import current_first, dynamic_scaling
 
 # 15 seconds for background per 85 foreground seconds under contention.
 # Calls are non-preemptible. Charge the full duration before granting again.
@@ -44,6 +44,7 @@ class ReviewTurns:
         self._clock = clock
         self._queued: dict[asyncio.Future, float] = {}
         self._ranks: dict[asyncio.Future, int] = {}
+        self._learning: set[asyncio.Future] = set()
         # Admit a bounded number of requests for each PR and phase. Other chunks
         # wait here, outside the broker, so another PR can take its next turn.
         self._admission: dict[tuple[str, bool, str, int], asyncio.Semaphore] = {}
@@ -78,32 +79,63 @@ class ReviewTurns:
             return reviewing > verifying
         return not self._last_verification
 
+    def _learning_turn(self, now: float) -> str | None:
+        """Lend one parallel slot without delaying a PR's first live turn."""
+        if (
+            not self._learning
+            or not self._active
+            or any(entry.background for entry in self._active.values())
+            or not dynamic_scaling()
+        ):
+            return None
+        served = {(entry.pr, entry.verification) for entry in self._active.values()}
+        if any((pr, False) not in served for pr in self.foreground) or any(
+            (pr, True) not in served for pr in self._verification
+        ):
+            return None
+        # An idle slot is available immediately. Under contention, wait for
+        # both age and earned credit before displacing another parallel batch.
+        oldest = min(
+            (pr for pr, queue in self.background.items() if queue[0] in self._learning),
+            key=lambda pr: self._queued[self.background[pr][0]],
+            default=None,
+        )
+        if oldest is not None and (self.foreground or self._verification):
+            age = now - self._queued[self.background[oldest][0]]
+            if self._last_background or self._credit < _MIN_CREDIT or age < _MAX_WAIT:
+                return None
+        return oldest
+
     def _grant(self) -> None:
+        prioritize_live = current_first()
         while len(self._active) < self.capacity and (
             self.foreground or self._verification or self.background
         ):
             live = bool(self.foreground or self._verification)
+            now = self._clock()
+            learning = self._learning_turn(now) if prioritize_live else None
             # A foreground batch may own a slot or be waking at its phase gate
             # without a ready ticket. Leave spare capacity for the live PR.
             if (
                 not live
-                and current_first()
+                and learning is None
+                and prioritize_live
                 and (
                     any(not entry.background for entry in self._active.values())
                     or any(not key[1] for key in self._users)
                 )
             ):
                 return
-            now = self._clock()
             # Age is a guard for the next available turn, never a promise to
             # interrupt a running CLI. Keep alternating when both lanes are old.
             oldest = min((self._queued[q[0]] for q in self.background.values()), default=now)
             background = bool(
                 self.background
                 and (
-                    not live
+                    learning is not None
+                    or not live
                     or (
-                        not current_first()
+                        not prioritize_live
                         and (not self._verification or self._last_verification)
                         and not self._last_background
                         and not any(entry.background for entry in self._active.values())
@@ -115,7 +147,9 @@ class ReviewTurns:
             lane = self._lane(background, verification)
             if len(lane) > 1 and next(iter(lane)) == self._last_pr.get((background, verification)):
                 lane.move_to_end(next(iter(lane)))
-            if background:
+            if learning is not None:
+                pr = learning
+            elif background:
                 # Round robin breaks ties. Age overrides the class of work.
                 ranks = self._queued if now - oldest >= _MAX_WAIT else self._ranks
                 pr = min(lane, key=lambda key: ranks[lane[key][0]])
@@ -180,7 +214,9 @@ class ReviewTurns:
         wait: bool = True,
     ) -> AsyncIterator[int]:
         if phase not in {"security", "review"}:
-            async with self._ticket(pr, background, verification, rank, wait) as slot:
+            async with self._ticket(
+                pr, background, verification, rank, wait, learning=phase == "learning"
+            ) as slot:
                 yield slot
             return
         limit = self.capacity if parallel_batches and not background else 1
@@ -202,12 +238,21 @@ class ReviewTurns:
 
     @asynccontextmanager
     async def _ticket(
-        self, pr: str, background: bool, verification: bool, rank: int, wait: bool
+        self,
+        pr: str,
+        background: bool,
+        verification: bool,
+        rank: int,
+        wait: bool,
+        *,
+        learning: bool = False,
     ) -> AsyncIterator[int]:
         lane = self._lane(background, verification)
         ticket = asyncio.get_running_loop().create_future()
         self._queued[ticket] = self._clock()
         self._ranks[ticket] = rank
+        if background and learning:
+            self._learning.add(ticket)
         lane.setdefault(pr, deque()).append(ticket)
         self._grant()
         try:
@@ -229,4 +274,5 @@ class ReviewTurns:
                     del lane[pr]
             self._queued.pop(ticket, None)
             self._ranks.pop(ticket, None)
+            self._learning.discard(ticket)
             self._grant()

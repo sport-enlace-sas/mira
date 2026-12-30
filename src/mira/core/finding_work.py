@@ -26,8 +26,8 @@ _INVESTIGATION_SECONDS = 480
 _WALL_SECONDS = 960
 _RECOVERY_SECONDS = 120
 _MAX_PROGRESSIVE_TURNS = 3
-# Three two-page slices, a dependency pass and one technical recovery.
-_MAX_DYNAMIC_TURNS = 5
+# Up to 26 pages in two-page slices, plus one bounded recovery.
+_MAX_DYNAMIC_TURNS = 14
 _MAX_VERIFICATION_LANES = 4
 _NEW_PR_VERIFICATION_LANES = 2
 _LAST_REVIEW_WORKER_ID = 4
@@ -270,6 +270,8 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
             "progressive_turn",
             "progressive_since",
             "progressive_spent_ms",
+            "progressive_leased_ms",
+            "progressive_queue_ms",
             "turn_started_at",
         )
         if k in claim
@@ -282,8 +284,16 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
         claim["verification_progress"] = progress
     recovered = bool(claim.get("recovery_used"))
     now = time.time()
-    wall_left = _WALL_SECONDS - max(0, now - budget.get("progressive_since", now))
     entered = budget.get("turn_started_at", budget.get("progressive_since", now))
+    # Keep the original readiness timestamp for reporting. A worker cannot
+    # investigate while parked. Hung calls and live session waits still count
+    # against the cumulative lease guard, including after a restart.
+    held = (
+        budget["progressive_leased_ms"] / 1000 + max(0, now - entered)
+        if "progressive_leased_ms" in budget
+        else max(0, now - budget.get("progressive_since", now))
+    )
+    wall_left = _WALL_SECONDS - held
     work_left = (
         _INVESTIGATION_SECONDS
         + (_RECOVERY_SECONDS if dynamic and recovered else 0)
@@ -363,7 +373,7 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
         label = (
             {
                 "deadline": "active work",
-                "wall_deadline": "elapsed time",
+                "wall_deadline": "cumulative worker time",
                 "turns": "turn",
                 "pages": "page",
                 "lookups": "source lookup",
@@ -398,7 +408,7 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
     renew = asyncio.create_task(monitor())
     try:
         # Recheck at the original work deadline. Session waits extend only the
-        # active allowance, never the monotonic cap including time between leases.
+        # active allowance, never the cumulative cap on time holding a lease.
         while True:
             done, _ = await asyncio.wait(
                 (task, renew), timeout=deadline, return_when=asyncio.FIRST_COMPLETED
@@ -565,6 +575,8 @@ async def _consume_finding(store, app_auth, claim):
                 # identity of a worker running the PR's technical review.
                 finding_verification=True,
                 verification_manifest_id=claim["manifest_id"],
+                verification_installation_id=installation,
+                verification_conflict=bool(claim["candidate"].get("conflict")),
                 verification_candidate_key=claim.get("candidate_key"),
                 verification_attempt=claim.get("attempt"),
                 verification_progress=claim.get("verification_progress"),

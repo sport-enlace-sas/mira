@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field, ValidationError
 from mira.ai.runtime import FlowExhaustedError, FlowProvider, classify, for_scenario
 from mira.analysis.feedback_scheduling import feedback_hints, seed_feedback_groups
 from mira.config import load_config
+from mira.core import review_limits
 from mira.core.finding_context import finding_context
 from mira.dashboard.db import THREAD_FEEDBACK_TIMEOUT_SECONDS, AppDatabase, ThreadFeedbackJob
 from mira.dashboard.models_config import llm_config_for
@@ -186,7 +187,12 @@ def _technical_failure(error: Exception, operation: str) -> ThreadAssessmentErro
         return ThreadAssessmentError(error.code)
     if isinstance(error, FlowExhaustedError):
         causes = {item["cause"] for item in error.causes}
-        retry = bool(causes & _TEMPORARY_AI_ERRORS)
+        # Another route may have returned a malformed answer. Keep its
+        # retry bounded instead of indefinitely suspending the whole queue.
+        temporary = causes & _TEMPORARY_AI_ERRORS
+        if review_limits.dynamic_scaling() and temporary == {"quota"}:
+            return ThreadAssessmentError("ai_quota", retry_at=time.time() + 60)
+        retry = bool(temporary)
         return ThreadAssessmentError(
             "ai_flow_temporarily_unavailable" if retry else "ai_flow_configuration",
             retry=retry,

@@ -34,8 +34,13 @@ _DEFAULTS = {"history": 1_000_000, "learning": 250_000}
 def within_budget(lane: str) -> str:
     """Only trusted lane names and bounded integers enter the admission SQL."""
     default = _DEFAULTS[lane]
+    configured = os.getenv(f"MIRA_{lane.upper()}_DAILY_TOKENS")
+    if lane == "learning" and configured is None and dynamic_scaling():
+        # The live scheduler and provider quotas still govern inference.
+        # Keep recording spend so an explicit limit takes effect immediately.
+        return "(1=1)"
     try:
-        cap = max(0, min(10**12, int(os.getenv(f"MIRA_{lane.upper()}_DAILY_TOKENS", default))))
+        cap = max(0, min(10**12, int(configured or default)))
     except ValueError:
         cap = default
     day = int(time.time() // 86400)
