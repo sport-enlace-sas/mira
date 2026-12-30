@@ -322,87 +322,43 @@ def test_daily_budgets_keep_foreground_and_learning_independent(version_db, tmp_
     assert db.claim_next_thread_feedback()
 
 
-async def test_only_identical_pinned_evidence_reuses_a_verified_local_grade(
-    version_db, tmp_path, monkeypatch
-):
-    from types import SimpleNamespace
+async def test_only_identical_pinned_evidence_reuses_a_verified_local_grade(tmp_path, monkeypatch):
+    import json
 
-    from mira.core import saved_finding_verifier as verifier
-    from mira.core.related_review_context import RelatedContext
-    from mira.models import ReviewComment, Severity
+    from tests.test_saved_finding_verifier import ANCHOR, OWN, decision, pull, save_objects
+    from tests.test_verification_reuse import LINE, run
+    from tests.test_verified_finding_cache import FILES, SCOPE, checkpoint_store, model
 
-    store = AIStore(version_db, tmp_path / "ai")
-    finding = ReviewComment(
-        "test.py",
-        1,
-        None,
-        Severity.WARNING,
-        "correctness",
-        "Wrong sign",
-        "The function returns a negative count.",
-        0.95,
-    )
+    monkeypatch.setenv("MIRA_INDEX_DIR", str(tmp_path))
+    monkeypatch.setenv("MIRA_VERIFY_FAST", "1")
+    store = checkpoint_store()
     calls = []
-
-    async def grade(*args, **kwargs):
-        ref = kwargs["sources_by_finding"][0][0]
-        calls.append(ref.sha)
-        return {
-            0: {
-                "basis": "local",
-                "reason": "Returns a negative count.",
-                "relation": "supports",
-                "reachability": {
-                    "kind": "direct",
-                    "origin": 1,
-                    "effect": 1,
-                    "same_claim": True,
-                    "guards_checked": True,
-                },
-                "evidence": "proven",
-                "citations": [
-                    {
-                        "repository": ref.repository,
-                        "path": ref.path,
-                        "line": 1,
-                        "quote": "return -1",
-                        "sha": ref.sha,
-                    }
-                ],
-            }
-        }
-
-    monkeypatch.setattr(verifier, "_critique_verdicts", grade)
+    answer = json.loads(
+        decision("proven", "supports", "Publication lacks a guard.", [(OWN, ANCHOR, 2, LINE)])
+    )
+    answer["verdicts"][0]["basis"] = "local"
 
     async def check(char, blob, version=1, manual=False):
-        sha = char * 40
-        source = RelatedContext("acme/repo", sha, "test.py", "1: return -1", "anchor")
-        tree = SimpleNamespace(repository="acme/repo", sha=sha, blobs={"test.py": (blob, 75)})
-        return await verifier._grade(
-            None,
-            None,
-            finding,
-            [source],
-            "",
-            [],
-            reuse=(
-                store,
-                tree,
-                {"pr": "acme/repo#5", "flow": version, "force_full_review": manual},
-            ),
-        )
+        files = {**FILES, "other.txt": char, ANCHOR: FILES[ANCHOR] + "\n" * 40 + blob}
+        pr = pull(save_objects(tmp_path, OWN, files))
+        llm = model(store, json.dumps(answer))
+        llm.snapshot["self_critique"]["version"] = version
+        llm.shared["force_full_review"] = manual
+        result = await run(pr, llm, SCOPE)
+        calls.extend([char] * llm.complete_with_tools.await_count)
+        return result, pr.head_sha
 
-    first = await check("a", b"123")
-    second = await check("b", b"123")
-    assert first["disposition"] == second["disposition"] == "accepted"
-    assert second["reachability"]["effect"]["sha"] == "b" * 40
-    assert second["sources"][0]["sha"] == "b" * 40
-    assert second["reused_from_sha"] == "a" * 40
-    await check("c", b"321")
-    await check("d", b"321", version=2)
-    await check("e", b"321", version=2, manual=True)
-    await check("f", b"321", version=2, manual=True)
-    assert calls == [x * 40 for x in "acdef"]
+    first, first_sha = await check("a", "# 123")
+    second, second_sha = await check("b", "# 123")
+    assert first["disposition"] == second["disposition"] == "confirmed"
+    assert second["reachability"]["effect"]["sha"] == second_sha
+    assert second["sources"][0]["sha"] == second_sha
+    assert second["reused_from_sha"] == first_sha
+    await check("c", "# 321")
+    await check("d", "# 321", version=2)
+    await check("e", "# 321", version=2, manual=True)
+    await check("f", "# 321", version=2, manual=True)
+    assert calls == list("acdef")
 
 
 def test_historical_reports_wait_out_budget_and_stay_paused_on_merge(
