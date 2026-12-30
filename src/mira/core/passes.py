@@ -1015,24 +1015,19 @@ def _render_frozen_sources(sources_by_finding: list[list[RelatedContext]]) -> st
     )
 
 
-async def _critique_verdicts(
-    llm: LLMProviderProtocol,
-    comments: list[ReviewComment],
-    learned_rules: list[str] | None = None,
-    custom_rules: list[dict[str, str]] | None = None,
-    indexing_llm: LLMProviderProtocol | None = None,
-    diff_files: list | None = None,
-    strict: bool = False,
-    supporting_evidence: str = "",
-    audit_verdicts: bool = False,
-    sources_by_finding: list[list[RelatedContext]] | None = None,
-    scenario: str = "self_critique",
-    discussion_count: int = 0,
-) -> dict[int, dict] | None:
-    """Collect each draft's grade once, independently of its eventual disposition."""
-    if not comments:
-        return {}
-
+def _critique_request(
+    comments,
+    learned_rules=None,
+    custom_rules=None,
+    diff_files=None,
+    *,
+    strict=False,
+    supporting_evidence="",
+    audit_verdicts=False,
+    sources_by_finding=None,
+    discussion_count=0,
+):
+    """Build the inference input shared by live grading and evidence fingerprints."""
     draft_lines = []
     for i, c in enumerate(comments):
         cited = (c.existing_code or "").strip()
@@ -1131,10 +1126,6 @@ async def _critique_verdicts(
         + "\n".join(draft_lines)
     )
 
-    from mira.ai.runtime import for_scenario
-
-    critic_llm = for_scenario(indexing_llm or _indexing_llm(llm), scenario)
-
     tool: dict = SUBMIT_CRITIQUE_TOOL
     if strict and audit_verdicts:
         tool = deepcopy(tool)
@@ -1180,12 +1171,48 @@ async def _critique_verdicts(
                     "additionalProperties": False,
                 }
                 item["required"].append("comparison")
+    return {
+        "messages": [{"role": "user", "content": critic_prompt}],
+        "tools": [tool],
+        "temperature": 0.0,
+    }
+
+
+async def _critique_verdicts(
+    llm: LLMProviderProtocol,
+    comments: list[ReviewComment],
+    learned_rules: list[str] | None = None,
+    custom_rules: list[dict[str, str]] | None = None,
+    indexing_llm: LLMProviderProtocol | None = None,
+    diff_files: list | None = None,
+    strict: bool = False,
+    supporting_evidence: str = "",
+    audit_verdicts: bool = False,
+    sources_by_finding: list[list[RelatedContext]] | None = None,
+    scenario: str = "self_critique",
+    discussion_count: int = 0,
+) -> dict[int, dict] | None:
+    """Collect each draft's grade once, independently of its eventual disposition."""
+    if not comments:
+        return {}
+
+    request = _critique_request(
+        comments,
+        learned_rules,
+        custom_rules,
+        diff_files,
+        strict=strict,
+        supporting_evidence=supporting_evidence,
+        audit_verdicts=audit_verdicts,
+        sources_by_finding=sources_by_finding,
+        discussion_count=discussion_count,
+    )
+    from mira.ai.runtime import for_scenario
+
+    critic_llm = for_scenario(indexing_llm or _indexing_llm(llm), scenario)
+
     try:
-        raw = await critic_llm.complete_with_tools(
-            messages=[{"role": "user", "content": critic_prompt}],
-            tools=[tool],
-            temperature=0.0,
-        )
+        raw = await critic_llm.complete_with_tools(**request)
         data = loads_lenient(raw) if raw else {}
         if not isinstance(data, dict):
             data = {}

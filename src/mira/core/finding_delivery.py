@@ -94,6 +94,8 @@ def project_finding_verification(
         }
         # A projection can be refreshed after a recheck. Only the current
         # decision owns the technical outcome and its summary-only routing.
+        row.pop("verification_cache", None)
+        row.pop("reused_from_sha", None)
         if row.pop("technical_block", None):
             row.pop("delivery_scope", None)
         row.update(
@@ -110,6 +112,7 @@ def project_finding_verification(
         for key in (
             "thread_history",
             "code_verdict",
+            "verification_cache",
             "reused_from_sha",
             "lookup_status",
             "evidence_policy",

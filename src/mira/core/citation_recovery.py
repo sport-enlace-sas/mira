@@ -95,6 +95,53 @@ class PreparedEvidence:
 prepared_evidence = PreparedEvidence()
 
 
+def restore_citations(grade, refs):
+    """Rebuild quotations from a fresh ordered page, using only its current pins."""
+    citations = []
+    for index, line, start, length in grade["positions"]:
+        ref = refs[index]
+        code = dict(_numbered_source_lines(ref))[line]
+        citations.append(
+            {
+                "repository": ref.repository,
+                "sha": ref.sha,
+                "path": ref.path,
+                "line": line,
+                "quote": code[start : start + length],
+            }
+        )
+    return {**grade, "citations": citations}
+
+
+def grade_receipt(grade, refs):
+    """Persist source offsets and the sanitized decision without the quoted code."""
+    positions = []
+    for cite in grade["citations"]:
+        ref = _cited_source(cite, refs)
+        if ref is None:
+            return None
+        code = dict(_numbered_source_lines(ref))[cite["line"]]
+        quote = cite["quote"].strip()
+        positions.append([refs.index(ref), cite["line"], code.index(quote), len(quote)])
+    return {
+        "basis": grade["basis"],
+        "relation": grade["relation"],
+        "evidence": grade["evidence"],
+        "reason": _verdict_text(redact_evidence(grade["reason"])),
+        "positions": positions,
+        "reachability": grade.get("reachability"),
+        **(
+            {"comparison": grade["comparison"]}
+            if isinstance(grade.get("comparison"), dict)
+            and all(
+                str(k).isdigit() and v in ("distinct", "repeat", "new_evidence", "uncertain")
+                for k, v in grade["comparison"].items()
+            )
+            else {}
+        ),
+    }
+
+
 class CitationRecovery:
     """Store no source excerpts. Reread authorized objects and revalidate every citation."""
 
@@ -215,52 +262,17 @@ class CitationRecovery:
             return None, True
         try:
             grade = self.previous["pages"][self.page]
-            citations = []
-            for index, line, start, length in grade["positions"]:
-                ref = refs[index]
-                code = dict(_numbered_source_lines(ref))[line]
-                citations.append(
-                    {
-                        "repository": ref.repository,
-                        "sha": ref.sha,
-                        "path": ref.path,
-                        "line": line,
-                        "quote": code[start : start + length],
-                    }
-                )
+            restored = restore_citations(grade, refs)
         except (IndexError, KeyError, TypeError, ValueError):
             return None, False
         self.metrics["reused_pages"] += 1
         if self.progress is not None:
             self.progress["reused_pages"] = self.metrics["reused_pages"]
-        return {**grade, "citations": citations}, False
+        return restored, False
 
     def remember(self, grade, refs):
-        positions = []
-        for cite in grade["citations"]:
-            ref = _cited_source(cite, refs)
-            if ref is None:
-                return
-            code = dict(_numbered_source_lines(ref))[cite["line"]]
-            quote = cite["quote"].strip()
-            positions.append([refs.index(ref), cite["line"], code.index(quote), len(quote)])
-        self.pages[self.page] = {
-            "basis": grade["basis"],
-            "relation": grade["relation"],
-            "evidence": grade["evidence"],
-            "reason": _verdict_text(redact_evidence(grade["reason"])),
-            "positions": positions,
-            "reachability": grade.get("reachability"),
-            **(
-                {"comparison": grade["comparison"]}
-                if isinstance(grade.get("comparison"), dict)
-                and all(
-                    str(k).isdigit() and v in ("distinct", "repeat", "new_evidence", "uncertain")
-                    for k, v in grade["comparison"].items()
-                )
-                else {}
-            ),
-        }
+        if receipt := grade_receipt(grade, refs):
+            self.pages[self.page] = receipt
 
     async def save_mismatch(self):
         # The normal retry budget and queue still govern the next inference.

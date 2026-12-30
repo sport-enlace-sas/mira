@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import heapq
-import json
 import re
 import time
 from collections import defaultdict
-from dataclasses import asdict, replace
+from dataclasses import replace
 
 from mira.core.behavior_evidence import COVERAGE_GAP, TEST_PATH, BehaviorEvidence, unchanged_heads
 from mira.core.citation_recovery import (
@@ -44,6 +42,7 @@ from mira.core.pinned_finding_tree import PinnedFindingTree, redact_evidence
 from mira.core.reachability import indices
 from mira.core.related_review_context import RelatedContext
 from mira.core.symbol_consumers import _calls_in_file
+from mira.core.verified_finding_cache import VerifiedFindingCache
 from mira.exceptions import ReviewSnapshotChanged
 from mira.index.extract import extract_symbols
 from mira.models import PRInfo, ReviewComment
@@ -836,24 +835,6 @@ def _contextual_proof(finding, basis, cites, refs):
     return False
 
 
-def _evidence_key(tree, scope, finding, refs, directions):
-    # The lookup itself always runs on the new pin. Require the ENTIRE blob of
-    # every input, not just the cited line or a matching candidate title.
-    if scope.get("force_full_review"):
-        return None
-    sources = []
-    for ref in refs:
-        if ref.repository != tree.repository or ref.sha != tree.sha or ref.path not in tree.blobs:
-            return None
-        sources.append(({**asdict(ref), "sha": ""}, tree.blobs[ref.path][0].hex()))
-    if not sources:
-        return None
-    data = [_EVIDENCE_POLICY, scope, asdict(finding), directions, sources]
-    return (
-        "local-verdict-v1:" + hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
-    )
-
-
 async def _grade(
     llm,
     indexing_llm,
@@ -912,17 +893,11 @@ async def _grade(
     # deadlines. A direct provider gets a fresh deadline for this single page.
     critic = indexing_llm or llm
     grade, repair = recovery.begin_page(refs, directions) if recovery else (None, False)
-    key = cached = None
     if reuse and not history and not discussions and not grade and not repair:
-        store, tree, scope = reuse
-        key = _evidence_key(tree, scope, finding, refs, directions)
-        if key:
-            cached = await asyncio.to_thread(store.get_review_checkpoint, key)
-    if cached:
-        grade = dict(cached["grade"])
-        # Revalidate each citation below and derive the current SHA from refs.
-        grade["citations"] = [{**c, "sha": tree.sha} for c in grade["citations"]]
-    elif not grade:
+        grade = await asyncio.to_thread(reuse.lookup, finding, refs, directions)
+        if grade and reuse.pair:
+            reuse.pair.decline()
+    if not grade:
         if recovery:
             await recovery.rotate_if_needed()
         if repair:
@@ -1028,17 +1003,8 @@ async def _grade(
         )
     if discussions:
         row["comparison"] = grade.get("comparison")
-    if cached:
-        row["reused_from_sha"] = cached["head_sha"]
-    elif key and grade["basis"] == "local" and row["disposition"] in {"accepted", "discarded"}:
-        clean = {
-            k: grade[k] for k in ("basis", "relation", "evidence", "citations", "reachability")
-        }
-        clean["reason"] = row["reason"]
-        if tree.sha[:7] not in clean["reason"]:
-            await asyncio.to_thread(
-                store.save_review_checkpoint, key, {"head_sha": tree.sha, "grade": clean}
-            )
+    if reuse and row["disposition"] in {"accepted", "discarded"}:
+        reuse.remember(grade, refs)
     if recovery:
         recovery.remember(grade, refs)
         await recovery.checkpoint()
@@ -1535,7 +1501,7 @@ async def verify_saved_finding(
         existing_code="",
     )  # The authoritative citation is re-read from the commit.
     request = _verdict_text(redact_evidence(reason or ""), 1200)
-    resume_key = prepared = None
+    resume_key = prepared = reuse = None
     try:
         # Pin creation can wait on repository initialization. Later tree reads
         # already bound each Git command, independently of the number of pages.
@@ -1634,30 +1600,23 @@ async def verify_saved_finding(
                     "Compare the interaction and assertions with the implementation before "
                     "claiming either is missing. A matching ID alone cannot prove coverage. "
                 )
-            reuse = None
             if (
                 complete
+                and anchored
+                and behavior
                 and not limited
                 and not history
                 and not thread_history
                 and len(trees) == 1
                 and not scope.get("missing_consumer_evidence")
                 and isinstance(llm, FlowProvider)
+                and (indexing_llm is None or indexing_llm is llm)
+                and llm.scenario in {"self_critique", "fix_verification"}
                 and llm.shared.get("finding_verification")
-                and llm.shared.get("verification_policy")
+                and llm.shared.get("force_full_review") is False
             ):
-                reuse = (
-                    llm.runtime.store,
-                    trees[0][1],
-                    {
-                        "pr": [own, pr.number, pr.base_sha],
-                        "scope": scope,
-                        "strategy": llm.shared.get("review_strategy"),
-                        "policy": llm.shared["verification_policy"],
-                        "force_full_review": llm.shared.get("force_full_review", True),
-                        "scenario": llm.scenario,
-                        "flow": llm.snapshot.get(llm.scenario),
-                    },
+                reuse = VerifiedFindingCache(
+                    llm, pr, scope, trees[0][1], behavior, _shown_lines(refs), _EVIDENCE_POLICY
                 )
             row = await _grade(
                 llm,
@@ -1788,8 +1747,8 @@ async def verify_saved_finding(
             result["artifact_evidence"] = behavior.artifacts
     if recovery and any(recovery.metrics.values()):
         result["citation_recovery"] = recovery.metrics
-    if row.get("reused_from_sha"):
-        result["reused_from_sha"] = row["reused_from_sha"]
+    if reuse and inspected == refs:
+        await reuse.finish(result)
     if thread_history:
         from mira.core.thread_history import assess_history
 
