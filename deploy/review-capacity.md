@@ -115,23 +115,32 @@ at four review workers and four shared Codex calls. Verification has an
 independent set of preparation lanes and uses the same Codex pool.
 
 The supervisor samples every minute. Two consecutive samples with work
-waiting for preparation, no ready calls, and less than 85% occupancy add
-two workers. Two samples over 85% with ready calls and P90 session wait
-above 60 seconds add two Codex slots. The higher levels are six and eight.
+waiting for preparation and no ready calls add two workers if occupancy is
+below 85% or the backlog reaches the worker count and workers do not outnumber
+slots. Two samples above 85% with ready calls and P90 session wait above 30
+seconds add two Codex slots. The threshold drops to 15 seconds if the backlog
+reaches the worker count. The higher levels are six and eight.
 An idle pool or missing quota readings decrease the limits in steps.
-A quota response, repeated failures, technical blocks increasing above
-25% with at least five recent decisions, GitHub throttling or insufficient
+A quota response, repeated provider failures, GitHub throttling or insufficient
 host/database headroom restore the baseline and inhibit growth for 15 minutes.
+A rising rate of operation timeouts or unavailable checkpoints above 25% in at
+least five recent decisions also trips this guard. Evidence limits and missing
+citations still prevent approval but do not throttle unrelated reviews.
 Provider cooldowns remain authoritative. Active calls drain without revocation.
 Read the current sample in `ai_state` under `review-capacity` or search for
 `Adaptive review capacity` in the service log.
 
 The active queue alternates priority and rotation, with a separate first-service
 opportunity lent back to regular work when idle. Unfinished verifications keep
-their page receipts. The investigation can spend 480 seconds on work and
-one extra 120-second recovery after evidence was saved. Waiting for sessions
-does not consume active time. An absolute 960-second cap starts with the
-candidate's first turn. Technical blocks require follow-up and prevent approval.
+their page receipts and receive resume priority after 90 seconds on two of
+every four turns. The investigation can spend 480 seconds on work and
+one extra 120-second recovery after evidence was saved. Waiting for a session
+counts only toward a cumulative 960-second limit on worker ownership. Parked
+time between turns consumes neither allowance. Attempt metrics record previous
+worker and queue time separately in progressive_leased_ms and progressive_queue_ms.
+Investigations making progress can read up to 24 additional evidence pages and
+12 source lookups, within 14 turns including recovery. Ambiguous quotations
+require more evidence. Technical blocks require follow-up and prevent approval.
 The main review checks progress independently of status edits. After 15 minutes
 without progress it can recover once, allowing a bounded grace period for a
 running inference. Latest-version checks and immutable receipts still apply.

@@ -674,3 +674,44 @@ async def test_dynamic_wall_deadline_interrupts_session_wait_without_a_retry(mon
     assert cancelled.is_set() and verdict["technical_block"] == "wall_deadline"
     store.retry_finding_verification.assert_not_called()
     assert verdict["metrics"]["saved_pages"] == 1
+
+
+async def test_queued_time_is_not_investigation_time(monkeypatch):
+    from mira.core import finding_work as work
+
+    claim = _dynamic_claim(monkeypatch)
+    claim.update(
+        progressive_since=claim["progressive_since"] - 1656,
+        progressive_spent_ms=276000,
+        progressive_leased_ms=298000,
+        progressive_queue_ms=1358000,
+        progressive_turn=3,
+    )
+    store = MagicMock()
+    verify = AsyncMock(return_value={"disposition": "rejected"})
+    await work.process_claim(store, claim, verify)
+    verify.assert_awaited_once()
+    verdict = store.finish_finding_verification.call_args.args[3]
+    assert verdict["disposition"] == "rejected"
+    assert verdict["metrics"]["progressive_queue_ms"] == 1358000
+    assert verdict["metrics"]["progressive_leased_ms"] == 298000
+
+
+async def test_resuming_does_not_reset_the_leased_time_guard(monkeypatch):
+    from mira.core import finding_work as work
+
+    claim = _dynamic_claim(monkeypatch)
+    claim.update(
+        progressive_since=claim["progressive_since"] - 2500,
+        progressive_spent_ms=50000,
+        progressive_leased_ms=960000,
+        progressive_queue_ms=1540000,
+        progressive_turn=3,
+    )
+    store = MagicMock()
+    verify = AsyncMock()
+    await work.process_claim(store, claim, verify)
+    verify.assert_not_called()
+    verdict = store.finish_finding_verification.call_args.args[3]
+    assert verdict["technical_block"] == "wall_deadline"
+    assert verdict["metrics"]["progressive_leased_ms"] == 960000

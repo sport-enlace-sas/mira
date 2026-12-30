@@ -85,7 +85,7 @@ _IDENTITY_FIELDS = ("job_id", "repository", "pr_number", "base_sha", "head_sha")
 _PUBLICATION_INTERVAL = 30
 _PUBLICATION_LEASE = 300
 _HISTORY_TURN_INTERVAL = 5
-_RESUME_PRIORITY_SECONDS = 8 * 60
+_RESUME_PRIORITY_SECONDS = 90
 _FINDING_COLUMNS = (
     "c.manifest_id,g.job_id,g.context_data,c.candidate_key,c.candidate_data,"
     "c.attempt,c.status,c.available_at,c.lease_until"
@@ -851,6 +851,7 @@ class FindingVerificationQueue:
         interruptions = 0
         since = now
         spent = 0.0
+        leased = 0.0
         dynamic = review_limits.verify_fast() and review_limits.dynamic_scaling()
         checkpoint_pages = 0
         recovery_used = False
@@ -875,6 +876,9 @@ class FindingVerificationQueue:
                 if dynamic or outcome != "superseded":
                     elapsed = max(0, (finished or now) - started)
                     if dynamic:
+                        # Actual ownership only. A release returns capacity to the pool.
+                        # Count time until lease expiry on crashes, never time parked.
+                        leased += elapsed
                         # A grouped run bills half the tokens to each candidate, but both
                         # experienced the entire wait. Older receipts only have billed wait.
                         wait = metrics.get("session_elapsed_ms", metrics.get("session_wait_ms", 0))
@@ -890,7 +894,12 @@ class FindingVerificationQueue:
                 "progressive_spent_ms": round(spent * 1000),
                 "turn_started_at": now,
                 **(
-                    {"checkpoint_pages": checkpoint_pages, "recovery_used": recovery_used}
+                    {
+                        "checkpoint_pages": checkpoint_pages,
+                        "recovery_used": recovery_used,
+                        "progressive_leased_ms": round(leased * 1000),
+                        "progressive_queue_ms": round(max(0.0, now - since - leased) * 1000),
+                    }
                     if dynamic
                     else {}
                 ),
