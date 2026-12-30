@@ -233,3 +233,58 @@ def test_sustained_shorter_wait_releases_additional_slots_without_a_backlog():
     for i in range(2):
         c.update(Pressure(0, 0.1, 0, 0, 62), 240 + 60 * i)
     assert c.slots == 6
+
+
+@pytest.mark.parametrize("failure", ["read", "publish"])
+async def test_telemetry_timeout_needs_two_clean_samples_without_extending_guard(
+    monkeypatch, failure
+):
+    from mira.ai import adaptive_capacity as adaptive
+    from mira.ai import runtime as runtime_module
+
+    c = Capacity(8, 8)
+    healthy = Pressure(222, 0.61, 0, 3, 83)
+    for i in range(3):
+        c.update(healthy, i * 60)
+    assert c.workers == 6
+    runtime = Mock(capacity=c, scaling=True)
+    monkeypatch.setattr(runtime_module, "current", lambda: runtime)
+    monkeypatch.setattr("mira.platforms.github.reconciliation.github_healthy", lambda: True)
+    state = []
+
+    async def tick(_):
+        state.append((c.workers, c.slots))
+        if len(state) == 4:
+            raise asyncio.CancelledError
+
+    async def process(func, *args):
+        first = len(state) == 1
+        if func is adaptive._signals:
+            if first and failure == "read":
+                raise TimeoutError
+            return 222, 83, True
+        assert func is adaptive._persist
+        if first and failure == "publish":
+            raise TimeoutError
+        return None
+
+    monkeypatch.setattr(adaptive, "asyncio", Mock(wraps=asyncio, sleep=tick, to_thread=process))
+    with pytest.raises(asyncio.CancelledError):
+        await adaptive.supervise_capacity()
+    # Immediately fall back to baseline. A fresh pair of samples must agree.
+    assert state == [(6, 4), (4, 4), (4, 4), (6, 4)]
+
+
+def test_unavailable_telemetry_never_clears_real_cooldown():
+    c = Capacity(8, 8)
+    c.limit(100)
+    good = Pressure(222, 0.6, 0, 4, 82)
+    for t in (120, 180, 240):
+        c.missing_sample()
+        assert c.update(good, t) == "cooldown"
+    assert c.frozen_until == 1000
+    assert c.update(good, 1001) == "observe_prepare"
+    c.missing_sample()
+    assert c.update(good, 1061) == "observe_prepare"
+    assert c.update(good, 1121) == "prepare"
+    assert (c.workers, c.slots) == (6, 4)

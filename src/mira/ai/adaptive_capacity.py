@@ -56,6 +56,11 @@ class Capacity:
         # The router enforces the actual per-account Retry-After. This extra
         # hold only suppresses probes of higher concurrency after a reset.
         self.frozen_until = now + 900
+        self.missing_sample()
+
+    def missing_sample(self) -> None:
+        # Fail closed on missing telemetry. Discard the prior observation so
+        # growth needs two new healthy samples. Preserve any actual cooldown.
         self._resize(4)
         self.workers = min(self.worker_limit, 4)
         self._previous = ""
@@ -282,10 +287,12 @@ async def supervise_capacity() -> None:
         if runtime is None or not runtime.scaling:
             continue
         controller = runtime.capacity
+        stage = "read"
         try:
             pending, quota, healthy = await asyncio.wait_for(
                 asyncio.to_thread(_signals, runtime.store), 10
             )
+            stage = "decision"
             now = time.monotonic()
             delays = controller.delays(now)
             pressure = controller.sample(now, delays, pending, quota, healthy and github_healthy())
@@ -299,8 +306,17 @@ async def supervise_capacity() -> None:
                 ts=time.time(),
             )
             logger.info("Adaptive review capacity %s", snapshot)
+            stage = "publish"
             await asyncio.wait_for(asyncio.to_thread(_persist, runtime.store, snapshot), 5)
         except Exception as error:
-            controller.limit(time.monotonic())
+            if stage in {"read", "publish"} and isinstance(error, TimeoutError):
+                controller.missing_sample()
+            else:
+                controller.limit(time.monotonic())
             runtime.apply_capacity()
-            logger.warning("Capacity read failed, using baseline (%s)", type(error).__name__)
+            logger.warning(
+                "Capacity %s failed, using baseline (%s), remaining cooldown %.0fs",
+                stage,
+                type(error).__name__,
+                max(0.0, controller.frozen_until - time.monotonic()),
+            )

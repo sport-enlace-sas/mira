@@ -142,7 +142,10 @@ host/database headroom restore the baseline and inhibit growth for 15 minutes.
 A rising rate of operation timeouts or unavailable checkpoints above 25% in at
 least five recent decisions also trips this guard. Evidence limits and missing
 citations still prevent approval but do not throttle unrelated reviews.
-Provider cooldowns remain authoritative. Active calls drain without revocation.
+A timeout reading or publishing capacity telemetry returns both limits to the
+baseline. It preserves any existing cooldown and requires two fresh, matching
+healthy observations for growth. The warning records the stage and remaining
+cooldown. Provider cooldowns remain authoritative. Active calls drain without revocation.
 Read the current sample in `ai_state` under `review-capacity` or search for
 `Adaptive review capacity` in the service log.
 
