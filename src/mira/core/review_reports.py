@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 from mira.core.ci_snapshot import CIStatus
 from mira.core.diff_parser import parse_diff
+from mira.core.public_finding_brief import read_brief
 from mira.core.review_surfaces import (
     app_root_for_path,
     changed_navigation_targets,
@@ -808,6 +809,14 @@ def _finding_decisions(
         )
         if private_refs or inspected_foreign or (row.get("queue_status") and foreign_context_read):
             restrict_public_prose(entry, "Cross-repository finding", _PRIVATE_EVIDENCE_NOTE)
+            if row.get("queue_status") == "confirmed" and (
+                brief := read_brief(
+                    manifest["repository"], manifest["head_sha"], entry.path, entry.line, row
+                )
+            ):
+                # Keep the restriction flag: all original prose and patches stay private.
+                public_titles[entry.key] = entry.display_title = brief["title"]
+                entry.reason = brief["reason"]
         disposition = row.get("disposition")
         if disposition == "accepted" or (
             not disposition and row.get("stage") == "self_critique_verified"
@@ -1123,13 +1132,26 @@ class TechnicalVerdict:
             else f"See coverage manifest `{manifest.get('id', '')}` in the Mira dashboard."
         )
         comments = []
+        local_briefs = {
+            key: brief
+            for key, row in _queue_rows(manifest.get("finding_verification") or {}).items()
+            if row.get("queue_status") == "confirmed"
+            and (
+                brief := read_brief(
+                    manifest["repository"], manifest["head_sha"], row["path"], row["line"], row
+                )
+            )
+        }
         for comment in result.comments:
-            title = self.public_titles.get(_decision_key(comment.path, comment.line, comment.title))
+            key = _decision_key(comment.path, comment.line, comment.title)
+            title = self.public_titles.get(key)
             if title is not None:
                 comment = replace(
                     comment,
                     title=title,
-                    body=f"The evidence is in another repository. {link}",
+                    body=local_briefs[key]["reason"]
+                    if key in local_briefs
+                    else f"The evidence is in another repository. {link}",
                     agent_prompt=None,
                     suggestion=None,
                     existing_code="",

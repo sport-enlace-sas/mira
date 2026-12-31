@@ -94,6 +94,10 @@ def project_finding_verification(
         }
         # A projection can be refreshed after a recheck. Only the current
         # decision owns the technical outcome and its summary-only routing.
+        for field in ("public_brief", "public_brief_status"):
+            row.pop(field, None)
+            if status == "confirmed" and decision.get(field):
+                row[field] = decision[field]
         row.pop("verification_cache", None)
         row.pop("reused_from_sha", None)
         if row.pop("technical_block", None):

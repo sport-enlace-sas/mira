@@ -16,6 +16,7 @@ import httpx
 from mira.core.coverage_report import _dashboard_origin
 from mira.core.finding_work import finding_from_record, safe_finding_literal
 from mira.core.pinned_finding_tree import redact_evidence
+from mira.core.public_finding_brief import read_brief
 from mira.core.review_reports import _github_source, _public_prose
 from mira.models import KeyIssue, PRInfo, ReviewComment
 from mira.providers.formatting import format_comment_body, format_key_issues
@@ -63,7 +64,7 @@ def _prose(value, limit):
     return re.sub(r"\\`([^\\`\n|]{1,140})\\`", r"`\1`", text)
 
 
-_RESTRICTED_REASON = "A maintainer can inspect the restricted evidence in the authenticated review."
+_RESTRICTED_REASON = "This review included a related repository. A local explanation could not be verified. Open the authenticated audit for the full evidence."
 _LOCAL_QUESTION = "Which local guard, test or allowed input verifies the behavior at this location?"
 
 
@@ -79,9 +80,13 @@ def _question_text(verdict, restricted):
     return _prose(question, 1200)
 
 
-def _finding_title(candidate, verdict, restricted):
+def _brief(pr, candidate, verdict):
+    return read_brief(f"{pr.owner}/{pr.repo}", pr.head_sha, candidate.path, candidate.line, verdict)
+
+
+def _finding_title(candidate, verdict, restricted, brief):
     if restricted:
-        return "Review the restricted finding"
+        return _prose(brief["title"], 120) if brief else "Review the restricted finding"
     title = candidate.title.strip()
     if not title or title.casefold() in {"bug", "issue", "finding", "incomplete test coverage"}:
         detail = verdict.get("reason")
@@ -184,6 +189,19 @@ def _verified_suggestion(pr, candidate, verdict):
     return html.escape(change, quote=False) if cited else None
 
 
+def _manifest_link(manifest_id, manifest_url):
+    origin = _dashboard_origin()
+    if (
+        origin
+        and re.fullmatch(r"https?://[A-Za-z0-9.\[\]:-]+", origin)
+        and isinstance(manifest_id, str)
+        and re.fullmatch(r"[0-9a-f]{32}", manifest_id)
+        and manifest_url == f"{origin}/advisory-jobs/coverage/{manifest_id}"
+    ):
+        return f"[Full review manifest]({manifest_url})"
+    return ""
+
+
 def finding_thread_body(
     pr: PRInfo,
     candidate: ReviewComment,
@@ -192,6 +210,8 @@ def finding_thread_body(
     external_context: bool,
     bot_name: str = "miracodeai",
     allow_suggestion: bool = False,
+    manifest_id: str = "",
+    manifest_url: str | None = None,
 ) -> str:
     """Render the verifier decision; a draft correction is eligible only on its reviewed range."""
     status = verdict["disposition"]
@@ -203,12 +223,17 @@ def finding_thread_body(
     restricted = _restricted(pr, verdict, external_context)
     confirmed = status == "confirmed"
     patch = None
+    brief = _brief(pr, candidate, verdict) if restricted and confirmed else None
     if confirmed:
-        title = _finding_title(candidate, verdict, restricted)
+        title = _finding_title(candidate, verdict, restricted, brief)
         reason = _RESTRICTED_REASON if restricted else _prose(verdict.get("reason"), 1600)
+        if brief:
+            reason = _prose(brief["reason"], 480)
         body = reason or "The verifier confirmed the behavior at the cited location."
         prompt = "Inspect the restricted evidence in the authenticated review."
-        if not restricted:
+        if brief:
+            prompt = f"Verify and address the local behavior at the cited line. {brief['reason']}"
+        elif not restricted:
             anchor = _anchor(pr, candidate, verdict)
             where = f" at {anchor['path']}:{anchor['line']}" if _local_source(pr, anchor) else ""
             prompt = safe_finding_literal(candidate.agent_prompt) or (
@@ -224,6 +249,8 @@ def finding_thread_body(
         title = f"Review question · {_question_text(verdict, restricted)}"
         body = _RESTRICTED_REASON if restricted else ""
         prompt = "Inspect the cited code and reply with the source, test or contract a human reviewer can use to answer this question."
+    if restricted and not brief and (link := _manifest_link(manifest_id, manifest_url)):
+        body += f" {link}"
     body = "\n\n".join(filter(None, (body, _audit_evidence(pr, candidate, verdict, restricted))))
     comment = replace(
         candidate,
@@ -309,13 +336,14 @@ def finding_review_summary(
     for entry in entries:
         candidate, verdict = entry["candidate"], entry["verdict"]
         restricted = _restricted(pr, verdict, entry.get("external_context", True))
-        location = _summary_location(pr, candidate, verdict, restricted)
+        brief = _brief(pr, candidate, verdict) if restricted else None
+        location = _summary_location(pr, candidate, verdict, restricted and not brief)
         if location:
             # The shared table uses single-backtick cells. Encode delimiters in unusual file names.
             path, line = location
             path = quote(path, safe="/._- ")
         if entry["status"] == "confirmed":
-            title = _finding_title(candidate, verdict, restricted).replace("|", "&#124;")
+            title = _finding_title(candidate, verdict, restricted, brief).replace("|", "&#124;")
             issue = f"{candidate.severity.name.title()} · {title}"
             if location:
                 issues.append(KeyIssue(issue, path, line))
@@ -337,15 +365,8 @@ def finding_review_summary(
             f"{unresolved} review question{'s' if unresolved != 1 else ''}."
         )
     parts = ["**Mira Review Summary**", overview]
-    origin = _dashboard_origin()
-    if (
-        origin
-        and re.fullmatch(r"https?://[A-Za-z0-9.\[\]:-]+", origin)
-        and isinstance(manifest_id, str)
-        and re.fullmatch(r"[0-9a-f]{32}", manifest_id)
-        and manifest_url == f"{origin}/advisory-jobs/coverage/{manifest_id}"
-    ):
-        parts.append(f"[Full review manifest]({manifest_url})")
+    if link := _manifest_link(manifest_id, manifest_url):
+        parts.append(link)
     if issues:
         parts.append(_bounded_rows(format_key_issues(issues).strip().splitlines(), 24000))
     if unlocated:
@@ -369,7 +390,7 @@ async def process_finding_review(store, app_auth, claim):
     await _process_finding_delivery(store, app_auth, claim, grouped=True)
 
 
-def _review_entry(pr, changed, entry, external, bot_name):
+def _review_entry(pr, changed, entry, external, bot_name, manifest_id="", manifest_url=None):
     from mira.ai.finding_queue import _DISPOSITIONS
 
     verdict = entry["verdict"]
@@ -398,7 +419,14 @@ def _review_entry(pr, changed, entry, external, bot_name):
     )
     external = _restricted(pr, verdict, external)
     render = partial(
-        finding_thread_body, pr, candidate, verdict, external_context=external, bot_name=bot_name
+        finding_thread_body,
+        pr,
+        candidate,
+        verdict,
+        external_context=external,
+        bot_name=bot_name,
+        manifest_id=manifest_id,
+        manifest_url=manifest_url,
     )
     body = render()
     return {
@@ -498,7 +526,10 @@ async def _process_finding_delivery(store, app_auth, claim, *, grouped):
                 for row in manifest.get("files") or []
                 if isinstance(row, dict) and row.get("status") == "reviewed" and row.get("path")
             }
-            entries = [_review_entry(pr, changed, row, external, author) for row in rows]
+            entries = [
+                _review_entry(pr, changed, row, external, author, manifest_id, manifest.get("url"))
+                for row in rows
+            ]
             provider = GitHubProvider(
                 partial(app_auth.get_installation_token, ctx["installation_id"])
             )
