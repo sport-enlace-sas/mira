@@ -801,7 +801,10 @@ async def test_claim_projects_only_the_current_explanation_for_related_reviews(
     monkeypatch.setattr("mira.llm.create_llm", lambda _: llm)
     monkeypatch.setattr("mira.dashboard.models_config.llm_config_for", lambda purpose, base: base)
     monkeypatch.setattr("mira.ai.runtime.current", lambda: None)
+    process = AsyncMock(wraps=finding_work.process_claim)
+    monkeypatch.setattr(finding_work, "process_claim", process)
     await finding_work._consume_finding(store, MagicMock(), claim)
+    assert ("describe" in process.await_args.kwargs) is related
     saved = store.finish_finding_verification.call_args.args[3]
     assert saved["disposition"] == "confirmed"
     assert "reserve()" not in str(saved)

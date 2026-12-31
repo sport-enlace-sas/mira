@@ -680,7 +680,7 @@ async def _consume_finding(store, app_auth, claim):
         claim,
         verify,
         meter=meter,
-        describe=describe if claim["context"]["scope"].get("related") else None,
+        **({"describe": describe} if claim["context"]["scope"].get("related") else {}),
     )
 
 
