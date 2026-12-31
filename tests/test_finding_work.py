@@ -715,3 +715,102 @@ async def test_resuming_does_not_reset_the_leased_time_guard(monkeypatch):
     verdict = store.finish_finding_verification.call_args.args[3]
     assert verdict["technical_block"] == "wall_deadline"
     assert verdict["metrics"]["progressive_leased_ms"] == 960000
+
+
+async def test_optional_explanation_cannot_undo_verified_outcome_or_publish_after_lease_loss():
+    from mira.core.finding_work import process_claim, queue_records
+
+    key, candidate = next(iter(queue_records([draft()]).items()))
+    store = MagicMock()
+    claim = {
+        "manifest_id": "abc",
+        "job_id": 1,
+        "candidate_key": key,
+        "claim_token": "lease",
+        "attempt": 1,
+        "context": {},
+        "candidate": candidate,
+    }
+    original = {"disposition": "confirmed", "sources": [{"path": draft().path, "line": 2}]}
+    verify = AsyncMock(return_value=original)
+    describe = AsyncMock(side_effect=TimeoutError())
+    await process_claim(store, claim, verify, describe=describe)
+    describe.assert_awaited_once()
+    verdict = store.finish_finding_verification.call_args.args[3]
+    assert verdict["disposition"] == "confirmed" and "public_brief" not in verdict
+    assert verdict["public_brief_status"] == "unavailable"
+    store.retry_finding_verification.assert_not_called()
+    store.reset_mock()
+    store.renew_finding_claim.return_value = False
+
+    async def late(_):
+        await asyncio.sleep(0.1)
+        return {"title": "stale"}
+
+    await process_claim(store, claim, verify, describe=late, heartbeat=0.01)
+    store.finish_finding_verification.assert_not_called()
+
+
+@pytest.mark.parametrize("related", [True, False])
+async def test_claim_projects_only_the_current_explanation_for_related_reviews(
+    monkeypatch, related
+):
+    from mira.core import finding_work
+    from mira.core.related_review_context import RelatedContext
+    from mira.models import PRInfo
+
+    pr = PRInfo("Orders", "", "main", "topic", "", 12, "org", "project", "a" * 40, "b" * 40)
+    store = MagicMock()
+    key, candidate = next(iter(finding_work.queue_records([draft()]).items()))
+    scope = {"related": [{"repository": "org/foreign"}] if related else []}
+    claim = {
+        "manifest_id": "abc",
+        "job_id": 1,
+        "candidate_key": key,
+        "claim_token": "lease",
+        "attempt": 1,
+        "context": {"pr": asdict(pr), "installation_id": 42, "scope": scope},
+        "candidate": candidate,
+    }
+
+    async def verified(provider, pr, finding, **kwargs):
+        if related:
+            kwargs["local_evidence"].append(
+                RelatedContext(
+                    "org/project", pr.head_sha, finding.path, "2: reserve()", kind="anchor", line=2
+                )
+            )
+        return {
+            "disposition": "confirmed",
+            "reason": "Reserves twice",
+            "sources": [
+                {"repository": "org/project", "sha": pr.head_sha, "path": finding.path, "line": 2}
+            ],
+        }
+
+    llm = MagicMock(
+        complete=AsyncMock(
+            side_effect=[
+                '{"options":[{"title":"Protect reservations","reason":"Make the operation idempotent."}]}',
+                '{"pick":1}',
+            ]
+        )
+    )
+    monkeypatch.setattr("mira.core.saved_finding_verifier.verify_saved_finding", verified)
+    monkeypatch.setattr(finding_work, "allowed_consumers", lambda *_: {"org/foreign"})
+    monkeypatch.setattr("mira.llm.create_llm", lambda _: llm)
+    monkeypatch.setattr("mira.dashboard.models_config.llm_config_for", lambda purpose, base: base)
+    monkeypatch.setattr("mira.ai.runtime.current", lambda: None)
+    process = AsyncMock(wraps=finding_work.process_claim)
+    monkeypatch.setattr(finding_work, "process_claim", process)
+    await finding_work._consume_finding(store, MagicMock(), claim)
+    assert ("describe" in process.await_args.kwargs) is related
+    saved = store.finish_finding_verification.call_args.args[3]
+    assert saved["disposition"] == "confirmed"
+    assert "reserve()" not in str(saved)
+    if related:
+        assert saved["public_brief"]["text"]["title"] == "Protect reservations"
+        assert saved["public_brief_status"] == "matched"
+    else:
+        llm.complete.assert_not_awaited()
+        assert "public_brief" not in saved

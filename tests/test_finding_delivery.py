@@ -1520,3 +1520,83 @@ def test_historical_attempt_limits_do_not_become_review_questions():
     check = finding_check(projected, verdict, {})
     assert "4 need human review" in check["summary"] and "8 technically blocked" in check["summary"]
     assert check["conclusion"] == "neutral"
+
+
+async def test_mixed_context_delivers_only_independently_matched_local_explanation():
+    from mira.core.finding_delivery import project_finding_verification
+    from mira.core.finding_threads import finding_review_summary, finding_thread_body
+    from mira.core.finding_work import finding_from_record
+    from mira.core.public_finding_brief import generate_brief
+    from mira.core.related_review_context import RelatedContext
+    from mira.core.review_reports import finding_check_lines
+
+    manifest, detail, _ = sample(["confirmed"])
+    item = detail["items"][0]
+    candidate = item["candidate"]
+    candidate.update(
+        title="Private ledger contract", agent_prompt="Private prompt", suggestion="Private patch"
+    )
+    manifest["finding_verification"]["verdicts"][0]["title"] = candidate["title"]
+    draft = finding_from_record(candidate)
+    decision = item["verdict"]
+    local = decision["sources"][0]
+    foreign = {**local, "repository": "acme/private"}
+    decision.update(
+        disposition="confirmed", reason="Private rationale", inspected_sources=[local, foreign]
+    )
+    decision["sources"] = [{**local, "path": "main.py", "line": 3}, local]
+    refs = [
+        RelatedContext("acme/private", HEAD, draft.path, "1: privateReader()"),
+        RelatedContext("acme/service", BASE, draft.path, "1: oldReader()"),
+        RelatedContext("acme/service", HEAD, "main.py", "3: check()"),
+        RelatedContext(
+            "acme/service",
+            HEAD,
+            draft.path,
+            "1: value.strip()\n2: return value",
+            kind="anchor",
+            line=1,
+        ),
+    ]
+    llm = Mock(
+        complete=AsyncMock(
+            side_effect=[
+                '{"options":[{"title":"Handle missing input","reason":"Guard missing input before calling strip to avoid a crash."}]}',
+                '{"pick":1}',
+            ]
+        )
+    )
+    decision["public_brief"] = await generate_brief(llm, PR, draft, decision, refs)
+    request = str(llm.complete.await_args_list[0])
+    assert "value.strip()" in request and "check()" in request
+    assert not any(x in request for x in ("Private", "acme/private", "privateReader", "oldReader"))
+    assert "Private rationale" in str(llm.complete.await_args_list[1])
+    entry = {
+        "candidate": draft,
+        "verdict": decision,
+        "status": "confirmed",
+        "external_context": True,
+    }
+    thread = finding_thread_body(PR, draft, decision, external_context=True, allow_suggestion=True)
+    summary = finding_review_summary(PR, [entry])
+    assert "guards.py:1" in summary
+    projected, verdict = project_finding_verification(manifest, detail)
+    report = "\n".join(finding_check_lines(projected, verdict, byte_budget=6000))
+    for surface in (thread, summary, report):
+        assert "Handle missing input" in surface
+        assert not any(
+            x in surface
+            for x in (
+                "Private",
+                "acme/private",
+                "privateReader",
+                "restricted finding",
+                "suggestion\n",
+            )
+        )
+    assert "Guard missing input" in report and "Guard missing input" in thread
+    assert projected["finding_verification"]["verdicts"][0]["reason"] == "Private rationale"
+    decision.pop("public_brief")
+    refreshed, verdict = project_finding_verification(projected, detail)
+    assert "public_brief" not in refreshed["finding_verification"]["verdicts"][0]
+    assert "Handle missing input" not in str(verdict.public_titles)

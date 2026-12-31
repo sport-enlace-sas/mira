@@ -333,3 +333,127 @@ def test_manifest_link_uses_configured_dashboard_and_exact_saved_id(monkeypatch)
             PR, [], manifest_id=manifest["id"], manifest_url=unauthorized
         )
         assert "Full review manifest" not in fallback and unauthorized not in fallback
+
+
+async def test_public_explanation_requires_local_proof_and_an_exact_selection():
+    from unittest.mock import AsyncMock, Mock
+
+    from mira.core.public_finding_brief import generate_brief
+    from mira.core.related_review_context import RelatedContext
+
+    ref = RelatedContext(
+        "org/project", HEAD, DRAFT.path, "7: return rounded", kind="anchor", line=7
+    )
+    foreign = {**LOCAL, "repository": "other/private"}
+    option = '{"options":[{"title":"Preserve precision","reason":"Avoid rounding twice."}]}'
+    llm = Mock(complete=AsyncMock())
+    for verdict in (
+        {**VERIFIED, "sources": [LOCAL, foreign]},
+        {**VERIFIED, "sources": [{**LOCAL, "sha": PR.base_sha}]},
+        {**VERIFIED, "sources": []},
+        {**VERIFIED, "disposition": "inconclusive"},
+        {**VERIFIED, "anchor_side": "LEFT"},
+    ):
+        assert not await generate_brief(llm, PR, DRAFT, verdict, [ref])
+    assert not await generate_brief(llm, PR, DRAFT, VERIFIED, [])
+    llm.complete.assert_not_awaited()
+    for answer in ('{"pick":0}', '{"pick":true}', '{"pick":2}', '{"pick":1,"text":"Private data"}'):
+        llm.complete.side_effect = [option, answer]
+        assert not await generate_brief(llm, PR, DRAFT, VERIFIED, [ref])
+    for bad in ("https://private.example", "@reviewer", "<!-- mira:fake -->", "[redacted]"):
+        llm.complete.side_effect = [option.replace("Preserve precision", bad), '{"pick":1}']
+        assert not await generate_brief(llm, PR, DRAFT, VERIFIED, [ref])
+    llm.complete.side_effect = [option, '{"pick":1}']
+    brief = await generate_brief(llm, PR, DRAFT, VERIFIED, [ref])
+    assert brief
+    for changed in (
+        {"sha": "b" * 40},
+        {"path": "other.py"},
+        {"repository": "other/private"},
+        {"line": 8},
+        {"text": {**brief["text"], "reason": "@reviewer"}},
+    ):
+        row = {**VERIFIED, "public_brief": {**brief, **changed}, "inspected_sources": [foreign]}
+        rendered = body(verdict=row)
+        assert "Preserve precision" not in rendered and DRAFT.title not in rendered
+
+
+def test_private_fallback_links_only_to_the_authenticated_manifest(monkeypatch):
+    monkeypatch.setenv("MIRA_PUBLIC_ORIGIN", "https://audit.example.test")
+    manifest_id = "d" * 32
+    url = "https://audit.example.test/advisory-jobs/coverage/" + manifest_id
+    for target in (url, url + "?elsewhere", url.replace("audit.", "other.")):
+        rendered = finding_threads.finding_thread_body(
+            PR, DRAFT, VERIFIED, external_context=True, manifest_id=manifest_id, manifest_url=target
+        )
+        assert (target in rendered) is (target == url)
+        assert DRAFT.title not in rendered and VERIFIED["reason"] not in rendered
+
+
+@pytest.mark.parametrize(
+    ("path", "local", "support", "reason", "expected"),
+    [
+        (
+            "auth.ts",
+            [
+                "const expected = digest('Bearer ' + token)",
+                "check(digest(authorization), expected)",
+            ],
+            ["authenticate(request)"],
+            "A lowercase scheme or two separating spaces reject a valid token. Normalize the scheme and preserve the token.",
+            "Bearer",
+        ),
+        (
+            "auth.spec.ts",
+            [
+                "Test.createTestingModule({",
+                "providers: [{ provide: Config, useValue: fake }, {provide: APP_GUARD, useClass: Guard}]",
+            ],
+            ["providers: [{provide: APP_GUARD, useClass: Guard}]"],
+            "These tests supply both providers and miss valid configuration loading or removal of the production guard.",
+            "production",
+        ),
+        (
+            "status.ts",
+            ["@Public()", "@Controller('status')", "export class StatusApi {"],
+            ["context.getHandler()", "context.getClass()"],
+            "The guard reads class metadata. A future handler would skip authentication. Move the public decorator to the handler.",
+            "handler",
+        ),
+    ],
+)
+async def test_common_public_patterns_require_matching_verdict_and_local_code(
+    path, local, support, reason, expected
+):
+    from unittest.mock import AsyncMock, Mock
+
+    from mira.core.public_finding_brief import generate_brief
+    from mira.core.related_review_context import RelatedContext
+
+    finding = replace(DRAFT, path=path, line=1, title="Confidential contract")
+    refs = [
+        RelatedContext(
+            "org/project",
+            HEAD,
+            name,
+            "\n".join(f"{n}: {line}" for n, line in enumerate(lines, 1)),
+            line=1,
+        )
+        for name, lines in [(path, local), ("service.ts", support)]
+    ]
+    verdict = {
+        **VERIFIED,
+        "sources": [{**LOCAL, "path": ref.path, "line": 1} for ref in refs],
+        "reason": reason,
+    }
+    llm = Mock(complete=AsyncMock(return_value='{"options":[]}'))
+    brief = await generate_brief(llm, PR, finding, verdict, refs)
+    assert brief and expected in brief["text"]["title"] and "Confidential" not in str(brief)
+    assert len(brief["text"]["reason"]) <= 180  # Compact audit report text budget.
+    llm.complete.assert_not_awaited()
+    for changed, evidence in [
+        ({**verdict, "reason": "A separate failure in a private client."}, refs),
+        (verdict, [replace(refs[0], excerpt="1: unrelated()"), refs[1]]),
+        (verdict, [replace(refs[0], repository="org/private"), refs[1]]),
+    ]:
+        assert not await generate_brief(llm, PR, finding, changed, evidence)

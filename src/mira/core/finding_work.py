@@ -259,7 +259,29 @@ def rebind_narrative(
         return True
 
 
-async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SECONDS / 3):
+async def _describe_confirmed(describe, verdict, renew, remaining):
+    """Optional publication work must not change a verdict or extend a claim budget."""
+    timeout = min(45.0, remaining) if remaining is not None else 45.0
+    if timeout <= 0:
+        return None, "timeout"
+    task = asyncio.create_task(describe(verdict))
+    try:
+        await asyncio.wait((task, renew), timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        if not task.done() or task.cancelled():
+            return None, "timeout"
+        brief = task.result()
+        return brief, "matched" if brief else "restricted"
+    except Exception as exc:
+        logger.info("Optional local explanation unavailable (%s)", type(exc).__name__)
+        return None, "unavailable"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def process_claim(
+    store, claim, verify, *, meter=None, describe=None, heartbeat=_LEASE_SECONDS / 3
+):
     """Keep the lease during inference and discard a late result if ownership changed."""
     keys = (claim["manifest_id"], claim["candidate_key"], claim["claim_token"])
     start = time.monotonic()
@@ -507,6 +529,20 @@ async def process_claim(store, claim, verify, *, meter=None, heartbeat=_LEASE_SE
             if dynamic and verdict.get("budget_stop") and verdict["disposition"] == "inconclusive":
                 await stop(verdict["budget_stop"], evidence=verdict)
                 return
+            if describe and verdict["disposition"] == "confirmed":
+                left, _ = remaining()
+                brief, outcome = await _describe_confirmed(describe, verdict, renew, left)
+                if renew.done():
+                    renew.result()
+                    if latest:
+                        await release()
+                    return
+                if latest and not await asyncio.to_thread(store.finding_claim_is_current, *keys):
+                    await release()
+                    return
+                verdict = {**verdict, "public_brief_status": outcome}
+                if brief:
+                    verdict["public_brief"] = brief
             await asyncio.to_thread(
                 store.finish_finding_verification, *keys, {**verdict, "metrics": metrics()}
             )
@@ -535,7 +571,16 @@ async def _consume_finding(store, app_auth, claim):
     runtime = current()
     meter = ReportMeter(runtime.audit_writer) if runtime else None
 
+    local_evidence = []
+    explain = None
+
+    async def describe(verdict):
+        if explain and local_evidence:
+            return await explain(verdict=verdict)
+        return None
+
     async def verify():
+        nonlocal explain
         context = claim["context"]
         pr = PRInfo(**context["pr"])
         installation = context["installation_id"]
@@ -596,6 +641,10 @@ async def _consume_finding(store, app_auth, claim):
                 audit_trace=meter,
                 pr_key=f"{pr.owner}/{pr.repo}#{pr.number}",
             )
+        if related:
+            from mira.core.public_finding_brief import generate_brief
+
+            explain = partial(generate_brief, llm, pr, finding, inspected=local_evidence)
         # One claim can span many source pages and fair inference turns. The
         # verifier bounds individual operations while process_claim renews ownership.
         result = await verify_saved_finding(
@@ -606,6 +655,7 @@ async def _consume_finding(store, app_auth, claim):
             indexing_llm=indexing,
             scope=scope,
             reason=claim["candidate"].get("evidence_request", ""),
+            **({"local_evidence": local_evidence} if related else {}),
             **(
                 {"thread_history": history}
                 if (history := claim["candidate"].get("thread_history"))
@@ -625,7 +675,13 @@ async def _consume_finding(store, app_auth, claim):
             }
         return result
 
-    await process_claim(store, claim, verify, meter=meter)
+    await process_claim(
+        store,
+        claim,
+        verify,
+        meter=meter,
+        **({"describe": describe} if claim["context"]["scope"].get("related") else {}),
+    )
 
 
 async def _consume_turn(store, app_auth, claim):

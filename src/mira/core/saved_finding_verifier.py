@@ -1517,6 +1517,7 @@ async def verify_saved_finding(
     scope: dict,
     reason: str = "",
     thread_history: list[dict] | None = None,
+    local_evidence: list[RelatedContext] | None = None,
 ) -> dict:
     """Return a cited terminal result, or raise on a technical failure for the queue to retry."""
     finding = replace(
@@ -1762,6 +1763,11 @@ async def verify_saved_finding(
         side=side,
         unit_receipts=receipts,
     )
+    if local_evidence is not None and result["disposition"] == "confirmed":
+        # Only in memory, only for this attempt. Never persist raw source with the verdict.
+        local_evidence.extend(
+            ref for ref in inspected if ref.repository == own and ref.sha == pr.head_sha
+        )
     if row.get("budget_stop"):
         result["budget_stop"] = row["budget_stop"]
     if row.get("reachability"):
